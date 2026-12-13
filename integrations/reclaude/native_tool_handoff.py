@@ -23,6 +23,17 @@ class ToolHandoff:
                 and key != self.parent and self.key(signature) == key)
 
 
+def given_results(message, signature):
+    """What one user turn answers each tool call with, as (tool id, digest) pairs.
+
+    The message is in the bridge's normalized shape, so a result spelled as a
+    string or as blocks, with or without a cache marker, has one digest.
+    """
+    return frozenset(
+        (block['tool_use_id'], signature([block.get('content', ''), bool(block.get('is_error', False))]))
+        for block in message['content'] if block['type'] == 'tool_result')
+
+
 def prove_handoff(channel, messages, request_sha):
     """Called after whole caller tool-graph validation, within the trusted scope."""
     if (channel.status != 'awaiting_tools' or not channel.paid_input

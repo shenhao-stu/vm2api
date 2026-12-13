@@ -13,7 +13,7 @@ from native_history_boundary import BoundaryError, control_record, pending_recor
 from native_paid_sibling import CompletedBoundary, PaidSibling
 from native_channel_policy import Channel, Identity, Snapshot, request_identity
 from native_quota_rejection import rejected_request, retired_request
-from native_tool_handoff import ToolHandoff
+from native_tool_handoff import ToolHandoff, given_results
 from native_terminal_error import terminal_failure, unbilled_gateway_failure
 
 
@@ -218,6 +218,9 @@ class ChannelStore:
         # its evidence no longer decides a different caller turn.
         abandoned, abandoned_requests, abandoned_tools, live_tools = set(), set(), set(), set()
         inflight_requests = set()
+        # Tool results every claim was given, the calls each completed turn issued
+        # with its dispatch time, and the newest claim that recorded no results.
+        taken_results, issued_at, unwitnessed = set(), {}, 0
         for key, raw_identity in document['channels'].items():
             if (len(key) != 64 or any(c not in '0123456789abcdef' for c in key)
                     or raw_identity.get('logical_key') != logical):
@@ -300,6 +303,24 @@ class ChannelStore:
                     pending = frozenset(claim.get('pending_ids', ()))
                 record = directory / 'dispatch' / (grant_id + '.consumed.json')
                 receipt = read_json(record) if record.is_file() else {}
+                given = claim.get('tool_results')
+                at_ms = receipt.get('at_ms')
+                if isinstance(given, dict):
+                    if any(not isinstance(tool, str) or not tool or not isinstance(digest, str)
+                           or len(digest) != 64 or set(digest) - set('0123456789abcdef')
+                           for tool, digest in given.items()):
+                        raise native.ContractError('native_channel_evidence_unknown')
+                    if given:
+                        taken_results.add((request, frozenset(given.items())))
+                else:
+                    # A claim from before results were recorded: nothing it may have
+                    # been given is known, so no later call can be told apart from it.
+                    unwitnessed = max(unwitnessed, at_ms if type(at_ms) is int and at_ms > 0 else float('inf'))
+                if (claim.get('state') == 'complete' and type(at_ms) is int and at_ms > 0
+                        and isinstance(claim.get('pending_ids'), list)):
+                    for tool in claim['pending_ids']:
+                        if isinstance(tool, str) and tool:
+                            issued_at[tool] = max(at_ms, issued_at.get(tool, 0))
                 if (claim.get('state') == 'policy_refused' and receipt.get('id') == grant_id
                         and valid_usage(claim.get('terminal_usage'))):
                     status = 'policy_refused'
@@ -421,7 +442,11 @@ class ChannelStore:
                         abandoned_requests=frozenset(abandoned_requests & consumed),
                         abandoned_tool_ids=frozenset(abandoned_tools - live_tools),
                         inflight_requests=frozenset(inflight_requests),
-                        unbilled_retries=frozenset(pair for pair in unbilled_retries if pair[0] not in consumed))
+                        unbilled_retries=frozenset(pair for pair in unbilled_retries if pair[0] not in consumed),
+                        # A request that may run again (refused unbilled) has taken nothing.
+                        taken_results=frozenset(given for request, given in taken_results if request in consumed),
+                        branchable_tools=frozenset(tool for tool, at_ms in issued_at.items()
+                                                   if at_ms > unwitnessed and tool in issued_tools))
 
     def bind(self, session, request_sha, grant_id):
         directory = session.directory / 'caller-grants'
@@ -433,6 +458,11 @@ class ChannelStore:
             raise native.ContractError('native_channel_evidence_unknown')
         claim.update(stdout_offset=log.stat().st_size if log.exists() else 0,
                      native_id=session.native_id)
+        # What this turn answers each tool call with. Digests only; see Snapshot.taken_results.
+        final = next((m for m in reversed(getattr(session, 'history', None) or ())
+                      if m.get('role') != 'system'), None)
+        claim['tool_results'] = (dict(sorted(given_results(native.message_shape(final), native.signature)))
+                                 if final is not None and final.get('role') == 'user' else {})
         adoption = session.directory / 'history-adoptions' / (request_sha + '.json')
         if adoption.exists():
             value = read_json(adoption)

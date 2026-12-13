@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import hashlib
 
 from native_paid_sibling import CompletedBoundary, PaidSibling, proven_user_extension
-from native_tool_handoff import ToolHandoff, prove_handoff
+from native_tool_handoff import ToolHandoff, given_results, prove_handoff
 
 
 @dataclass(frozen=True)
@@ -62,6 +62,13 @@ class Snapshot:
     # known from the lease before any claim of theirs is durable.
     inflight_requests: frozenset[str] = frozenset()
     unbilled_retries: frozenset[tuple[str, Identity]] = frozenset()
+    # The tool results each claimed request was given, one set of (tool id,
+    # digest) pairs per request, and the issued calls that every later claim
+    # recorded its results for. A call may be answered differently by two turns
+    # (a subagent forked at the call, then the parent's own continuation); the
+    # same answer is the same turn in whatever shape it is sent.
+    taken_results: frozenset[frozenset[tuple[str, str]]] = frozenset()
+    branchable_tools: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -110,6 +117,13 @@ def consistent_snapshot(snapshot, native):
             or not digest(snapshot.logical_key) or not all(digest(s) for s in snapshot.consumed)
             or type(snapshot.inflight_requests) is not frozenset
             or not all(digest(s) for s in snapshot.inflight_requests)
+            or type(snapshot.taken_results) is not frozenset
+            or any(type(given) is not frozenset or not given
+                   or any(type(pair) is not tuple or len(pair) != 2 or not isinstance(pair[0], str)
+                          or not pair[0] or not digest(pair[1]) for pair in given)
+                   for given in snapshot.taken_results)
+            or type(snapshot.branchable_tools) is not frozenset
+            or not snapshot.branchable_tools <= snapshot.issued_tool_ids
             or type(snapshot.unbilled_retries) is not frozenset
             or any(not digest(request) or type(identity) is not Identity
                    or identity.logical_key != snapshot.logical_key
@@ -247,8 +261,12 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
             return reject('session_busy')
         trimmed = native.signature([({**m, 'content': kept} if m is last else m) for m in messages])
         awaited = frozenset().union(*(c.pending_ids for c in channels))
+        # Results that an idle channel is waiting for are that channel's turn, or a
+        # branch at its call. They cannot be the busy channel's, whose own calls
+        # nobody is waiting for yet, so subagents forked at one answer run side by side.
+        owned = bool(results) and results <= awaited
         if ({request_sha, trimmed} & snapshot.inflight_requests
-                or any(c.identity == identity for c in concurrent)
+                or (not owned and any(c.identity == identity for c in concurrent))
                 or not results <= awaited):
             return reject('session_busy')
     # A positive claim is decisive even when its terminal is unknown. A 5xx
@@ -293,6 +311,37 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
         normalized = [({**m, 'content': meaningful} if m is final_user else m) for m in messages]
         if native.signature(normalized) in snapshot.consumed:
             return reject('request_already_consumed', 'empty_text_normalized_claim')
+    given = given_results(final_user, native.signature)
+
+    def other_results():
+        """A turn that answers issued tool calls differently from every turn already claimed.
+
+        The calls' own channel cannot take it: another turn has their results, or
+        this one continues from a selection of the calls. A subagent forked at a
+        call gives it a placeholder and its own task, and the parent later gives
+        the same call its real result; both are turns the caller composed. The
+        same results in another shape are the turn that already ran, and stay
+        refused. The turn runs in a channel of its own, from the caller's history.
+        """
+        if not (allow_history_import and final_results
+                and final_results <= snapshot.branchable_tools
+                and given not in snapshot.taken_results):
+            return None
+        key = native.signature(['native-other-tool-results-v1', scope, request_sha])
+        # A channel prepared for this very request that never dispatched is used again.
+        target = next((c for c in channels if c.key == key), None)
+        if target and (target.status != 'prepared' or target.identity != identity):
+            return reject('native_channel_ambiguous')
+        if not target and any(c.key == key for c in snapshot.channels):
+            return reject('native_channel_collision')
+        if snapshot.memory_pressure:
+            return reject('native_memory_pressure')
+        if (check_capacity and not (target and target.resident)
+                and snapshot.resident_total >= snapshot.capacity):
+            return reject('native_session_capacity')
+        return Decision('reuse' if target else 'create', 'verified_other_tool_results',
+                        scope, request_sha, key)
+
     transferred = [c for c in channels if c.tool_handoff
                    and final_results.intersection(c.tool_handoff.tool_ids)]
     if transferred:
@@ -301,7 +350,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
         target = transferred[0]
         if (target.status != 'prepared' or target.tool_handoff.first_request != request_sha
                 or target.identity != identity):
-            return reject('request_already_consumed', 'tool_handoff_mismatch')
+            return other_results() or reject('request_already_consumed', 'tool_handoff_mismatch')
         if snapshot.memory_pressure:
             return reject('native_memory_pressure')
         if check_capacity and not target.resident and snapshot.resident_total >= snapshot.capacity:
@@ -409,7 +458,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
                     return reject('native_session_capacity')
                 return Decision('reuse' if target else 'create', 'verified_claimed_text_extension',
                                 scope, request_sha, key)
-        return reject('request_already_consumed', 'tool_result_without_pending_owner')
+        return other_results() or reject('request_already_consumed', 'tool_result_without_pending_owner')
     if len(owners) != 1:
         return reject('native_channel_ambiguous')
     selected = owners[0]
@@ -424,7 +473,9 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
             return reject(str(error))
         handoff = prove_handoff(selected, messages, request_sha) if allow_history_import else None
         if not handoff:
-            return reject(str(error), 'pending_tool_boundary_unverified')
+            return other_results() or reject(str(error), 'pending_tool_boundary_unverified')
+        if given in snapshot.taken_results:
+            return reject('request_already_consumed', 'tool_results_already_taken')
         if snapshot.memory_pressure:
             return reject('native_memory_pressure')
         if check_capacity and snapshot.resident_total >= snapshot.capacity:
@@ -437,6 +488,9 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
     if (not tail or tail[0]['role'] != 'user' or len(ids) != len(set(ids))
             or set(ids) != selected.pending_ids):
         return reject('native_session_incomplete_no_replay')
+    if given in snapshot.taken_results:
+        # These very results already ran as a branch, in another shape of this history.
+        return reject('request_already_consumed', 'tool_results_already_taken')
     if snapshot.memory_pressure:
         return reject('native_memory_pressure')
     if check_capacity and not selected.resident and snapshot.resident_total >= snapshot.capacity:
