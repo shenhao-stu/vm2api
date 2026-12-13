@@ -42,6 +42,8 @@ class GatewayContinuation(unittest.TestCase):
             log = session.directory/'stdout.private.jsonl'
             write_events(log,events)
         self.pool.close()
+        # The gateway proof alone decides here: no stop of this channel was witnessed.
+        (log.parent / 'local-closure.json').unlink(missing_ok=True)
         self.pool = self.new_pool()
         return request, log, events, witness
 

@@ -59,6 +59,8 @@ class UnregisteredToolTerminalTests(unittest.TestCase):
             self.assertTrue(witness.is_file())
 
         self.pool.close()
+        # The abort witness is examined on its own, without the general stop witness.
+        (active.directory / 'local-closure.json').unlink()
         self.pool = self.new_pool()
 
         # 1. Exact retry of the consumed tool_result turn MUST still be blocked (zero replay).

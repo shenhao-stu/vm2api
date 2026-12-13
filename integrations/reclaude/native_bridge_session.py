@@ -1786,6 +1786,39 @@ class Session:
         if self.failed:
             self._write_aborted_terminal()
             self.checkpoint("failed")
+            self._write_local_closure()
+
+    def _write_local_closure(self):
+        """Witness that this failed channel's CLI, proxy and reader have all stopped.
+
+        Nothing of this channel can still reach the provider or the caller. Its
+        claimed requests stay consumed. The witness only lets a different caller
+        turn continue in a new channel now, instead of after the quiet period
+        kept for a turn that may still be running.
+        """
+        if ((self.process is not None and self.process.poll() is None)
+                or (self.dispatch_process is not None and self.dispatch_process.poll() is None)
+                or (self.reader is not None and self.reader is not threading.current_thread()
+                    and self.reader.is_alive())):
+            return
+        target = self.directory / "local-closure.json"
+        temp = target.with_suffix(".tmp")
+        try:
+            with os.fdopen(
+                os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w"
+            ) as out:
+                json.dump({"native_id": self.native_id, "grant_id": self.last_grant_id},
+                          out, sort_keys=True)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, target)
+            descriptor = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError:
+            temp.unlink(missing_ok=True)
 
     def _write_aborted_terminal(self):
         if (self.abort_terminal_reason not in ABORTED_TERMINAL_REASONS

@@ -31,7 +31,7 @@ class QuotaRecoveryTests(unittest.TestCase):
 
     def test_reset_after_proven_rejection_creates_generation_but_keeps_paid_dedup(self):
         claim=read_json(self.claim)
-        old={str(p.relative_to(self.path)):p.read_bytes()for p in self.path.rglob('*')if p.is_file()}
+        old={str(p.relative_to(self.path)):p.read_bytes()for p in self.path.rglob('*')if p.is_file()and p.name!='local-closure.json'}
         for restart in (False,True):
             if restart:self.f.pool.close();self.f.pool=self.f.new_pool()
             with self.f.pool.lease('tenant',self.follow)as fresh:
@@ -40,7 +40,7 @@ class QuotaRecoveryTests(unittest.TestCase):
                 self.assertEqual(fresh.history,[])
             with self.assertRaisesRegex(ContractError,'already_consumed'):
                 with self.f.pool.lease('tenant',{**self.body,'model':'sonnet'}):self.fail('paid replay')
-        self.assertEqual(old,{str(p.relative_to(self.path)):p.read_bytes()for p in self.path.rglob('*')if p.is_file()})
+        self.assertEqual(old,{str(p.relative_to(self.path)):p.read_bytes()for p in self.path.rglob('*')if p.is_file()and p.name!='local-closure.json'})
 
     def test_credits_required_zero_use_recovers_only_after_official_reset(self):
         for event in self.events[1:]:
@@ -142,7 +142,7 @@ class QuotaRecoveryTests(unittest.TestCase):
         fresh_body = {**self.follow, 'messages': self.follow['messages'] + [
             {'role': 'user', 'content': 'a genuinely new continuation'}]}
         before = {str(p.relative_to(self.path)): p.read_bytes()
-                  for p in self.path.rglob('*') if p.is_file()}
+                  for p in self.path.rglob('*') if p.is_file() and p.name != 'local-closure.json'}
         for restart in (False, True):
             if restart:
                 self.f.pool.close()
@@ -154,7 +154,7 @@ class QuotaRecoveryTests(unittest.TestCase):
                 with self.f.pool.lease('tenant', self.follow):
                     self.fail('old consumed quota request must not be retried')
         self.assertEqual(before, {str(p.relative_to(self.path)): p.read_bytes()
-                                 for p in self.path.rglob('*') if p.is_file()})
+                                 for p in self.path.rglob('*') if p.is_file() and p.name != 'local-closure.json'})
 
     def test_cumulative_usage_requires_exact_prior_grants_and_official_quota_terminal(self):
         self.cumulative_terminal()

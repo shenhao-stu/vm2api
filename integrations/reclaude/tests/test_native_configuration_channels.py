@@ -40,7 +40,10 @@ class ChannelTests(unittest.TestCase):
             session.dispatch_process = None
             session.failed = True
             session.checkpoint('failed')
+            directory = session.directory
         self.pool.close()
+        # Nothing witnessed this channel's processes stopping (a worker crash).
+        (directory / 'local-closure.json').unlink(missing_ok=True)
         self.pool = self.new_pool()
         with self.assertRaisesRegex(ContractError, '^native_request_consumed_no_replay$'):
             with self.pool.lease('tenant', self.body):

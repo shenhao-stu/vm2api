@@ -43,6 +43,43 @@ def quiet_seconds(directory, now):
     return now - newest
 
 
+def closed_locally(directory, state, claims):
+    """The worker itself stopped this failed channel's CLI, proxy and reader.
+
+    The witness names the native session and the last grant that session
+    object authorized. It must still be the channel's newest grant: a grant
+    issued after the witness, another session's witness, or a channel that is
+    not failed (a worker restart leaves in_flight) proves nothing, and those
+    wait out the quiet period. A session restored after a restart that failed
+    before authorizing anything is accepted when the newest grant belongs to a
+    completed turn.
+    """
+    try:
+        path = directory / 'local-closure.json'
+        if (state.get('status') != 'failed' or directory.is_symlink() or path.is_symlink()
+                or path.stat().st_size > 4096):
+            return False
+        witness = json.loads(path.read_text())
+        if (not isinstance(witness, dict) or set(witness) != {'native_id', 'grant_id'}
+                or not isinstance(state.get('native_id'), str)
+                or witness['native_id'] != state['native_id']):
+            return False
+        grant = directory / 'dispatch/grant.json'
+        if not grant.exists():
+            return witness['grant_id'] is None
+        if grant.is_symlink() or grant.stat().st_size > 16384:
+            return False
+        newest = json.loads(grant.read_text()).get('id')
+        if not isinstance(newest, str) or not newest:
+            return False
+        if witness['grant_id'] is None:
+            return any(claim.get('grant_id') == newest and claim.get('state') == 'complete'
+                       for claim in claims.values())
+        return witness['grant_id'] == newest
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def sync_directory(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -310,7 +347,8 @@ class ChannelStore:
                     settled = False
             idle_dead = session is None and status in {'in_flight', 'closing'}
             if (not (entry and entry.busy) and (status == 'failed' or idle_dead or channel_unknown)
-                    and quiet_seconds(directory, time.time()) >= ABANDON_AFTER_SECONDS):
+                    and (quiet_seconds(directory, time.time()) >= ABANDON_AFTER_SECONDS
+                         or closed_locally(directory, state, claim_values))):
                 abandoned.add(key)
                 abandoned_requests.update(r for r, c in claim_values.items()
                                           if r not in {retired_quota, terminal_error})
