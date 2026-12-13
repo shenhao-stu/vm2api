@@ -1,4 +1,5 @@
 """Fixed-target NAS agent. Stops only the HTTP worker; native OAuth stays alive."""
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -39,13 +40,49 @@ def account_windows(config):
         return None
 
 
+# What the worker reports about itself and is passed on as it is: bounded figures only.
+WORKER_REPORTS = ("plan_usage", "performance", "pool", "launch_backoff")
+
+
+def exit_addresses(config):
+    """The exit as two independent services see it, from inside the relay's container."""
+    found = []
+    for url in ("https://ifconfig.me/ip", "https://www.reclaude.ai/cdn-cgi/trace"):
+        value = run(["docker", "exec", config["container"], "curl", "--noproxy", "*", "-fsS",
+                     "--max-time", "18", url], 20)
+        if url.endswith("/trace"):
+            value = next((line[3:] for line in value.splitlines() if line.startswith("ip=")), "")
+        found.append(str(ipaddress.ip_address(value.strip())))
+    return found
+
+
+def sync_usage(config):
+    """Ask the worker for a /usage reading now and wait until it has tried."""
+    before = health(config).get("plan_usage")
+    if not isinstance(before, dict):
+        raise ValueError("usage_sync_unsupported")
+    previous = before.get("sync", {}).get("last_attempt_at_ms")
+    (Path(config["state_dir"]) / "usage-sync.request").touch(mode=0o600)
+    until = time.monotonic() + 70
+    while time.monotonic() < until:
+        time.sleep(1)
+        sync = (health(config).get("plan_usage") or {}).get("sync") or {}
+        if sync.get("last_attempt_at_ms") != previous and sync.get("in_progress") is False:
+            return
+    raise ValueError("usage_sync_pending")
+
+
 def status(config):
     native = NativeHealth(config["home"], config["binding"])
     inspection = json.loads(run(["docker", "inspect", config["container"]]))[0]
     active = subprocess.run(["systemctl", "is-active", "--quiet", config["unit"]]).returncode == 0
     h = health(config) if active else {"ok": False, "active_requests": 0}
     state = native.state()
-    return {"ok": True, "exit_guard": guard_status(config) if config.get("guard_file") else None,
+    reports = {key: h[key] for key in WORKER_REPORTS if isinstance(h.get(key), dict)}
+    if type(h.get("execution_slots")) is int:
+        reports["execution_slots"] = h["execution_slots"]
+    return {**reports,
+            "ok": True, "exit_guard": guard_status(config) if config.get("guard_file") else None,
             "official_windows": account_windows(config), "container_running": inspection["State"]["Running"],
             "container_started_at": inspection["State"]["StartedAt"],
             "memory_limit_bytes": inspection["HostConfig"]["Memory"],
@@ -67,12 +104,17 @@ def execute(config, action):
         return {"ok": True, "items": [{k: v for k, v in row.items() if k in fields}
                                       for row in read_tail(Path(config["state_dir"]) / "audit.jsonl")]}
     if action == "verify_exit":
-        ips = [run(["docker", "exec", config["container"], "curl", "--noproxy", "*", "-fsS",
-                    "--max-time", "18", url], 20)
-               for url in ["https://api.ipify.org", "https://checkip.amazonaws.com"]]
-        if ips != [config["expected_ip"], config["expected_ip"]]:
+        ips = exit_addresses(config)
+        if config.get("guard_mode") == "direct":
+            # No pinned address on a home line: both services must agree on one exit.
+            if len(set(ips)) != 1:
+                raise ValueError("exit_mismatch")
+        elif ips != [config["expected_ip"], config["expected_ip"]]:
             raise ValueError("exit_mismatch")
         return {"ok": True, "ips": ips}
+    if action == "sync_usage":
+        sync_usage(config)
+        return status(config)
     if action not in ("start", "stop"):
         raise ValueError("unknown_action")
     before = status(config)

@@ -52,6 +52,15 @@ def read_tail(path, limit=50):
 
 
 def guard_status(config, snapshot=None):
+    if config.get("guard_source") == "direct":
+        # A home line leaves through whatever address its DHCP lease holds, so no
+        # address is pinned and a new lease is not a failure. Start and resume
+        # still require two services to see one and the same exit.
+        expected = config.get("expected_ip") or "家宽直出 (DHCP)"
+        return {"ready": True, "latched": False, "expected_ip": expected,
+                "observed_ip": (snapshot or {}).get("observed_ip") or expected,
+                "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "revision": "direct"}
     try:
         g = snapshot if snapshot is not None else json.loads(Path(config["guard_file"]).read_text())
         age = time.time() - datetime.fromisoformat(g["checked_at"].replace("Z", "+00:00")).timestamp()
@@ -334,7 +343,7 @@ class Manager:
             raise ManagementError("schedule_requires_healthy_running_relay")
 
     def action(self, action, operation_id):
-        if action not in ("start", "stop", "pause_schedule", "resume_schedule"):
+        if action not in ("start", "stop", "pause_schedule", "resume_schedule", "sync_usage"):
             raise ManagementError("unknown_action", 404)
         try:
             if str(uuid.UUID(operation_id)) != operation_id:
@@ -359,7 +368,12 @@ class Manager:
                 if self.sub("pause").get("schedulable") is not False:
                     raise ManagementError("sub_pause_unconfirmed", 503)
             state = self._refresh()
-            if action == "resume_schedule":
+            if action == "sync_usage":
+                # The relay's own CLI reads /usage; no model request, no scheduling change.
+                if not state["runtime"].get("http_ready"):
+                    raise ManagementError("usage_sync_requires_running_relay")
+                self.runtime("sync_usage")
+            elif action == "resume_schedule":
                 self.require_schedule_ready(state)
                 self.runtime("verify_exit")
                 self.require_schedule_ready(self._refresh())

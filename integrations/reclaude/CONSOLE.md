@@ -171,6 +171,34 @@ other devices on the same seat, and a reset time more than a week old gives no
 figure and no automatic action. Without a configured `official_quota` and
 `usage_ledger` nothing is paused or resumed automatically.
 
+### Plan usage from the relay's own CLI
+
+The worker keeps the account's usage windows itself, so the percentage windows no
+longer depend on a browser reader. Every turn's `rate_limit_event` is recorded, and
+a CLI of its own runs `/usage` every `--usage-sync-seconds` (default 600; `0` reads
+only on request, `--no-usage-sync` turns the reader off). That CLI gets a dispatch
+proxy that never holds a grant: a model request cannot leave it, and a report for
+which the proxy counted an attempt is discarded. A reading takes about eight
+seconds, costs no quota and leaves no transcript.
+
+`/healthz` reports `plan_usage` (windows `five_hour`, `seven_day` and model-scoped
+weekly windows such as `seven_day_fable`, each with its own time and source
+`cli_usage` or `turn`, plus the reader's `sync` state) and `performance` (rolling
+figures of the relay's own requests: time to the first event, cache-read share,
+warm reuse, top error codes). The NAS agent passes both on in `runtime`, with
+`pool`, `execution_slots` and `launch_backoff`. The console action `sync_usage`
+writes `usage-sync.request` into the worker's state directory and waits for the
+reading; it changes no scheduling.
+
+A recent reading at or over its limit, with the reset ahead and extra usage known
+to be off, closes admission for the models it covers: the worker answers 429
+`native_rate_limit` with `unbilled` and `reset_seconds` before it leases a session
+or starts a CLI. The seat gateway turns that into `model_cooldown`, a pool cools
+the model on this account until the reset and gives the same request to another
+account, and the conversation's channel on this relay stays as it was. A reading
+older than twenty minutes closes nothing. `official_windows` from a browser reader
+stays supported for deployments that still run one.
+
 ### Multiple native accounts
 
 Repeat `--config` for each enrolled account on the same loopback management server. Give each configuration its own Relay ID, device binding, Sub2API account, state directory and fixed broker commands. All entries use the same panel authentication URL and browser origin. Each monitor refreshes its own account. A controller outage or device revocation is reported on that account's card. Start, stop and log requests carry the Relay ID in the path. Keep one native HOME, worker port, session directory, API key and usage ledger per account.
