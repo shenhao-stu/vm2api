@@ -561,6 +561,16 @@ def initial_request(body, allow_history_import=False):
         raise ContractError(str(exc)) from None
 
 
+def visible_output(content):
+    """Whether an assistant message shows its reader anything besides thinking."""
+    return any(
+        isinstance(block, dict)
+        and block.get("type") not in {"thinking", "redacted_thinking"}
+        and (block.get("type") != "text" or str(block.get("text", "")).strip())
+        for block in content
+    )
+
+
 class Turn:
     """Collect genuine native API events, changing only registered MCP tool names."""
 
@@ -1610,12 +1620,14 @@ class Session:
                             )
                             self.tool_timer.daemon = True
                             self.tool_timer.start()
-                        elif (
+                        elif self.dispatch_proxy and (
                             turn.message["stop_reason"] != "end_turn"
-                            and self.dispatch_proxy
+                            or not visible_output(turn.message["content"])
                         ):
-                            # The CLI may autonomously recover from max_tokens. The
-                            # consumed network grant blocks it; do not reuse this turn.
+                            # The CLI may autonomously recover from max_tokens, or from
+                            # an answer that shows nothing but thinking, with a request
+                            # of its own. The consumed network grant blocks it, and its
+                            # late error would fail the next turn; do not reuse this process.
                             self.suspended = True
                             self.close(graceful=True)
                         self.checkpoint(
