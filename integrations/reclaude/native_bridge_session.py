@@ -904,6 +904,15 @@ class Session:
         normalized = (bool(self.pending_ids) and history_shape(self.history)[-1]
                       != history_shape(messages)[prefix - 1])
         if len(tail) <= 1 and not self.structured_checkpoint and not normalized:
+            last = self.history[-1]
+            if (tail and self.history_profile is not None and not self.pending_ids
+                    and last.get('role') == 'assistant' and isinstance(last.get('content'), list)
+                    and not visible_output(last['content'])):
+                # The CLI keeps no resume point at an answer that shows nothing but
+                # thinking (it drops such a message when it loads a transcript:
+                # "No message found with message.uuid", 34059, 2026-12-13). The
+                # caller's history holds that answer, so continue from it instead.
+                return initial_request(body, allow_history_import=True)
             return None
         if self.history_profile is None:
             raise ContractError('unsupported_history_tail')

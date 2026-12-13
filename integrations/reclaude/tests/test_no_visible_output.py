@@ -79,6 +79,39 @@ class NoVisibleOutput(unittest.TestCase):
                 # The turn itself completed: its checkpoint and claim are those of any answer.
                 self.assertEqual((state['status'], claim['state']), ('idle', 'complete'))
 
+    def next_turn_import(self, blocks):
+        """What the following turn would import, for a relay that may import history."""
+        self.body = {**self.body, 'metadata': {'user_id': str(uuid.uuid4())}}
+        delivered, *_ = self.turn(blocks)
+        content = []
+        for event in delivered:
+            if event['type'] == 'content_block_start':
+                content.append(dict(event['content_block']))
+            elif event['type'] == 'content_block_delta':
+                kind = event['delta']['type'].removesuffix('_delta')
+                content[event['index']][kind] += event['delta'][kind]
+        follow = {**self.body, 'messages': self.body['messages'] + [
+            {'role': 'assistant', 'content': content}, {'role': 'user', 'content': 'and then?'}]}
+        with self.pool.lease('tenant-a', follow) as session:
+            session.close = lambda graceful=False: None
+            profile, session.history_profile = session.history_profile, None
+            without = session.continuation_import(follow)
+            session.history_profile = profile or self.root / 'profile'
+            return without, session.continuation_import(follow)
+
+    def test_the_turn_after_a_thinking_only_answer_continues_from_the_callers_history(self):
+        # The CLI has no resume point at such an answer, so a native resume cannot work.
+        without, imported = self.next_turn_import([{'type': 'thinking', 'thinking': 'only this'}])
+        self.assertIsNone(without)  # a relay that may not import keeps its old path
+        prefix, tail = imported
+        self.assertEqual([m['role'] for m in prefix], ['user', 'assistant'])
+        self.assertEqual([b['type'] for b in prefix[-1]['content']], ['thinking'])
+        self.assertEqual(tail, [{'type': 'text', 'text': 'and then?'}])
+
+    def test_the_turn_after_a_visible_answer_resumes_its_own_transcript(self):
+        self.assertEqual(self.next_turn_import([{'type': 'thinking', 'thinking': 'first'},
+                                                {'type': 'text', 'text': 'the answer'}]), (None, None))
+
     def test_a_visible_answer_keeps_its_cli(self):
         delivered, closed, suspended, state, claim = self.turn(
             [{'type': 'thinking', 'thinking': 'first'}, {'type': 'text', 'text': 'the answer'}])
