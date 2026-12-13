@@ -276,10 +276,10 @@ describe('plan usage windows', () => {
     const full = withPlan(planFixture(windows))
     expect(fullPlanWindow(full, NOW)).toEqual({
       key: 'five_hour',
-      text: '5H额度已满',
+      text: '5H 额度已满',
       scoped: false,
     })
-    expect(relayState(full, NOW)).toBe('5H额度已满')
+    expect(relayState(full, NOW)).toBe('5H 额度已满')
     expect(relayAvailability(full, NOW)).toBe('cooling')
 
     // 开了额外用量的账号过 100% 仍在服务。

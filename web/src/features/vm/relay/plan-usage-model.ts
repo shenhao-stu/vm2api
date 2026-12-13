@@ -287,7 +287,7 @@ export function fullPlanWindow(
   if (pick('seven_day'))
     return { key: 'seven_day', text: '周额度已满', scoped: false }
   if (pick('five_hour'))
-    return { key: 'five_hour', text: '5H额度已满', scoped: false }
+    return { key: 'five_hour', text: '5H 额度已满', scoped: false }
   const scoped = full[0]
   if (!scoped) return null
   return {
