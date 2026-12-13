@@ -1,0 +1,307 @@
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from native_performance import PerformanceWindow
+from native_usage import (UsageProbeError, UsageStore, UsageSync, windows_from_report,
+                          windows_from_turn)
+
+NOW = 1_797_150_000.0
+ALLOWED = {"status": "allowed", "resetsAt": 1797160000, "rateLimitType": "five_hour",
+           "overageStatus": "rejected", "isUsingOverage": False,
+           "unifiedWindows": {"five_hour": {"utilization": 0.16, "resetsAt": 1797160000},
+                              "seven_day": {"utilization": 0.36, "resetsAt": 1797500000}}}
+REJECTED = {"status": "rejected", "resetsAt": 1797160000, "rateLimitType": "five_hour",
+            "overageStatus": "rejected", "isUsingOverage": False,
+            "unifiedWindows": {"five_hour": {"utilization": 1.03, "resetsAt": 1797160000},
+                               "seven_day": {"utilization": 0.41, "resetsAt": 1797500000},
+                               "seven_day_overage_included": {"utilization": 0.32, "resetsAt": 1797500000}}}
+
+
+def report(session=12, weekly=40, fable=7, extra=False):
+    return {"session": {"total_cost_usd": 0}, "rate_limits": {"limits": [
+        {"kind": "session", "group": "session", "percent": session,
+         "resets_at": "2026-12-13T11:40:00.459775+00:00", "scope": None},
+        {"kind": "weekly_all", "group": "weekly", "percent": weekly,
+         "resets_at": "2026-12-17T13:00:00+00:00", "scope": None},
+        {"kind": "weekly_scoped", "group": "weekly", "percent": fable, "resets_at": "2026-12-17T13:00:00+00:00",
+         "scope": {"model": {"display_name": "Fable"}, "surface": None}}],
+        "extra_usage": {"is_enabled": extra}}}
+
+
+class Clock:
+    def __init__(self, now=NOW):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class TurnWindows(unittest.TestCase):
+    def test_a_turn_states_both_account_windows_as_percentages(self):
+        rows, overage = windows_from_turn("claude-opus-5-5", ALLOWED, 5)
+        self.assertEqual([(r["key"], r["used_percent"], r["resets_at_ms"]) for r in rows],
+                         [("five_hour", 16.0, 1797160000000), ("seven_day", 36.0, 1797500000000)])
+        self.assertIs(overage, False)
+
+    def test_the_fable_window_is_read_only_from_a_fable_turn(self):
+        self.assertNotIn("seven_day_fable", [r["key"] for r in windows_from_turn("claude-opus-5-5", REJECTED, 5)[0]])
+        fable = {r["key"]: r for r in windows_from_turn("claude-fable-5-2", REJECTED, 5)[0]}
+        self.assertEqual((fable["seven_day_fable"]["used_percent"], fable["seven_day_fable"]["scope"]), (32.0, "Fable"))
+        self.assertEqual(fable["five_hour"]["used_percent"], 103.0)
+
+    def test_an_event_without_windows_or_with_bad_numbers_gives_nothing(self):
+        self.assertEqual(windows_from_turn("m", {"status": "rejected", "isUsingOverage": False}, 5), ([], None))
+        self.assertEqual(windows_from_turn("m", None, 5), ([], None))
+        bad = {"unifiedWindows": {"five_hour": {"utilization": "0.5", "resetsAt": 1}, "seven_day": {"utilization": -1}}}
+        self.assertEqual(windows_from_turn("m", bad, 5)[0], [])
+
+
+class ReportWindows(unittest.TestCase):
+    def test_a_usage_report_gives_session_weekly_and_scoped_windows(self):
+        rows, overage = windows_from_report(report(), 9)
+        self.assertEqual([(r["key"], r["scope"], r["used_percent"], r["source"]) for r in rows],
+                         [("five_hour", None, 12.0, "cli_usage"), ("seven_day", None, 40.0, "cli_usage"),
+                          ("seven_day_fable", "Fable", 7.0, "cli_usage")])
+        self.assertEqual(rows[0]["resets_at_ms"], 1797162000459)
+        self.assertIs(overage, False)
+
+    def test_no_active_window_keeps_a_null_reset(self):
+        data = report()
+        data["rate_limits"]["limits"][0]["resets_at"] = None
+        self.assertIsNone(windows_from_report(data, 9)[0][0]["resets_at_ms"])
+
+    def test_an_incomplete_or_malformed_report_is_refused_whole(self):
+        for mutate in (lambda d: d["rate_limits"]["limits"].pop(1),
+                       lambda d: d["rate_limits"]["limits"][0].update(percent="12"),
+                       lambda d: d["rate_limits"]["limits"][0].update(resets_at="2026-12-13T11:40:00"),
+                       lambda d: d["rate_limits"].update(limits=[])):
+            data = report()
+            mutate(data)
+            with self.assertRaises((ValueError, KeyError, TypeError)):
+                windows_from_report(data, 9)
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "usage-windows.safe.json"
+        self.clock = Clock()
+
+    def store(self):
+        return UsageStore(self.path, 600, clock=self.clock)
+
+    def test_a_reading_survives_a_restart_and_reports_its_source(self):
+        store = self.store()
+        self.assertEqual(store.snapshot()["windows"], [])
+        store.observe_report(report())
+        again = self.store().snapshot()
+        self.assertEqual([w["key"] for w in again["windows"]], ["five_hour", "seven_day", "seven_day_fable"])
+        self.assertEqual((again["source"], again["stale"], again["extra_usage"]), ("cli_usage", False, {"is_enabled": False}))
+
+    def test_a_report_replaces_every_window_and_a_turn_updates_only_its_own(self):
+        store = self.store()
+        store.observe_report(report())
+        self.clock.now += 60
+        store.observe_turn("claude-opus-5-5", ALLOWED)
+        rows = {w["key"]: w for w in store.snapshot()["windows"]}
+        self.assertEqual((rows["five_hour"]["used_percent"], rows["five_hour"]["source"]), (16.0, "turn"))
+        self.assertEqual((rows["seven_day_fable"]["used_percent"], rows["seven_day_fable"]["source"]), (7.0, "cli_usage"))
+        data = report()
+        data["rate_limits"]["limits"].pop()
+        store.observe_report(data)
+        self.assertEqual([w["key"] for w in store.snapshot()["windows"]], ["five_hour", "seven_day"])
+
+    def test_a_reading_is_stale_once_old_or_past_its_reset(self):
+        store = self.store()
+        store.observe_report(report())
+        self.clock.now += 19 * 60
+        self.assertFalse(store.snapshot()["stale"])
+        self.clock.now += 2 * 60
+        self.assertTrue(store.snapshot()["stale"])
+        fresh = self.store()
+        fresh.observe_report(report())
+        self.clock.now = 1797162001  # past the session reset
+        self.assertTrue(fresh.snapshot()["stale"])
+
+    def test_a_closed_window_needs_a_recent_reading_a_future_reset_and_no_extra_usage(self):
+        store = self.store()
+        self.assertIsNone(store.closed_window("claude-opus-5-5"))
+        store.observe_turn("claude-opus-5-5", REJECTED)
+        self.assertEqual(store.closed_window("claude-opus-5-5"), ("five_hour", 1797160000))
+        self.clock.now += 21 * 60  # the reading is too old to act on
+        self.assertIsNone(store.closed_window("claude-opus-5-5"))
+        store.observe_turn("claude-opus-5-5", REJECTED)
+        self.clock.now = 1797160001  # the window has reset
+        self.assertIsNone(store.closed_window("claude-opus-5-5"))
+
+    def test_extra_usage_or_an_unknown_overage_state_never_closes_admission(self):
+        store = self.store()
+        store.observe_report(report(session=100, extra=True))
+        self.assertIsNone(store.closed_window("claude-opus-5-5"))
+        unknown = self.store()
+        info = json.loads(json.dumps(REJECTED))
+        del info["overageStatus"]
+        unknown = UsageStore(Path(self.directory.name) / "other.json", 600, clock=self.clock)
+        unknown.observe_turn("claude-opus-5-5", info)
+        self.assertIsNone(unknown.closed_window("claude-opus-5-5"))
+
+    def test_a_model_scoped_window_closes_only_its_own_models(self):
+        store = self.store()
+        self.clock.now = 1797100000
+        store.observe_report(report(fable=100))
+        self.assertIsNone(store.closed_window("claude-opus-5-5"))
+        self.assertEqual(store.closed_window("claude-fable-5-2")[0], "seven_day_fable")
+
+    def test_the_longest_closed_window_decides_the_reset(self):
+        store = self.store()
+        self.clock.now = 1797100000
+        store.observe_report(report(session=100, weekly=101))
+        self.assertEqual(store.closed_window("claude-opus-5-5"), ("seven_day", 1797512400))
+
+    def test_a_turn_observer_never_raises(self):
+        store = self.store()
+        store.observe_turn(object(), {"unifiedWindows": {"five_hour": object()}})
+        store.observe_turn("m", "nonsense")
+        self.assertEqual(store.snapshot()["windows"], [])
+
+
+class Sync(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.wall, self.mono = Clock(), Clock(100.0)
+        self.store = UsageStore(self.root / "usage.json", 600, clock=self.wall)
+        self.calls = []
+        self.result = report()
+        self.ready = True
+
+    def sync(self):
+        def run():
+            self.calls.append(1)
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+        return UsageSync(self.store, run, lambda: self.ready, self.root / "usage-sync.request", 600, clock=self.mono)
+
+    def test_reads_when_due_and_then_waits_for_the_interval(self):
+        sync = self.sync()
+        self.assertFalse(sync.due())
+        self.mono.now += 21
+        self.assertTrue(sync.due())
+        self.assertIsNone(sync.run_once())
+        self.assertFalse(sync.due())
+        state = self.store.snapshot()["sync"]
+        self.assertEqual((state["last_error"], state["in_progress"]), (None, False))
+        self.assertIsNotNone(state["last_success_at_ms"])
+        self.mono.now += 601
+        self.assertTrue(sync.due())
+
+    def test_an_operator_request_reads_at_once_and_is_consumed(self):
+        sync = self.sync()
+        (self.root / "usage-sync.request").touch()
+        self.assertTrue(sync.due())
+        self.assertIsNone(sync.run_once())
+        self.assertFalse((self.root / "usage-sync.request").exists())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_failed_reading_keeps_the_last_windows_and_retries_sooner(self):
+        sync = self.sync()
+        self.mono.now += 21
+        sync.run_once()
+        self.result = UsageProbeError("usage_probe_timeout")
+        self.mono.now += 601
+        self.assertEqual(sync.run_once(), "usage_probe_timeout")
+        snapshot = self.store.snapshot()
+        self.assertEqual(snapshot["sync"]["last_error"], "usage_probe_timeout")
+        self.assertEqual(len(snapshot["windows"]), 3)
+        self.mono.now += 151
+        self.assertTrue(sync.due())
+
+    def test_a_malformed_report_is_an_error_not_a_reading(self):
+        sync = self.sync()
+        self.result = {"rate_limits": {"limits": []}}
+        self.assertEqual(sync.run_once(), "usage_probe_invalid_report")
+        self.assertEqual(self.store.snapshot()["windows"], [])
+
+    def test_nothing_is_started_while_the_relay_is_not_ready(self):
+        sync = self.sync()
+        self.ready = False
+        (self.root / "usage-sync.request").touch()
+        self.assertEqual(sync.run_once(), "usage_probe_relay_not_ready")
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.root / "usage-sync.request").exists())
+
+    def test_two_readings_never_run_together(self):
+        sync = self.sync()
+        entered, release = threading.Event(), threading.Event()
+
+        def slow():
+            entered.set()
+            release.wait(5)
+            return report()
+        sync.run_probe = slow
+        worker = threading.Thread(target=sync.run_once)
+        worker.start()
+        entered.wait(5)
+        self.assertEqual(sync.run_once(), "usage_probe_busy")
+        release.set()
+        worker.join(5)
+
+
+class Performance(unittest.TestCase):
+    def row(self, at, status=200, reused=True, first=900, read=900, creation=100, error=None, **extra):
+        return {"at": at, "operation": "messages", "status": status, "native_cli_reused": reused,
+                "first_event_ms": first, "first_content_ms": first + 4000, "error": error,
+                "usage": {"input_tokens": 0, "cache_read_input_tokens": read,
+                          "cache_creation_input_tokens": creation, "output_tokens": 50}, **extra}
+
+    def test_figures_of_the_last_hour_when_it_holds_enough_requests(self):
+        clock = Clock()
+        window = PerformanceWindow(clock=clock)
+        for index in range(24):
+            window.add(self.row(NOW - 60 - index, reused=index % 4 != 0, first=1000 + index * 100))
+        window.add(self.row(NOW - 30, status=400, error="request_already_consumed"))
+        window.add(self.row(NOW - 20, status=499))
+        window.add(self.row(NOW - 7200))  # outside the hour
+        window.add({"at": NOW, "operation": "pool_maintenance", "status": 200})
+        window.add(self.row(NOW - 5, replayed=True))
+        snapshot = window.snapshot()
+        self.assertEqual((snapshot["window_seconds"], snapshot["requests"], snapshot["succeeded"], snapshot["failed"]),
+                         (3600, 26, 24, 1))
+        self.assertEqual(snapshot["errors"], [{"code": "request_already_consumed", "count": 1}])
+        self.assertEqual((snapshot["cache_read_ratio"], snapshot["cold_starts"], snapshot["warm_reuse_ratio"]),
+                         (0.9, 6, 0.75))
+        self.assertEqual((snapshot["first_event_ms_p50"], snapshot["first_event_ms_p90"]), (2200, 3100))
+        self.assertEqual(snapshot["first_text_ms_p50"], 6200)
+
+    def test_a_quiet_hour_widens_to_the_day_and_no_data_is_not_zero(self):
+        clock = Clock()
+        window = PerformanceWindow(clock=clock)
+        empty = window.snapshot()
+        self.assertEqual((empty["window_seconds"], empty["requests"], empty["cache_read_ratio"],
+                          empty["first_event_ms_p50"], empty["warm_reuse_ratio"]), (86400, 0, None, None, None))
+        window.add(self.row(NOW - 7200))
+        self.assertEqual((window.snapshot()["window_seconds"], window.snapshot()["requests"]), (86400, 1))
+
+    def test_a_restart_starts_from_the_audit_tail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audit.jsonl"
+            path.write_text("garbage-first-line\n" + "".join(
+                json.dumps(self.row(NOW - 10 * i)) + "\n" for i in range(1, 6)) + "not json\n"
+                + json.dumps(self.row(NOW - 2 * 86400)) + "\n")
+            window = PerformanceWindow(clock=Clock())
+            window.seed(path)
+            self.assertEqual(window.snapshot()["requests"], 5)
+            window.seed(Path(directory) / "missing.jsonl")
+
+
+if __name__ == "__main__":
+    unittest.main()

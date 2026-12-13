@@ -27,6 +27,8 @@ from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
 from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
 from native_terminal_error import unbilled_gateway_failure
 from native_quota_rejection import refused_before_reset
+from native_performance import PerformanceWindow
+from native_usage import UsageStore, UsageSync, probe as usage_probe
 
 # Refusals that start nothing and clear once another turn on this relay ends.
 ADMISSION_WAIT_CODES = frozenset({"session_busy", "native_session_capacity", "native_memory_pressure"})
@@ -57,6 +59,8 @@ class NativeServer(RelayServer):
         configuration_channels=False,
         require_principal=False,
         resident_capacity=None,
+        usage_sync_seconds=0,
+        read_usage=None,
     ):
         if type(memory_high_bytes) is not int or memory_high_bytes < 0:
             raise ValueError("invalid_memory_high_bytes")
@@ -101,6 +105,16 @@ class NativeServer(RelayServer):
         self.management_pause = root / "management-paused"
         self.replies = ReplyCache(root / "replies")
         self.launches = LaunchBackoff()
+        self.memory_current_file = memory_current_file
+        self.performance = PerformanceWindow()
+        self.performance.seed(root / "audit.jsonl")
+        # The account's own plan windows, as its CLI reports them.
+        self.usage = UsageStore(root / "usage-windows.safe.json", usage_sync_seconds)
+        self.usage_sync = None
+        if read_usage is not None:
+            self.usage_sync = UsageSync(self.usage, read_usage, self.usage_ready,
+                                        root / "usage-sync.request", usage_sync_seconds)
+            self.usage_sync.start()
         # A caller whose turn may belong to a busy channel, or whose relay has no
         # free CLI or memory, waits here for a bounded time instead of being refused.
         self.admission_wait_seconds = 45.0
@@ -108,6 +122,16 @@ class NativeServer(RelayServer):
         self.admission_waiting = {}
         self.reaper = threading.Thread(target=self.reap, daemon=True)
         self.reaper.start()
+
+    def audit(self, record):
+        super().audit(record)
+        self.performance.add(record)
+
+    def usage_ready(self):
+        """A reading starts a CLI of its own: not while launches are paused or memory is short."""
+        return (not self.latched and not self.relay.failed_health_checks()
+                and not self.launches.snapshot()["failures"]
+                and not memory_pressure(self.memory_current_file, self.memory_high_bytes))
 
     def reap(self):
         while not self.stop_reaper.wait(30):
@@ -128,6 +152,8 @@ class NativeServer(RelayServer):
 
     def server_close(self):
         self.stop_reaper.set()
+        if self.usage_sync is not None:
+            self.usage_sync.stopped.set()
         self.reaper.join(timeout=1)
         self.pool.close()
         super().server_close()
@@ -222,6 +248,22 @@ def quota_failover(session, error, now=None):
         return None
 
 
+class QuotaClosed(Rejection):
+    """Refused before anything is started: the account's usage window is closed.
+
+    The answer has the shape of the provider's own unbilled refusal, so the seat
+    gateway and a pool treat both the same way: cool this model on this account
+    until the reset and continue on another account.
+    """
+
+    def __init__(self, model, window, reset_at, now=None):
+        super().__init__(429, "native_rate_limit")
+        now = time.time() if now is None else now
+        self.details = {"upstream_type": "rate_limit_error", "model": model, "rate_limit_type": window,
+                        "reset_at": reset_at, "unbilled": True, "local_admission": True,
+                        "reset_seconds": max(1, int(reset_at - now))}
+
+
 def failure_status(error, code, expired=False):
     """Conversation evidence failures must not invite another account to retry."""
     if isinstance(error, Rejection):
@@ -289,6 +331,8 @@ class NativeHandler(RelayHandler):
             "memory_high_bytes": self.server.memory_high_bytes,
             "history_import_enabled": self.server.pool.allow_history_import,
             "launch_backoff": self.server.launches.snapshot(),
+            "plan_usage": self.server.usage.snapshot(),
+            "performance": self.server.performance.snapshot(),
         })
 
     def caller_gone(self):
@@ -490,6 +534,14 @@ class NativeHandler(RelayHandler):
             if failed or not self.server.proof():
                 record["readiness_failures"] = failed or ["official_proof_unavailable"]
                 raise Rejection(503, "native_not_ready")
+            closed = None if prewarm else self.server.usage.closed_window(body["model"])
+            if closed is not None:
+                # The account's own window is closed and its reading is recent. The
+                # provider would refuse this turn after a dispatch; saying so now
+                # dispatches nothing, keeps the conversation's channel untouched, and
+                # lets a pool continue the same request on another account.
+                record["quota_admission"] = closed[0]
+                raise QuotaClosed(body["model"], *closed)
             launch_epoch, launch_wait = self.server.launches.admit()
             if launch_epoch is None:
                 # A recent launch got no policy confirmation. Start nothing, but a
@@ -544,6 +596,7 @@ class NativeHandler(RelayHandler):
             reply_key = self.server.replies.begin(record["session_pool_key"], request_signature)
             iterator = session.request(body)
             first = next(iterator)
+            record["first_event_ms"] = round((time.monotonic() - started) * 1000)
             if launch_epoch is not None:
                 self.server.launches.succeeded()
                 launch_settled = True
@@ -639,7 +692,8 @@ class NativeHandler(RelayHandler):
             if (code in REPLAYABLE and not committed and not prewarm
                     and self.serve_replay(body, record, code, started)):
                 return
-            error_details = dict(exc.details) if isinstance(exc, (NativeRateLimit, NativeProviderError)) else None
+            error_details = (dict(exc.details)
+                             if isinstance(exc, (NativeRateLimit, NativeProviderError, QuotaClosed)) else None)
             if error_details:
                 record["upstream_error"] = error_details
             if code == "unsupported_thinking_configuration" and isinstance(body, dict):
@@ -729,6 +783,13 @@ class NativeHandler(RelayHandler):
                         (session.directory / "dispatch").glob("*.consumed.json")
                     )
                     record["attempts"] = len(consumed - before)
+                    for field in ("cold_reason", "launch_ms"):
+                        value = getattr(session, field, None)
+                        if value is not None:
+                            record[field] = value
+                    channel = getattr(session, "fixed_signature", None)
+                    if isinstance(channel, str):
+                        record["channel"] = channel[:12]
                 if self.server.relay.authorization_revoked():
                     self.server.latch()
                 record["duration_ms"] = round((time.monotonic() - started) * 1000)
@@ -774,6 +835,9 @@ def main():
     p.add_argument("--memory-high-bytes", type=int, default=0)
     p.add_argument("--memory-current-file", type=Path, default=Path("/sys/fs/cgroup/memory.current"))
     p.add_argument("--configuration-channels", action="store_true")
+    # Seconds between /usage readings through a CLI of its own; 0 reads only on request.
+    p.add_argument("--usage-sync-seconds", type=int, default=600)
+    p.add_argument("--no-usage-sync", action="store_true")
     args = p.parse_args()
     if args.configuration_channels and args.session_budget_usd is not None:
         p.error("configuration channels require an account budget, not a per-CLI session budget")
@@ -790,7 +854,18 @@ def main():
         "TERM": "dumb",
     }
 
+    observers = {}
+
+    def read_usage():
+        return usage_probe([args.reclaude, "--org", str(args.org), "cli"], env, args.dispatch_proxy,
+                           args.root / "usage-probe", args.model[0])
+
     def factory(directory, body):
+        session = build_session(directory, body)
+        session.usage_observer = observers.get("usage")
+        return session
+
+    def build_session(directory, body):
         return Session(
             directory,
             [args.reclaude, "--org", str(args.org), "cli"],
@@ -840,7 +915,10 @@ def main():
         memory_current_file=args.memory_current_file,
         allow_history_import=args.allow_history_import,
         configuration_channels=args.configuration_channels,
+        usage_sync_seconds=max(0, args.usage_sync_seconds),
+        read_usage=None if args.no_usage_sync else read_usage,
     )
+    observers["usage"] = server.usage.observe_turn
 
     def stop(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()

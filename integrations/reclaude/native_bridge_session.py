@@ -658,6 +658,9 @@ class Session:
     ):
         native_env, self.options = native_options(body)
         self.budget_options = []
+        # Why the last turn needed a CLI launch, and how long the launch took.
+        self.cold_reason = self.launch_ms = None
+        self.usage_observer = None
         self.directory = Path(directory)
         existed = self.directory.exists()
         self.directory.mkdir(mode=0o700, exist_ok=restore)
@@ -1051,9 +1054,14 @@ class Session:
             ):
                 raise ContractError("native_account_scope_changed")
             return
+        launch_started = time.monotonic()
         for attempt in range(1, POLICY_LAUNCH_ATTEMPTS + 1):
             try:
-                return self.launch()
+                self.launch()
+                self.launch_ms = round((time.monotonic() - launch_started) * 1000)
+                if self.cold_reason is None:
+                    self.cold_reason = "resume_idle"
+                return
             except PolicyNotReady as exc:
                 if attempt == POLICY_LAUNCH_ATTEMPTS or not self.zero_dispatch_exit(exc):
                     raise
@@ -1293,6 +1301,9 @@ class Session:
                             self.events.put(event["event"])
                     elif event.get("type") == "rate_limit_event":
                         rate_limit_info = event.get("rate_limit_info")
+                        observer = getattr(self, "usage_observer", None)
+                        if observer is not None:
+                            observer(self.model, rate_limit_info)
                     elif event.get("type") == "assistant" and (
                         event.get("error") or event.get("is_api_error_message")
                     ):
@@ -1427,6 +1438,7 @@ class Session:
         mutation_started = False
         initialization_boundary = None
         self.abort_terminal_reason = None
+        self.cold_reason = self.launch_ms = None
         try:
             if self.failed:
                 raise ContractError("session_failed_no_replay")
@@ -1441,6 +1453,8 @@ class Session:
             if not self.history or advanced is not None:
                 imported, blocks = advanced or initial_request(body, self.history_profile is not None)
                 mutation_started = True
+                self.cold_reason = ("continuation" if advanced is not None
+                                    else "import" if imported else "new")
                 if changed or advanced is not None:
                     self.restart_for_request(body)
                 initialization_boundary = self.initialization_boundary()
@@ -1528,6 +1542,8 @@ class Session:
                     changed or self.suspended or self.tool_results_need_restart(blocks, results)
                 )
                 if changed or resume_tools or self.suspended:
+                    self.cold_reason = ("config_change" if changed
+                                        else "suspended" if self.suspended else "tool_restart")
                     self.restart_for_request(body)
                 initialization_boundary = self.initialization_boundary()
                 self.prepare()

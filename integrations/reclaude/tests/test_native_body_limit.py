@@ -19,6 +19,7 @@ class NativeBodyLimitTests(unittest.TestCase):
                     '--binding', '1', '--org', '1', '--model', 'fixture', *extra]
             server = SimpleNamespace(server_address=('127.0.0.1', 0), accepted=0,
                                      pool=SimpleNamespace(prepared_idle_seconds=120),
+                                     usage=SimpleNamespace(observe_turn=lambda *a: None),
                                      serve_forever=lambda: None, server_close=lambda: None)
             with (patch('sys.argv', argv), patch.object(native_http, 'NativeHealth'),
                   patch.object(native_http, 'load_relay_key', return_value='fixture-only'),
