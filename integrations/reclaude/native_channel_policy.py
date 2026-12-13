@@ -128,9 +128,12 @@ def consistent_snapshot(snapshot, native):
                     channel.identity.logical_key, channel.identity.system_sha256,
                     channel.identity.anchor_sha256))):
             return False
+        # A closed gateway refusal that is also proved unbilled leaves the consumed
+        # set: the caller may send it again, or continue it with new text.
         if channel.extendable_request is not None and (
                 channel.status != 'terminal_error' or not digest(channel.extendable_request)
-                or channel.extendable_request not in snapshot.consumed):
+                or (channel.extendable_request not in snapshot.consumed
+                    and (channel.extendable_request, channel.identity) not in snapshot.unbilled_retries)):
             return False
         if (type(channel.completed) is not tuple or len(channel.completed) > 8
                 or any(type(c) is not CompletedBoundary or type(c.length) is not int
