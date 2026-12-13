@@ -151,6 +151,17 @@ def output_format(body):
     return copy.deepcopy(fmt)
 
 
+def stop_sequences(body):
+    """The caller's stop sequences. The CLI has no such control; see StopSequences."""
+    value = body.get("stop_sequences")
+    if value is None:
+        return ()
+    if (not isinstance(value, list) or len(value) > 16
+            or any(not isinstance(item, str) or not item.strip() or len(item) > 256 for item in value)):
+        raise ContractError("unsupported_stop_sequences")
+    return tuple(value)
+
+
 def native_cache_ttl(body):
     """The CLI owns breakpoints and can express only one TTL per invocation."""
     def controls(blocks):
@@ -199,9 +210,21 @@ def native_options(body):
         "tool_choice",
         "temperature",
         "cache_control",
+        "stop_sequences",
+        "fallbacks",
     }
     if not isinstance(body, dict) or set(body) - fields:
         raise ContractError("unsupported_request_parameter")
+    # The caller allows the provider to answer with another model when the
+    # requested one cannot (claude-cli 2.1.345 sends this on its main loop).
+    # This relay only ever runs the requested model, which that permission
+    # covers, so nothing is passed on.
+    fallbacks = body.get("fallbacks")
+    if fallbacks is not None and fallbacks != "default" and not (
+            isinstance(fallbacks, list) and 0 < len(fallbacks) <= 8
+            and all(isinstance(f, dict) and isinstance(f.get("model"), str) and f["model"]
+                    for f in fallbacks)):
+        raise ContractError("unsupported_fallbacks")
     # Legacy Messages clients (including Sub2API's account test) send the
     # default explicitly. Native CC omits this retired control; both mean 1.
     # Never pretend a non-default sampler can be represented by the CLI.
@@ -227,6 +250,9 @@ def native_options(body):
     ):
         raise ContractError("unsupported_output_configuration")
     fmt = output_format(body)
+    if stop_sequences(body) and fmt is not None:
+        # A validated structured result is not text that can be cut short.
+        raise ContractError("unsupported_stop_sequences")
     if type(body.get("stream", False)) is not bool:
         raise ContractError("invalid_stream")
     if not isinstance(body.get("metadata", {}), dict):
@@ -626,6 +652,57 @@ class Turn:
         return event
 
 
+class StopSequences:
+    """End an answer at the caller's stop sequence, where it leaves this relay.
+
+    The native CLI cannot ask the provider for stop sequences, so the model
+    writes on. Nothing from the first stop sequence onward is delivered: the
+    text block closes there, later blocks are dropped, and the answer ends with
+    stop_reason "stop_sequence" as the API ends it. Its usage stays what the
+    provider counted for everything the model wrote.
+    """
+
+    def __init__(self, sequences):
+        self.sequences = sequences
+        self.matched = None
+        self.block = None  # index of the open text block
+        self.held = ""     # its last characters, while they may still begin a stop sequence
+
+    def text(self, value):
+        return {"type": "content_block_delta", "index": self.block,
+                "delta": {"type": "text_delta", "text": value}}
+
+    def events(self, event):
+        kind = event.get("type")
+        if self.matched is not None:
+            if kind == "message_delta":
+                return [{**event, "delta": {**event.get("delta", {}), "stop_reason": "stop_sequence",
+                                            "stop_sequence": self.matched}}]
+            return [] if kind.startswith("content_block_") else [event]
+        if kind == "content_block_start":
+            self.held = ""
+            self.block = event["index"] if event["content_block"].get("type") == "text" else None
+        elif (kind == "content_block_delta" and event["index"] == self.block
+                and event["delta"].get("type") == "text_delta"):
+            text = self.held + event["delta"]["text"]
+            found = [(at, order) for order, item in enumerate(self.sequences)
+                     if (at := text.find(item)) >= 0]
+            if found:
+                at, order = min(found)
+                self.matched, self.held = self.sequences[order], ""
+                return ([self.text(text[:at])] if at else []) + [
+                    {"type": "content_block_stop", "index": self.block}]
+            keep = max((size for item in self.sequences
+                        for size in range(min(len(item) - 1, len(text)), 0, -1)
+                        if text.endswith(item[:size])), default=0)
+            self.held = text[len(text) - keep:]
+            return [self.text(text[:len(text) - keep])] if len(text) > keep else []
+        elif kind == "content_block_stop" and event["index"] == self.block:
+            flushed, self.held, self.block = ([self.text(self.held)] if self.held else []), "", None
+            return flushed + [event]
+        return [event]
+
+
 _ORGANIZATIONS = {}
 
 
@@ -772,6 +849,8 @@ class Session:
         self.suspended = False
         self.assistants = {}
         self.assistant_ready = threading.Condition()
+        self.ended_reader = None
+        self.stop_sequence = None
         self.prepared = False
         self.initialize_id = None
         self.initialize_response = None
@@ -869,11 +948,7 @@ class Session:
                 "system_sha256": signature((self.directory / "system.txt").read_text()),
             })
         elif status in {"idle", "awaiting_tools"}:
-            with self.assistant_ready:
-                self.assistant_ready.wait_for(
-                    lambda: message_id in self.assistants, timeout=5
-                )
-                assistant_uuid = self.assistants.get(message_id)
+            assistant_uuid = self.resume_point(message_id)
             if not assistant_uuid:
                 status = state["status"] = "native_resume_point_missing"
             else:
@@ -904,6 +979,22 @@ class Session:
         self.checkpoint_configuration = state.get("configuration")
         if status in {"idle", "awaiting_tools"}:
             self.record_organization()
+
+    def resume_point(self, message_id):
+        """The UUID the CLI's transcript gave this answer, or None when it keeps none.
+
+        The CLI reports a message's blocks before its last stream event, so the
+        UUID is normally here already. Waiting helps only while this CLI's
+        reader can still deliver that line.
+        """
+        def settled():
+            reader = self.reader
+            return (message_id in self.assistants or reader is None
+                    or reader is self.ended_reader or not reader.is_alive())
+
+        with self.assistant_ready:
+            self.assistant_ready.wait_for(settled, timeout=5)
+            return self.assistants.get(message_id)
 
     def record_organization(self):
         """Kept beside the checkpoint, whose own fields are verified exactly."""
@@ -1423,6 +1514,9 @@ class Session:
             self.events.put(None)
             with self.control_ready:
                 self.control_ready.notify_all()
+            with self.assistant_ready:
+                self.ended_reader = threading.current_thread()
+                self.assistant_ready.notify_all()
 
     def initialization_boundary(self):
         if not self.dispatch_proxy or self.failed:
@@ -1655,6 +1749,7 @@ class Session:
                 self.pending_ids = set()
             structured = output_format(body) is not None
             turn = Turn([t["name"] for t in self.tools], structured=structured)
+            stops = StopSequences(stop_sequences(body)) if stop_sequences(body) else None
             buffered, buffer_bytes = [], 0
             terminal_usage = None
             try:
@@ -1687,7 +1782,7 @@ class Session:
                         converted_events = (buffered if turn.message.get('stop_reason') == 'refusal'
                                             else self.structured_events(turn, buffered, buffer_bytes))
                     else:
-                        converted_events = [converted]
+                        converted_events = stops.events(converted) if stops else [converted]
                     if event.get("type") == "message_stop":
                         if not turn.message or not turn.message.get("stop_reason"):
                             raise ContractError("native_stop_without_terminal_reason")
@@ -1704,7 +1799,10 @@ class Session:
                         self.history.append(
                             {"role": "assistant", "content": turn.message["content"]}
                         )
-                        self.pending_ids = {
+                        # An answer cut at a stop sequence ends there: what the model
+                        # wrote after it, tool calls included, was never delivered.
+                        cut = stops is not None and stops.matched is not None
+                        self.pending_ids = set() if cut else {
                             b["id"]
                             for b in turn.message["content"]
                             if b.get("type") == "tool_use"
@@ -1715,16 +1813,39 @@ class Session:
                             )
                             self.tool_timer.daemon = True
                             self.tool_timer.start()
-                        elif self.dispatch_proxy and (
-                            turn.message["stop_reason"] != "end_turn"
-                            or not visible_output(turn.message["content"])
-                        ):
-                            # The CLI may autonomously recover from max_tokens, or from
-                            # an answer that shows nothing but thinking, with a request
-                            # of its own. The consumed network grant blocks it, and its
-                            # late error would fail the next turn; do not reuse this process.
-                            self.suspended = True
-                            self.close(graceful=True)
+                        else:
+                            unresumable = cut or (self.channel_store is not None
+                                                and not turn.message["content"])
+                            if not unresumable and self.dispatch_proxy and (
+                                turn.message["stop_reason"] != "end_turn"
+                                or not visible_output(turn.message["content"])
+                            ):
+                                # The CLI may autonomously recover from max_tokens, or from
+                                # an answer that shows nothing but thinking, with a request
+                                # of its own. The consumed network grant blocks it, and its
+                                # late error would fail the next turn; do not reuse this process.
+                                self.suspended = True
+                                self.close(graceful=True)
+                            if unresumable or (self.channel_store is not None
+                                             and not self.resume_point(turn.message["id"])):
+                                # The CLI writes an answer into its transcript block by block.
+                                # An answer with no block (max_tokens=1, or a turn that ended
+                                # with nothing) leaves no line to resume at, and the transcript
+                                # of an answer cut at a stop sequence holds text the caller never
+                                # received. Either is still a complete, paid answer: deliver it,
+                                # keep its request consumed, and retire this channel so that the
+                                # next turn continues from the caller's history. Failing here
+                                # made a pool run the same request on every other account
+                                # (2026-12-13, four seats).
+                                self.suspended = True
+                                self.failed = True
+                                self.stop_sequence = cut or None
+                                self.close()
+                                if self.channel_store is not None:
+                                    self.channel_store.complete_without_resume(
+                                        self, request_signature, copy.deepcopy(turn.message.get("usage", {})))
+                                yield from converted_events
+                                return
                         self.checkpoint(
                             "awaiting_tools" if self.pending_ids else "idle",
                             request_signature, turn.message["id"],

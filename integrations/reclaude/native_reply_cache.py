@@ -18,7 +18,11 @@ import tempfile
 import threading
 import time
 
-REPLAYABLE = frozenset({"request_already_consumed", "native_request_in_flight_no_replay"})
+# Refusals of a request this relay already ran. Only a turn that completed has a
+# stored answer, whichever of these its repeat is refused with (the last one is
+# the refusal after an answer that left its channel no resume point).
+REPLAYABLE = frozenset({"request_already_consumed", "native_request_in_flight_no_replay",
+                        "native_request_consumed_no_replay"})
 ZERO_USAGE = {
     "input_tokens": 0,
     "output_tokens": 0,

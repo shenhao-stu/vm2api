@@ -461,6 +461,21 @@ class ChannelStore:
         path, claim, _ = self.terminal_claim(session, request_sha, usage)
         write_json(path, {**claim, 'state': 'policy_refused', 'terminal_usage': usage})
 
+    def complete_without_resume(self, session, request_sha, usage):
+        """A delivered answer that left the CLI's transcript nothing to resume at.
+
+        The session has already stopped its CLI and proxy and published the
+        failed checkpoint, so this channel is never selected again. The claim
+        records the paid terminal, without a history boundary: the request
+        stays consumed, and a later turn imports the caller's own history.
+        """
+        path, claim, _ = self.terminal_claim(session, request_sha, usage)
+        state = read_json(session.directory / 'continuation.json')
+        if (state.get('status') != 'failed' or state.get('native_id') != session.native_id
+                or session.pending_ids or not session.failed):
+            raise native.ContractError('native_channel_evidence_unknown')
+        write_json(path, {**claim, 'state': 'complete', 'terminal_usage': usage, 'pending_ids': []})
+
     def complete(self, session, request_sha, usage):
         path, claim, receipt = self.terminal_claim(session, request_sha, usage)
         state = read_json(session.directory / 'continuation.json')

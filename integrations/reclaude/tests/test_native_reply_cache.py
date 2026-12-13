@@ -32,11 +32,12 @@ class ConsumingSession(FixtureSession):
         super().__init__(path, body)
         self.seen = set()
         self.started = threading.Event()
+        self.repeat_code = "request_already_consumed"
 
     def request(self, body):
         request = signature(history_shape(body["messages"]))
         if request in self.seen:
-            raise RequestRejected("request_already_consumed")
+            raise RequestRejected(self.repeat_code)
         self.seen.add(request)
         self.started.set()
         yield from super().request(body)
@@ -117,6 +118,24 @@ class ReplyCacheHTTP(unittest.TestCase):
         self.assertTrue(row["replayed"])
         self.assertEqual(row["replay_of"], "request_already_consumed")
         self.assertNotIn("error", row)
+
+    def test_repeat_after_an_answer_without_a_resume_point_gets_that_answer(self):
+        """Its channel is retired, so the repeat is refused as consumed rather than as already answered."""
+        self.assertEqual(self.request(self.body())[0], 200)
+        self.created[0].repeat_code = "native_request_consumed_no_replay"
+        status, again = self.request(self.body())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(again)["usage"], ZERO_USAGE)
+        self.assertEqual(self.dispatches(), 1)
+        row = self.audit(2)[1]
+        self.assertEqual((row["status"], row["attempts"], row["replay_of"]),
+                         (200, 0, "native_request_consumed_no_replay"))
+        # Without a stored answer the refusal stands, as for a turn that never completed.
+        self.server.replies.clock = lambda: time.time() + self.server.replies.ttl_seconds + 1
+        status, raw = self.request(self.body())
+        self.assertEqual(status, 400)
+        self.assertIn(b"native_request_consumed_no_replay", raw)
+        self.assertEqual(self.dispatches(), 1)
 
     def test_streaming_and_non_streaming_twins_share_one_dispatch(self):
         for first, second in ((False, True), (True, False)):

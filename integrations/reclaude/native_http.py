@@ -702,14 +702,19 @@ class NativeHandler(RelayHandler):
             if code == "unsupported_thinking_configuration" and isinstance(body, dict):
                 record["thinking"] = safe_thinking_summary(body.get("thinking"))
             if code == "unsupported_request_parameter" and isinstance(body, dict):
-                # Only public API field names, never arbitrary keys or values.
+                # Field names only, never values. A name this relay does not know is
+                # kept when it has the shape of an API field name, so that a client's
+                # new parameter can be identified (2026-12-13: `fallbacks`).
                 known = {'model', 'messages', 'system', 'tools', 'metadata', 'max_tokens',
                          'stream', 'thinking', 'output_config', 'context_management',
                          'tool_choice', 'temperature', 'cache_control', 'top_p', 'top_k',
                          'stop_sequences', 'service_tier', 'betas', 'extra_body',
-                         'speed', 'inference_geo', 'container', 'mcp_servers'}
+                         'speed', 'inference_geo', 'container', 'mcp_servers', 'fallbacks'}
+                unknown = {key for key in body if isinstance(key, str)} - known
                 record['parameter_keys'] = sorted(set(body) & known)
                 record['unknown_parameter_count'] = len(set(body) - known)
+                record['unknown_parameters'] = sorted(
+                    key for key in unknown if re.fullmatch(r'[a-z][a-z0-9_]{0,39}', key))[:8]
             status = failure_status(exc, code, expired.is_set())
             consumed = (
                 set((session.directory / "dispatch").glob("*.consumed.json")) - before
@@ -786,7 +791,7 @@ class NativeHandler(RelayHandler):
                         (session.directory / "dispatch").glob("*.consumed.json")
                     )
                     record["attempts"] = len(consumed - before)
-                    for field in ("cold_reason", "launch_ms"):
+                    for field in ("cold_reason", "launch_ms", "stop_sequence"):
                         value = getattr(session, field, None)
                         if value is not None:
                             record[field] = value

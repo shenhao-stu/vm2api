@@ -396,6 +396,17 @@ class NativeHTTPTests(unittest.TestCase):
         self.assertEqual(row['attempts'], 0)
         self.assertFalse(self.created)
 
+    def test_parameter_diagnostic_names_an_unknown_field_only_by_a_field_shaped_name(self):
+        self.assertEqual(self.request(self.body(
+            new_control={'PRIVATE_KEY': 'PRIVATE_VALUE'}, PRIVATE_NAME=1,
+            **{'private name': 2, 'x' * 41: 3, '9lives': 4}))[0], 400)
+        row = self.audit()[0]
+        self.assertEqual(row['unknown_parameter_count'], 5)
+        self.assertEqual(row['unknown_parameters'], ['new_control'])
+        self.assertNotIn('PRIVATE', json.dumps(row))
+        self.assertNotIn('private name', json.dumps(row))
+        self.assertFalse(self.created)
+
     def test_unsupported_thinking_audit_contains_only_safe_shape_enums(self):
         secret_values = ['PRIVATE_MODE', 'PRIVATE_DISPLAY', 'PRIVATE_KEY',
                          'PRIVATE_VALUE', 'PRIVATE_BUDGET', 'PRIVATE_BODY']
