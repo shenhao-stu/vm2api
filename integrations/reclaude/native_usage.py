@@ -27,8 +27,10 @@ import urllib.request
 import uuid
 
 SOURCES = ('cli_usage', 'turn')
-# A window is trusted for admission only this long after it was read.
+# A reading is acted on for at least this long; a slower sync stretches it to two intervals.
 ADMISSION_FRESH_MS = 20 * 60 * 1000
+# From here on a window is read more often: the step to "used up" should not wait an interval.
+NEAR_LIMIT_PERCENT = 90
 # A closed window further away than this is not offered to a pool as a cooldown.
 ADMISSION_MAX_SECONDS = 7 * 24 * 60 * 60
 PROBE_SECONDS = 75
@@ -210,6 +212,34 @@ class UsageStore:
             return None, None
         return (now_ms - max(times)) / 1000, (now_ms - min(times)) / 1000
 
+    def trusted_ms(self):
+        """How long one reading counts as current: it must outlast the wait for the next one."""
+        return max(2 * self.interval * 1000, ADMISSION_FRESH_MS) if self.interval else ADMISSION_FRESH_MS
+
+    def near_limit(self):
+        """Some window is nearly or fully used, has not reset, and nothing lets the account run past it."""
+        now_ms = int(self.clock() * 1000)
+        with self.lock:
+            return self.overage is not True and any(
+                row['used_percent'] >= NEAR_LIMIT_PERCENT
+                and (row['resets_at_ms'] is None or row['resets_at_ms'] > now_ms)
+                for row in self.windows.values())
+
+    def reset_passed(self):
+        """Some window's reset time has gone by since it was read: what is held describes the old window."""
+        now_ms = int(self.clock() * 1000)
+        with self.lock:
+            return any(row['resets_at_ms'] is not None and row['resets_at_ms'] <= now_ms
+                       for row in self.windows.values())
+
+    def seconds_to_reset(self):
+        """Seconds until the next window resets, or None when no reset is ahead."""
+        now_ms = int(self.clock() * 1000)
+        with self.lock:
+            ahead = [row['resets_at_ms'] - now_ms for row in self.windows.values()
+                     if row['resets_at_ms'] is not None and row['resets_at_ms'] > now_ms]
+        return min(ahead) / 1000 if ahead else None
+
     def snapshot(self):
         now_ms = int(self.clock() * 1000)
         with self.lock:
@@ -220,7 +250,7 @@ class UsageStore:
             return {'observed_at_ms': None, 'stale': True, 'source': None, 'windows': [],
                     'extra_usage': None, 'sync': sync}
         newest = max(rows, key=lambda row: row['observed_at_ms'])
-        limit = max(2 * self.interval * 1000, ADMISSION_FRESH_MS) if self.interval else ADMISSION_FRESH_MS
+        limit = self.trusted_ms()
         stale = (now_ms - newest['observed_at_ms'] > limit
                  or any(row['resets_at_ms'] is not None and row['resets_at_ms'] <= now_ms for row in rows))
         order = {'five_hour': 0, 'seven_day': 1}
@@ -232,11 +262,14 @@ class UsageStore:
     def closed_window(self, model):
         """The window that would refuse a new turn for this model right now.
 
-        Only a recent reading at or over its limit with the reset still ahead
-        counts, and only when extra usage is known to be off. Returns
-        (key, reset_at_seconds) or None. Nothing is dispatched to find out.
+        Only a current reading at or over its limit with the reset still ahead
+        counts, and only when extra usage is known to be off. A window does not
+        empty before its reset, so the reading holds for as long as readings are
+        trusted at all. Returns (key, reset_at_seconds) or None. Nothing is
+        dispatched to find out.
         """
         now_ms = int(self.clock() * 1000)
+        trusted = self.trusted_ms()
         with self.lock:
             if self.overage is not False or self.overage_at_ms is None:
                 return None
@@ -250,7 +283,7 @@ class UsageStore:
                     continue
                 if (row['used_percent'] >= 100 and reset is not None and reset > now_ms
                         and reset - now_ms <= ADMISSION_MAX_SECONDS * 1000
-                        and 0 <= now_ms - row['observed_at_ms'] <= ADMISSION_FRESH_MS):
+                        and 0 <= now_ms - row['observed_at_ms'] <= trusted):
                     closed.append((reset, row['key']))
         if not closed:
             return None
@@ -389,20 +422,35 @@ class UsageSync(threading.Thread):
         self.next_at = clock() + 20
         self.guard = threading.Lock()
 
+    def pace(self):
+        """Seconds between readings: a third of the interval while a window is nearly used up.
+
+        Other members of the account use the same windows, so the step from
+        nearly full to full is seen here only by reading.
+        """
+        interval = self.interval or 600
+        return max(300, interval / 3) if self.store.near_limit() else interval
+
+    def until_next(self):
+        """Seconds to wait after a reading: one pace, or less when a window resets before that."""
+        wait, reset = self.pace(), self.store.seconds_to_reset()
+        return wait if reset is None else max(60, min(wait, reset + 30))
+
     def due(self):
         """An operator's request always; otherwise only when the windows are getting old.
 
         Turns keep the account windows current while there is traffic, so a busy
         relay starts no CLI for this. A reading is taken when nothing was observed
-        for one interval, or when some window (a model-scoped one no turn reports)
-        was last read two intervals ago.
+        for one pace, when some window (a model-scoped one no turn reports) was
+        last read two intervals ago, or when a window has passed its reset.
         """
         if self.request_file.exists():
             return True
         if not self.interval or self.clock() < self.next_at:
             return False
         newest, oldest = self.store.observation_ages()
-        return newest is None or newest >= self.interval or oldest >= 2 * self.interval
+        return (newest is None or newest >= self.pace() or oldest >= 2 * self.interval
+                or self.store.reset_passed())
 
     def run_once(self):
         """One reading; returns its error code or None. Safe to call concurrently."""
@@ -425,7 +473,7 @@ class UsageSync(threading.Thread):
             except Exception as exc:  # a reading must never take the worker down
                 error = 'usage_probe_' + type(exc).__name__
             self.store.sync_finished(error, round((time.monotonic() - started) * 1000))
-            self.next_at = self.clock() + (self.interval or 600 if error is None
+            self.next_at = self.clock() + (self.until_next() if error is None
                                            else max(120, (self.interval or 600) / 4))
             return error
         finally:

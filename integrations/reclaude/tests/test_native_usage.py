@@ -141,6 +141,32 @@ class Store(unittest.TestCase):
         self.clock.now = 1797160001  # the window has reset
         self.assertIsNone(store.closed_window("claude-opus-5-5"))
 
+    def test_a_full_window_stays_closed_while_a_slower_sync_waits_for_its_next_reading(self):
+        store = UsageStore(self.path, 1800, clock=self.clock)
+        store.observe_turn("claude-opus-5-5", REJECTED)
+        self.clock.now += 25 * 60  # the next reading is not due for another five minutes
+        self.assertEqual(store.closed_window("claude-opus-5-5"), ("five_hour", 1797160000))
+        self.assertFalse(store.snapshot()["stale"])
+        self.clock.now += 36 * 60  # two intervals without a reading: no longer acted on
+        self.assertIsNone(store.closed_window("claude-opus-5-5"))
+        self.assertTrue(store.snapshot()["stale"])
+
+    def test_near_the_limit_means_ninety_percent_of_a_window_that_has_not_reset(self):
+        store = self.store()
+        self.assertFalse(store.near_limit())
+        store.observe_report(report(session=89, weekly=40))
+        self.assertFalse(store.near_limit())
+        store.observe_report(report(session=12, weekly=40, fable=93))
+        self.assertTrue(store.near_limit())
+        store.observe_report(report(session=100, extra=True))  # extra usage carries the account past it
+        self.assertFalse(store.near_limit())
+        store.observe_report(report(session=93))
+        self.assertTrue(store.near_limit())
+        self.assertFalse(store.reset_passed())
+        self.clock.now = 1797162001  # past the session reset: the 93% describes the old window
+        self.assertFalse(store.near_limit())
+        self.assertTrue(store.reset_passed())
+
     def test_extra_usage_or_an_unknown_overage_state_never_closes_admission(self):
         store = self.store()
         store.observe_report(report(session=100, extra=True))
@@ -220,6 +246,54 @@ class Sync(unittest.TestCase):
         self.store.observe_turn("claude-opus-5-5", ALLOWED)
         self.assertTrue(sync.due())
         self.assertEqual(len(self.calls), 1)
+
+    def test_a_nearly_used_window_is_read_three_times_as_often(self):
+        self.store = UsageStore(self.root / "usage.json", 1800, clock=self.wall)
+        self.result = report(session=93)
+        sync = UsageSync(self.store, lambda: self.calls.append(1) or self.result, lambda: self.ready,
+                         self.root / "usage-sync.request", 1800, clock=self.mono)
+        self.advance(21)
+        self.assertIsNone(sync.run_once())
+        self.advance(599)
+        self.assertFalse(sync.due())
+        self.advance(2)
+        self.assertTrue(sync.due())
+        self.result = report(session=40)  # back under the mark: the plain interval again
+        self.assertIsNone(sync.run_once())
+        self.advance(601)
+        self.assertFalse(sync.due())
+        self.advance(1200)
+        self.assertTrue(sync.due())
+
+    def test_a_window_past_its_reset_is_read_again_without_waiting_out_the_interval(self):
+        self.store = UsageStore(self.root / "usage.json", 21600, clock=self.wall)
+        sync = UsageSync(self.store, lambda: self.calls.append(1) or self.result, lambda: self.ready,
+                         self.root / "usage-sync.request", 21600, clock=self.mono)
+        self.advance(21)
+        self.wall.now = 1797161000.0  # a thousand seconds before the session window resets
+        self.assertIsNone(sync.run_once())
+        self.assertAlmostEqual(self.store.seconds_to_reset(), 1000, delta=1)
+        self.advance(999)
+        self.assertFalse(sync.due())  # nothing new to read before the reset
+        self.advance(32)  # the reset has passed; the six-hour interval has not
+        self.assertTrue(self.store.reset_passed())
+        self.assertTrue(sync.due())
+        self.result = report(session=0)
+        self.result["rate_limits"]["limits"][0]["resets_at"] = None  # the new window has not started
+        self.assertIsNone(sync.run_once())
+        self.assertFalse(self.store.reset_passed())
+        self.advance(3600)
+        self.assertFalse(sync.due())
+
+    def test_a_reset_seconds_away_never_makes_readings_chase_each_other(self):
+        sync = self.sync()
+        self.advance(21)
+        self.wall.now = 1797161995.0  # five seconds before the session window resets
+        self.assertIsNone(sync.run_once())
+        self.advance(59)
+        self.assertFalse(sync.due())
+        self.advance(2)
+        self.assertTrue(sync.due())
 
     def test_an_operator_request_reads_at_once_and_is_consumed(self):
         sync = self.sync()

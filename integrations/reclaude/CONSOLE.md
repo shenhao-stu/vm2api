@@ -178,7 +178,9 @@ longer depend on a browser reader. Every turn's `rate_limit_event` is recorded, 
 a CLI of its own runs `/usage` when nothing was observed for `--usage-sync-seconds`
 (default 1800) or some window was last read twice that long ago, so a relay with
 traffic rarely starts one (`0` reads only on request, `--no-usage-sync` turns the
-reader off). That CLI gets a dispatch
+reader off). While a window stands at 90% or more it reads three times as often,
+because other members of the account can use up the rest unseen, and it reads
+again right after a window's reset time. That CLI gets a dispatch
 proxy that never holds a grant: a model request cannot leave it, and a report for
 which the proxy counted an attempt is discarded. A reading takes about eight
 seconds, costs no quota and leaves no transcript.
@@ -198,7 +200,9 @@ to be off, closes admission for the models it covers: the worker answers 429
 or starts a CLI. The seat gateway turns that into `model_cooldown`, a pool cools
 the model on this account until the reset and gives the same request to another
 account, and the conversation's channel on this relay stays as it was. A reading
-older than twenty minutes closes nothing. `official_windows` from a browser reader
+is acted on for two sync intervals and at least twenty minutes, the same span
+after which `plan_usage.stale` turns true; an older one closes nothing and the
+provider answers instead. `official_windows` from a browser reader
 stays supported for deployments that still run one.
 
 ### When the provider replaces the account behind a seat
