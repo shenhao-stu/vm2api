@@ -54,7 +54,7 @@ class GatewayContinuation(unittest.TestCase):
         fresh = copy.deepcopy(old)
         fresh['messages'][-1]['content'].append({'type':'text','text':'Continue'})
         stamp = read_json(witness)
-        for variant in ('real_quota','wrong_grant','missing_witness','partial_stream','edited_tool','blank','denied','refusal','different_anchor'):
+        for variant in ('real_quota','wrong_grant','missing_witness','partial_stream','edited_tool','blank','different_anchor'):
             changed = copy.deepcopy(fresh)
             trace = copy.deepcopy(events)
             proof = stamp.copy()
@@ -63,14 +63,25 @@ class GatewayContinuation(unittest.TestCase):
             if variant=='partial_stream': trace.insert(1,{'type':'stream_event','session_id':trace[0]['session_id']})
             if variant=='edited_tool': changed['messages'][-1]['content'][0]['content']='changed result'
             if variant=='blank': changed['messages'][-1]['content'][-1]['text']='  '
-            if variant=='refusal': trace[-2]['error']='refusal'
             if variant=='different_anchor': changed['messages'][0]=user('different input')
             if variant=='missing_witness': witness.unlink()
             else: write_json(witness,proof)
-            write_json(witness.parent/'final.safe.json',{'upstream_attempts':2,'denied':int(variant=='denied')})
+            write_json(witness.parent/'final.safe.json',{'upstream_attempts':2,'denied':0})
             write_events(log,trace)
             with self.subTest(variant), self.assertRaises(ContractError):
                 with self.pool.lease('tenant-a',changed): self.fail('unverified continuation was admitted')
+        # Without the closed-gateway proof the turn's end is still proved. New text after
+        # the exact claimed input then runs as a claimed-text extension, in another channel.
+        for variant in ('other_session','denied','refusal'):
+            trace = copy.deepcopy(events)
+            if variant=='other_session': trace[0]['session_id']='other'
+            if variant=='refusal': trace[-2]['error']='refusal'
+            write_json(witness,stamp)
+            write_json(witness.parent/'final.safe.json',{'upstream_attempts':2,'denied':int(variant=='denied')})
+            write_events(log,trace)
+            with self.subTest(variant), self.pool.lease('tenant-a',fresh) as extension:
+                self.assertNotEqual(extension.directory, log.parent)
+                self.assertFalse(extension.history)
         write_json(witness,stamp)
         write_json(witness.parent/'final.safe.json',{'upstream_attempts':2,'denied':0})
         write_events(log,events)
