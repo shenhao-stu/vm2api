@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 import urllib.request
-from native_history import (HistoryError, active_efforts, import_plan, trailing_system_text,
+from native_history import (HistoryError, active_efforts, import_plan, results_first, trailing_system_text,
                             validate_system_messages, without_foreign_thinking, write_transcript)
 import native_history_boundary as boundary
 
@@ -360,6 +360,8 @@ def text_blocks(content):
         return [{"type": "text", "text": content}]
     if not isinstance(content, list):
         raise ContractError("invalid_content")
+    # Tool results lead a user turn; a client's note in front of them moves behind.
+    content = results_first(content)
     non_result_seen = False
     for block in content:
         if (

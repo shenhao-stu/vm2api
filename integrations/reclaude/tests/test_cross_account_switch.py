@@ -168,7 +168,7 @@ if __name__ == "__main__":
 
 
 class ForeignThinking(unittest.TestCase):
-    def test_only_older_foreign_thinking_is_omitted(self):
+    def test_foreign_thinking_is_omitted_everywhere_and_own_thinking_kept(self):
         from native_history import without_foreign_thinking
         own_turn = {"role": "assistant", "content": [
             {"type": "thinking", "thinking": "mine", "signature": "relay"},
@@ -190,9 +190,14 @@ class ForeignThinking(unittest.TestCase):
         result = without_foreign_thinking(copy.deepcopy(messages), own, signature)
         self.assertEqual(result[1], own_turn)
         self.assertEqual([b["type"] for b in result[3]["content"]], ["tool_use"])
-        self.assertEqual(result[5], only_thinking)  # never emptied
-        self.assertEqual(result[7], last)  # a tool loop needs the latest thinking
+        # Never emptied, and never left ending in thinking the provider would refuse.
+        self.assertEqual(result[5]["content"], [{"type": "text", "text": "(no content)"}])
+        # A tool loop continues without thinking; a signature of another account fails.
+        self.assertEqual(result[7]["content"], [last["content"][1]])
         self.assertEqual(len(result), len(messages))
+        own_only_thinking = without_foreign_thinking([only_thinking], {signature(only_thinking)}, signature)
+        self.assertEqual(own_only_thinking[0]["content"],
+                         only_thinking["content"] + [{"type": "text", "text": "(no content)"}])
         plain_last = {"role": "assistant", "content": [
             {"type": "thinking", "thinking": "latest", "signature": "other-org"},
             {"type": "text", "text": "done"}]}
@@ -231,7 +236,10 @@ class ForeignThinking(unittest.TestCase):
                     for b in m["content"] if b["type"] == "thinking"]
             self.assertIn("sig-a", sigs)          # this relay's own turn is kept
             self.assertNotIn("sig-foreign", sigs)  # older foreign turn omitted
-            self.assertIn("sig-b", sigs)          # latest assistant keeps its thinking
+            # The latest foreign tool turn continues without its thinking, tool_use intact.
+            self.assertNotIn("sig-b", sigs)
+            latest = [m for m in written[0] if m["role"] == "assistant"][-1]["content"]
+            self.assertTrue(latest and all(b["type"] == "tool_use" for b in latest))
         finally:
             fixture.tearDown()
 

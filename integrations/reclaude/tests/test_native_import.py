@@ -49,11 +49,10 @@ class ImportTests(unittest.TestCase):
             with self.assertRaises(ContractError):
                 Session(directory, ['unused'], {}, self.body, restore=True, history_profile=self.root / 'profile')
 
-    def test_import_requires_exact_complete_tool_results_and_valid_order(self):
+    def test_import_requires_exact_complete_tool_results(self):
         body = copy.deepcopy(self.body)
         body['messages'][1]['content'] = [{'type': 'tool_use', 'id': 't', 'name': 'Read', 'input': {}}]
-        for content in ['missing result', [{'type': 'tool_result', 'tool_use_id': 'other', 'content': ''}],
-                        [{'type': 'text', 'text': 'bad order'}, {'type': 'tool_result', 'tool_use_id': 't', 'content': ''}]]:
+        for content in ['missing result', [{'type': 'tool_result', 'tool_use_id': 'other', 'content': ''}]]:
             body['messages'][-1]['content'] = content
             with self.assertRaises(ContractError):
                 initial_request(body, True)
@@ -61,6 +60,11 @@ class ImportTests(unittest.TestCase):
         prefix, tail = initial_request(body, True)
         self.assertEqual(tail[0]['tool_use_id'], 't')
         self.assertEqual(prefix[-1]['role'], 'assistant')
+        # A note a client put in front of the result moves behind it instead of failing the turn.
+        body['messages'][-1]['content'] = [{'type': 'text', 'text': 'note first'},
+                                           {'type': 'tool_result', 'tool_use_id': 't', 'content': ''}]
+        _, tail = initial_request(body, True)
+        self.assertEqual([b['type'] for b in tail], ['tool_result', 'text'])
 
     def test_transcript_is_exclusive_private_and_contains_no_reconstructed_telemetry(self):
         identifier = str(uuid.uuid4()); prefix, _ = initial_request(self.body, True)

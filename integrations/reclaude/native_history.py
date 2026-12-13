@@ -11,6 +11,67 @@ class HistoryError(ValueError):
     pass
 
 
+_MAX_DOWNGRADED_BLOCK_CHARS = 4000
+_THINKING = frozenset({'thinking', 'redacted_thinking'})
+# What the native CLI itself writes for an assistant turn with nothing to show.
+NO_CONTENT = '(no content)'
+
+
+def results_first(blocks):
+    """A user turn with its tool results ahead of everything else, each group in order.
+
+    The provider requires that order. Some clients put a note or a reminder in
+    front of the results; moving it behind them loses nothing.
+    """
+    results = [b for b in blocks if isinstance(b, dict) and b.get('type') == 'tool_result']
+    if not results or blocks[:len(results)] == results:
+        return blocks
+    return results + [b for b in blocks if not (isinstance(b, dict) and b.get('type') == 'tool_result')]
+
+
+def _downgrade_history_block(block):
+    """Render a past block the native transcript cannot carry as plain, bounded text.
+
+    Server-run tools and their results, MCP calls, search results and compaction
+    summaries belong to the account that produced them. Their content still is
+    context for the next turn, so it is kept as text rather than refused.
+    """
+    kind = block.get('type', 'unknown') if isinstance(block, dict) else 'unknown'
+    parts = []
+    name = block.get('name') if isinstance(block, dict) else None
+    header = f"[{kind}: {name}]" if isinstance(name, str) and name else f"[{kind}]"
+    parts.append(header)
+    if isinstance(block, dict):
+        for field in ('text', 'title', 'url', 'summary'):
+            val = block.get(field)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        content = block.get('content')
+        if isinstance(content, str) and content.strip():
+            parts.append(content.strip())
+        elif isinstance(content, list):
+            snippets = []
+            for item in content:
+                if isinstance(item, dict):
+                    txt = item.get('text') or item.get('title') or item.get('url') or item.get('content')
+                    if isinstance(txt, str) and txt.strip():
+                        snippets.append(txt.strip())
+                elif isinstance(item, str) and item.strip():
+                    snippets.append(item.strip())
+            if snippets:
+                parts.append('\n'.join(snippets))
+        inp = block.get('input')
+        if isinstance(inp, dict) and inp:
+            try:
+                parts.append(json.dumps(inp, ensure_ascii=False, separators=(',', ':')))
+            except (TypeError, ValueError):
+                pass
+    rendered = '\n'.join(parts)
+    if len(rendered) > _MAX_DOWNGRADED_BLOCK_CHARS:
+        rendered = rendered[:_MAX_DOWNGRADED_BLOCK_CHARS] + '…'
+    return {'type': 'text', 'text': rendered}
+
+
 def active_efforts(messages, initial_effort):
     """Effort controls activate at new user input, not a tool-result-only turn."""
     active = pending = initial_effort
@@ -83,15 +144,29 @@ def import_plan(messages):
     if (not conversation or conversation[0]['role'] != 'user'
             or not turns or turns[-1]['role'] != 'user'):
         raise HistoryError('invalid_imported_history_roles')
+    last_assistant_pos = None
+    for idx, msg in enumerate(conversation):
+        if msg['role'] == 'assistant':
+            last_assistant_pos = idx
+    if last_assistant_pos is None:
+        raise HistoryError('imported_history_requires_assistant')
+
     pending, seen = set(), set()
-    last_assistant = None
+    normalized = []
     for index, message in enumerate(conversation):
         role, blocks = message['role'], message['content']
         if role == 'system':
+            normalized.append(message)
             continue
         if role not in {'user', 'assistant'}:
             raise HistoryError('unsupported_imported_history_role')
+
+        in_history = index <= last_assistant_pos
+        if role == 'user':
+            blocks = results_first(blocks)
+
         ids, text_started = [], False
+        out_blocks = []
         for block in blocks:
             kind = block['type']
             if role == 'assistant' and kind == 'tool_use':
@@ -103,14 +178,22 @@ def import_plan(messages):
                     raise HistoryError('invalid_imported_tool_use')
                 seen.add(tool_id)
                 ids.append(tool_id)
+                out_blocks.append(block)
             elif role == 'user' and kind == 'tool_result':
                 if text_started:
                     raise HistoryError('tool_results_must_precede_text')
                 ids.append(block['tool_use_id'])
+                out_blocks.append(block)
             elif kind == 'text' or role == 'assistant' and kind in {'thinking', 'redacted_thinking'}:
                 text_started = True
+                out_blocks.append(block)
             elif role == 'user' and kind in {'image', 'document'}:
                 text_started = True
+                out_blocks.append(block)
+            elif in_history:
+                # Only completed history is rewritten; the new turn stays exact.
+                text_started = True
+                out_blocks.append(_downgrade_history_block(block))
             else:
                 raise HistoryError('unsupported_imported_history_content')
         if role == 'user':
@@ -121,36 +204,39 @@ def import_plan(messages):
             if pending:
                 raise HistoryError('imported_tool_result_missing')
             pending = set(ids)
-            last_assistant = index
-    if last_assistant is None:
-        raise HistoryError('imported_history_requires_assistant')
-    tail = [block for message in conversation[last_assistant + 1:]
+        normalized.append({**message, 'content': out_blocks})
+
+    tail = [block for message in normalized[last_assistant_pos + 1:]
             if message['role'] == 'user' for block in message['content']]
-    return conversation[:last_assistant + 1], tail
+    return normalized[:last_assistant_pos + 1], tail
 
 
 def without_foreign_thinking(messages, own, digest):
-    """Drop older thinking blocks this relay did not itself produce.
+    """Drop thinking blocks this relay did not itself produce.
 
     A thinking signature is verified by the provider for the organization that
     produced it. History completed on another account can carry signatures the
     native CLI then fails to replay ("Invalid `signature` in `thinking` block");
-    its built-in strip-and-retry would need a second paid dispatch. Earlier turns'
-    thinking is optional context, so it is omitted from the imported transcript.
-    A last assistant message ending in tool_use keeps its blocks: the tool loop
-    being continued requires them.
+    its built-in strip-and-retry would need a second paid dispatch. That holds
+    for the last assistant message too, when a caller changes account in the
+    middle of a tool loop: the provider accepts a tool_use turn without its
+    thinking (checked on a live seat, 2026-12-13), not a signature it cannot
+    verify. The tool_use and tool_result graph is never touched.
+
+    An assistant message left with nothing but thinking, or with nothing at
+    all, gets the CLI's own placeholder text: the provider refuses a message
+    that ends in thinking.
     """
-    assistants = [i for i, m in enumerate(messages) if m['role'] == 'assistant']
-    last = assistants[-1] if assistants else None
-    loop = last is not None and any(b.get('type') == 'tool_use' for b in messages[last]['content'])
     result = []
-    for index, message in enumerate(messages):
-        if (message['role'] == 'assistant' and not (index == last and loop)
-                and digest(message) not in own):
-            kept = [b for b in message['content']
-                    if b.get('type') not in {'thinking', 'redacted_thinking'}]
-            if kept and len(kept) != len(message['content']):
-                message = {**message, 'content': kept}
+    for message in messages:
+        if message['role'] == 'assistant':
+            content = message['content']
+            if digest(message) not in own:
+                content = [b for b in content if b.get('type') not in _THINKING]
+            if all(b.get('type') in _THINKING for b in content):
+                content = content + [{'type': 'text', 'text': NO_CONTENT}]
+            if content != message['content']:
+                message = {**message, 'content': content}
         result.append(message)
     return result
 
