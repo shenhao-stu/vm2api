@@ -121,6 +121,26 @@ function Shape({ name }: { name: ShapeName }) {
   }
 }
 
+/** 只要形状不要文案：健康项前面的小标记，文案由调用方用正文色写。 */
+export function StatusGlyph({
+  cls,
+  className,
+}: {
+  cls: string
+  className?: string
+}) {
+  const spec = SHAPE[cls] ?? SHAPE.none
+  return (
+    <span
+      aria-hidden='true'
+      style={{ color: spec.color }}
+      className={cn('inline-flex shrink-0', className)}
+    >
+      <Shape name={spec.shape} />
+    </span>
+  )
+}
+
 export function StatusMark({
   tone,
   variant = 'mark',

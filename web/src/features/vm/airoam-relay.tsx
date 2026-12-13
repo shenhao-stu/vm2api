@@ -1,6 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { cn } from '@/lib/utils'
 import { StatusMark } from '@/components/status-mark'
+import { RELAY_GRID } from './relay/layout'
 
 type RelayStatus = {
   state: 'ready' | 'paused' | 'unavailable' | 'unknown'
@@ -73,7 +75,7 @@ export function AiroamRelay({ enabled }: { enabled: boolean }) {
   if (!enabled) return null
   // 与上方原生 Relay 网格同一套列宽，卡片左右边缘对齐。
   return (
-    <div className='mb-5 grid gap-3 md:grid-cols-2 xl:grid-cols-3'>
+    <div className={cn('mb-5', RELAY_GRID)}>
       <AiroamRelayCard status={query.error ? undefined : query.data} />
     </div>
   )

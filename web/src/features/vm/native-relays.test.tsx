@@ -11,6 +11,7 @@ import {
 } from './native-relay-state'
 import { NativeRelays } from './native-relays'
 import { relayUsageModel } from './relay-usage-model'
+import { planUsageView } from './relay/plan-usage-model'
 
 const relay: NativeRelay = {
   id: 'native-fixture',
@@ -66,7 +67,7 @@ describe('native Relay VM management', () => {
     doc.body.innerHTML = html
     expect(doc.body.textContent).not.toContain('100%')
   })
-  it('hides stale official percentage bars while retaining the last reading in details', () => {
+  it('never draws a stale official percentage as a live meter, and keeps it as the last reading', () => {
     const now = Date.now()
     const item = {
       ...relay,
@@ -83,14 +84,27 @@ describe('native Relay VM management', () => {
     }
     const doc = new Window().document
     doc.body.innerHTML = render(true, item)
-    expect(doc.querySelectorAll('[role=meter]')).toHaveLength(0)
-    expect(
-      doc.querySelector('[aria-label="ReClaude 官方套餐窗口"]')?.textContent
-    ).not.toContain('15%')
-    expect(doc.body.textContent).toContain('上次读数：5H 15%')
-    expect(relayUsageModel(item, now).windows.map((w) => w.pct)).toEqual([
+    const panel = doc.querySelector('[aria-label="ReClaude 官方套餐窗口"]')!
+    expect(panel.querySelectorAll('[role=meter]')).toHaveLength(0)
+    // 过了重置时间的窗口没有当前值，连「上次」也不摆在条旁边。
+    expect(panel.textContent).not.toContain('15%')
+    expect(panel.textContent).toContain('已过重置时间，等待新读数')
+    // 只是读数太旧的窗口留一个带「上次」前缀的值和一道灰色的痕迹。
+    expect(panel.textContent).toContain('上次 46%')
+    expect(panel.textContent).toContain('已过期')
+    expect(panel.querySelector('[role=img]')?.getAttribute('aria-label')).toBe(
+      '7D 全模型 上次读数 46%，已过期'
+    )
+    // 原始读数在详情表里仍然查得到。
+    const table = doc.querySelector('article table')!
+    expect(table.textContent).toContain('15%')
+    expect(table.textContent).toContain('已过重置')
+    expect(planUsageView(item, now).windows.map((w) => w.usedPercent)).toEqual([
       null,
       null,
+    ])
+    expect(planUsageView(item, now).windows.map((w) => w.lastPercent)).toEqual([
+      15, 46,
     ])
   })
 
@@ -205,7 +219,7 @@ describe('native Relay VM management', () => {
     }
     const doc = new Window().document
     doc.body.innerHTML = html
-    expect(doc.querySelectorAll('[role=meter]')).toHaveLength(0)
+    expect(doc.querySelectorAll('article [role=meter]')).toHaveLength(0)
     expect(doc.body.textContent).toContain('$81.00 / $80.00')
     expect(doc.body.textContent).not.toContain('0%')
     expect(doc.body.textContent).toContain('$7.25')
@@ -287,26 +301,29 @@ describe('native Relay VM management', () => {
         },
       },
     }
-    const before = relayUsageModel(item, 1799999999999)
-    const after = relayUsageModel(item, 1800000000002)
-    expect(before.stale).toBe(false)
-    expect(after.stale).toBe(true)
-    expect(after.windows.map((w) => w.pct)).toEqual([null, null])
-    expect(after.windows.map((w) => w.note)).toEqual([
-      '已过重置 · 待更新',
-      '已过重置 · 待更新',
+    const before = planUsageView(item, 1799999999999)
+    const after = planUsageView(item, 1800000000002)
+    expect(before.freshness).toBe('fresh')
+    expect(before.windows.map((w) => w.usedPercent)).toEqual([0, 105])
+    expect(after.freshness).toBe('stale')
+    expect(after.windows.map((w) => w.usedPercent)).toEqual([null, null])
+    expect(after.windows.map((w) => w.state)).toEqual([
+      'reset_passed',
+      'reset_passed',
     ])
-    expect(
-      relayUsageModel(relay, 1800000000002).windows.map((w) => w.pct)
-    ).toEqual([null, null])
+    // 没有任何读数的席位是「空」，不是两个 0%。
+    expect(planUsageView(relay, 1800000000002).windows).toEqual([])
+    expect(planUsageView(relay, 1800000000002).freshness).toBe('empty')
     const doc = new Window().document
     doc.body.innerHTML = render(true, item)
-    expect(
-      [...doc.querySelectorAll('[role=meter]')].map((m) =>
-        m.getAttribute('aria-valuenow')
-      )
-    ).toEqual(['0', '100'])
-    expect(doc.querySelectorAll('.meter-capped')).toHaveLength(1)
+    const meters = [...doc.querySelectorAll('article [role=meter]')]
+    expect(meters.map((m) => m.getAttribute('aria-valuenow'))).toEqual([
+      '0',
+      '100',
+    ])
+    expect(meters[1].getAttribute('aria-valuetext')).toBe('105%，已超出额度')
+    expect(doc.querySelector('article')?.textContent).toContain('105%')
+    expect(doc.querySelectorAll('article .meter-capped')).toHaveLength(1)
   })
   it('shows an official weekly limit even before Sub has a cooldown', () => {
     const now = 1793728000000
@@ -325,8 +342,9 @@ describe('native Relay VM management', () => {
     }
     expect(relayState(item, now)).toBe('周额度已满')
     expect(scheduleLabel(item, now)).toBe('已开启')
-    expect(relayUsageModel(item, now).windows[0].pct).toBe(0)
-    expect(relayUsageModel(item, now).stale).toBe(false)
+    expect(planUsageView(item, now).windows[0].usedPercent).toBe(0)
+    expect(planUsageView(item, now).windows[0].idle).toBe(true)
+    expect(planUsageView(item, now).freshness).toBe('fresh')
     expect(
       relayState(
         {
@@ -384,7 +402,7 @@ describe('native Relay VM management', () => {
       },
     }
     const model = relayUsageModel(item, now)
-    expect(model.windowsStale).toBe(false)
+    expect(planUsageView(item, now).freshness).toBe('fresh')
     expect(model.quotaStale).toBe(true)
     expect(model.rows.map((r) => r.label)).toEqual(['近5H', '近7D', '总计'])
     const html = render(true, item)
@@ -399,9 +417,9 @@ describe('native Relay VM management', () => {
     const html = render(true, { ...relay, authorization_latched: true })
     const window = new Window()
     window.document.body.innerHTML = html
-    const start = [...window.document.querySelectorAll('button')].find(
-      (button) => button.textContent === '启动 Relay'
-    )
+    const start = window.document.querySelector(
+      'button[aria-label="启动 Relay"]'
+    ) as unknown as HTMLButtonElement | null
     expect(start?.disabled).toBe(true)
   })
 })
