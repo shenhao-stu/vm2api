@@ -838,8 +838,9 @@ def main():
     p.add_argument("--memory-high-bytes", type=int, default=0)
     p.add_argument("--memory-current-file", type=Path, default=Path("/sys/fs/cgroup/memory.current"))
     p.add_argument("--configuration-channels", action="store_true")
-    # Seconds between /usage readings through a CLI of its own; 0 reads only on request.
-    p.add_argument("--usage-sync-seconds", type=int, default=600)
+    # After this many seconds without a reading the relay reads /usage through a CLI
+    # of its own; turns count as readings. 0 reads only on request.
+    p.add_argument("--usage-sync-seconds", type=int, default=1800)
     p.add_argument("--no-usage-sync", action="store_true")
     args = p.parse_args()
     if args.configuration_channels and args.session_budget_usd is not None:

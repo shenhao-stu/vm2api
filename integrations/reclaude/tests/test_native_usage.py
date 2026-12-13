@@ -191,18 +191,35 @@ class Sync(unittest.TestCase):
             return self.result
         return UsageSync(self.store, run, lambda: self.ready, self.root / "usage-sync.request", 600, clock=self.mono)
 
+    def advance(self, seconds):
+        self.mono.now += seconds
+        self.wall.now += seconds
+
     def test_reads_when_due_and_then_waits_for_the_interval(self):
         sync = self.sync()
         self.assertFalse(sync.due())
-        self.mono.now += 21
+        self.advance(21)
         self.assertTrue(sync.due())
         self.assertIsNone(sync.run_once())
         self.assertFalse(sync.due())
         state = self.store.snapshot()["sync"]
         self.assertEqual((state["last_error"], state["in_progress"]), (None, False))
         self.assertIsNotNone(state["last_success_at_ms"])
-        self.mono.now += 601
+        self.advance(601)
         self.assertTrue(sync.due())
+
+    def test_turns_keep_the_windows_current_so_a_busy_relay_starts_no_reading(self):
+        sync = self.sync()
+        self.advance(21)
+        sync.run_once()
+        for _ in range(3):  # traffic every five minutes for a quarter of an hour
+            self.advance(300)
+            self.store.observe_turn("claude-opus-5-5", ALLOWED)
+            self.assertFalse(sync.due())
+        self.advance(300)  # the Fable window, which no turn reported, is now two intervals old
+        self.store.observe_turn("claude-opus-5-5", ALLOWED)
+        self.assertTrue(sync.due())
+        self.assertEqual(len(self.calls), 1)
 
     def test_an_operator_request_reads_at_once_and_is_consumed(self):
         sync = self.sync()
@@ -214,15 +231,15 @@ class Sync(unittest.TestCase):
 
     def test_a_failed_reading_keeps_the_last_windows_and_retries_sooner(self):
         sync = self.sync()
-        self.mono.now += 21
+        self.advance(21)
         sync.run_once()
         self.result = UsageProbeError("usage_probe_timeout")
-        self.mono.now += 601
+        self.advance(601)
         self.assertEqual(sync.run_once(), "usage_probe_timeout")
         snapshot = self.store.snapshot()
         self.assertEqual(snapshot["sync"]["last_error"], "usage_probe_timeout")
         self.assertEqual(len(snapshot["windows"]), 3)
-        self.mono.now += 151
+        self.advance(151)
         self.assertTrue(sync.due())
 
     def test_a_malformed_report_is_an_error_not_a_reading(self):

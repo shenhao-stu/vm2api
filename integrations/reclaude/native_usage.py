@@ -201,6 +201,15 @@ class UsageStore:
                 self.sync['last_success_at_ms'] = int(self.clock() * 1000)
             self._save()
 
+    def observation_ages(self):
+        """Seconds since the newest and the oldest window were read, or (None, None)."""
+        now_ms = int(self.clock() * 1000)
+        with self.lock:
+            times = [row['observed_at_ms'] for row in self.windows.values()]
+        if not times:
+            return None, None
+        return (now_ms - max(times)) / 1000, (now_ms - min(times)) / 1000
+
     def snapshot(self):
         now_ms = int(self.clock() * 1000)
         with self.lock:
@@ -381,9 +390,19 @@ class UsageSync(threading.Thread):
         self.guard = threading.Lock()
 
     def due(self):
+        """An operator's request always; otherwise only when the windows are getting old.
+
+        Turns keep the account windows current while there is traffic, so a busy
+        relay starts no CLI for this. A reading is taken when nothing was observed
+        for one interval, or when some window (a model-scoped one no turn reports)
+        was last read two intervals ago.
+        """
         if self.request_file.exists():
             return True
-        return bool(self.interval) and self.clock() >= self.next_at
+        if not self.interval or self.clock() < self.next_at:
+            return False
+        newest, oldest = self.store.observation_ages()
+        return newest is None or newest >= self.interval or oldest >= 2 * self.interval
 
     def run_once(self):
         """One reading; returns its error code or None. Safe to call concurrently."""
