@@ -151,3 +151,50 @@ class WorkerAdmission(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class EmptyAnswers(unittest.TestCase):
+    """The native CLI drops an answer that shows nothing; it cannot be resumed at."""
+
+    THINKING = {'type': 'thinking', 'thinking': 'x', 'signature': 's'}
+
+    def plan(self, messages):
+        from native_history import import_plan
+        return import_plan(messages)
+
+    def user(self, *blocks):
+        return {'role': 'user', 'content': list(blocks)}
+
+    def text(self, value):
+        return {'type': 'text', 'text': value}
+
+    def test_an_empty_answer_after_tool_results_resumes_at_the_tool_call_with_one_user_turn(self):
+        call = {'type': 'tool_use', 'id': 'toolu_1', 'name': 'Read', 'input': {}}
+        result = {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': 'done'}
+        for empty in ([self.THINKING], [self.THINKING, self.text(' \n')], []):
+            prefix, tail = self.plan([
+                self.user(self.text('go')), {'role': 'assistant', 'content': [call]}, self.user(result),
+                {'role': 'assistant', 'content': empty}, self.user(self.text('and now?'))])
+            self.assertEqual([m['role'] for m in prefix], ['user', 'assistant'])
+            self.assertEqual(prefix[-1]['content'], [call])
+            self.assertEqual(tail, [result, self.text('and now?')])
+
+    def test_an_empty_answer_in_the_middle_merges_the_turns_around_it(self):
+        prefix, tail = self.plan([
+            self.user(self.text('one')), {'role': 'assistant', 'content': [self.THINKING]},
+            self.user(self.text('two')), {'role': 'assistant', 'content': [self.text('answer')]},
+            self.user(self.text('three'))])
+        self.assertEqual([m['role'] for m in prefix], ['user', 'assistant'])
+        self.assertEqual(prefix[0]['content'], [self.text('one'), self.text('two')])
+        self.assertEqual(tail, [self.text('three')])
+
+    def test_only_empty_answers_so_far_is_still_the_first_turn(self):
+        prefix, tail = self.plan([self.user(self.text('one')), {'role': 'assistant', 'content': [self.THINKING]},
+                                  self.user(self.text('two'))])
+        self.assertEqual((prefix, tail), ([], [self.text('one'), self.text('two')]))
+
+    def test_an_answer_with_anything_to_show_is_kept(self):
+        prefix, _ = self.plan([self.user(self.text('one')),
+                               {'role': 'assistant', 'content': [self.THINKING, self.text('answer')]},
+                               self.user(self.text('two'))])
+        self.assertEqual([b['type'] for b in prefix[-1]['content']], ['thinking', 'text'])

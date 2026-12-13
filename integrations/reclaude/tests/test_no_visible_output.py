@@ -104,9 +104,9 @@ class NoVisibleOutput(unittest.TestCase):
         without, imported = self.next_turn_import([{'type': 'thinking', 'thinking': 'only this'}])
         self.assertIsNone(without)  # a relay that may not import keeps its old path
         prefix, tail = imported
-        self.assertEqual([m['role'] for m in prefix], ['user', 'assistant'])
-        self.assertEqual([b['type'] for b in prefix[-1]['content']], ['thinking'])
-        self.assertEqual(tail, [{'type': 'text', 'text': 'and then?'}])
+        # The only answer so far showed nothing: both user turns are the conversation's first turn.
+        self.assertEqual(prefix, [])
+        self.assertEqual(tail, [{'type': 'text', 'text': 'auxiliary query'}, {'type': 'text', 'text': 'and then?'}])
 
     def test_the_turn_after_a_visible_answer_resumes_its_own_transcript(self):
         self.assertEqual(self.next_turn_import([{'type': 'thinking', 'thinking': 'first'},

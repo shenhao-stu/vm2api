@@ -135,11 +135,40 @@ def trailing_system_text(messages):
     return list(reversed(tail))
 
 
+def shows_nothing(blocks):
+    """An assistant turn with nothing for its reader: only thinking, or blank text."""
+    return not any(b.get('type') not in _THINKING
+                   and (b.get('type') != 'text' or str(b.get('text', '')).strip()) for b in blocks)
+
+
+def without_empty_answers(conversation):
+    """Leave out answers that show nothing; the user turns around one become a single turn.
+
+    The native CLI drops such a message when it loads a transcript, also when a
+    placeholder text is added to it. It can therefore be neither the point a
+    conversation resumes at ("No message found with message.uuid", 34059,
+    2026-12-13) nor what separates two user turns. An empty answer has no tool
+    call, so the tool graph is unchanged: the results before it and the caller's
+    next words reach the provider as one turn, which is what the caller meant.
+    """
+    result = []
+    for message in conversation:
+        if message['role'] == 'assistant' and shows_nothing(message['content']):
+            continue
+        previous = next((i for i in range(len(result) - 1, -1, -1) if result[i]['role'] != 'system'), None)
+        if message['role'] == 'user' and previous is not None and result[previous]['role'] == 'user':
+            result[previous] = {**result[previous],
+                                'content': result[previous]['content'] + message['content']}
+            continue
+        result.append(message)
+    return result
+
+
 def import_plan(messages):
     """Require a complete tool graph and one new user tail; never fetch history."""
     validate_system_messages(messages)
     first_user = next((i for i, m in enumerate(messages) if m['role'] != 'system'), len(messages))
-    conversation = list(messages[first_user:])
+    conversation = without_empty_answers(list(messages[first_user:]))
     turns = [m for m in conversation if m['role'] != 'system']
     if (not conversation or conversation[0]['role'] != 'user'
             or not turns or turns[-1]['role'] != 'user'):
@@ -149,7 +178,11 @@ def import_plan(messages):
         if msg['role'] == 'assistant':
             last_assistant_pos = idx
     if last_assistant_pos is None:
-        raise HistoryError('imported_history_requires_assistant')
+        # Every answer so far showed nothing: this is still the conversation's first turn.
+        blocks = [block for message in turns for block in message['content']]
+        if any(block['type'] not in {'text', 'image', 'document'} for block in blocks):
+            raise HistoryError('imported_history_requires_assistant')
+        return [], blocks
 
     pending, seen = set(), set()
     normalized = []
