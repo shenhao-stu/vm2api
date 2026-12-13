@@ -26,6 +26,7 @@ from native_bridge_session import history_shape, signature
 from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
 from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
 from native_terminal_error import unbilled_gateway_failure
+from native_quota_rejection import refused_before_reset
 
 # Refusals that start nothing and clear once another turn on this relay ends.
 ADMISSION_WAIT_CODES = frozenset({"session_busy", "native_session_capacity", "native_memory_pressure"})
@@ -189,6 +190,36 @@ def refused_unbilled(session):
         return request is not None and request == session.caller_request_sha
     except (OSError, ValueError, AttributeError):
         return False
+
+
+# A provider window further away than this is not offered to a pool as a cooldown.
+QUOTA_FAILOVER_MAX_SECONDS = 7 * 24 * 60 * 60
+
+
+def quota_failover(session, error, now=None):
+    """Seconds until the provider window that refused this turn, unbilled, resets.
+
+    The turn was dispatched once and the provider answered with its usage
+    limit: no output, no tokens, no cost. Only then may a pool cool this model
+    on this relay and give the same request to another account. Anything less
+    than the full proof keeps the consumed request closed, as before.
+    """
+    try:
+        details = error.details
+        reset = details.get("reset_at")
+        now = time.time() if now is None else now
+        if type(reset) is not int or not 0 < reset - now <= QUOTA_FAILOVER_MAX_SECONDS:
+            return None
+        directory = session.directory
+        state = json.loads((directory / "continuation.json").read_bytes())
+        claims = {path.stem: json.loads(path.read_bytes())
+                  for path in (directory / "caller-grants").glob("*.json")}
+        if (refused_before_reset(directory, state, claims, now)
+                != (session.caller_request_sha, details.get("model"), reset)):
+            return None
+        return max(1, int(reset - now))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
 
 
 def failure_status(error, code, expired=False):
@@ -646,6 +677,15 @@ class NativeHandler(RelayHandler):
                     status = 400
                     error_details = {**error_details, "retry": "same_request"}
                     record["retry_same_request"] = True
+                elif (isinstance(exc, NativeRateLimit) and upstream_status is None
+                        and (reset_seconds := quota_failover(session, exc)) is not None):
+                    # The provider refused the turn at its usage window: nothing was
+                    # produced or counted. A 429 naming the model and its reset lets
+                    # the pool cool this model here and continue on another account.
+                    status, code = 429, "native_rate_limit"
+                    error_details = {**exc.details, "unbilled": True, "reset_seconds": reset_seconds}
+                    record["upstream_error"] = error_details
+                    record["quota_failover"] = True
                 else:
                     status, code = 400, "native_request_consumed_no_replay"
                     record['no_replay'] = True

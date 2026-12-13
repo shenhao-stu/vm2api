@@ -37,6 +37,28 @@ test('native 429 applies cooldown only to account-level failures', async (t) => 
     ['session_busy', true, { 'retry-after': '42' }, null, true],
     ['session_busy', true, { 'anthropic-ratelimit-requests-reset': '2099-01-01T00:00:00Z' }, null, true],
     ['session_busy', true, {}, { upstream_type: 'rate_limit_error' }, true],
+    [
+      'native_rate_limit',
+      true,
+      {},
+      { upstream_type: 'rate_limit_error', model, unbilled: true, reset_seconds: 900 },
+      false,
+    ],
+    [
+      'native_rate_limit',
+      true,
+      {},
+      { upstream_type: 'rate_limit_error', model: 'another-model', unbilled: true, reset_seconds: 900 },
+      true,
+    ],
+    ['native_rate_limit', true, {}, { upstream_type: 'rate_limit_error', model, reset_seconds: 900 }, true],
+    [
+      'native_rate_limit',
+      true,
+      { 'retry-after': '42' },
+      { upstream_type: 'rate_limit_error', model, unbilled: true, reset_seconds: 900 },
+      true,
+    ],
   ]) {
     const key = { id: 'key', api_key: 'fixture' }
     const endpoint = {

@@ -58,5 +58,35 @@ export function safeNativeRelayError(status, error, model) {
       message = `ReClaude gateway returned HTTP ${quota.upstream_status}. This request was dispatched once. To continue with new input and the same local history, use claude --resume <session-id> --fork-session.`
     }
   }
+  if (!consumed && details.upstream_type === 'rate_limit_error' && isUnbilledModelQuotaRefusal(error, model)) {
+    // The provider's usage window refused the turn: nothing ran, nothing was counted.
+    // model_cooldown lets a pool cool this model on this account and use another one.
+    return {
+      type: 'rate_limit_error',
+      code: 'model_cooldown',
+      model,
+      reset_seconds: quota.reset_seconds,
+      message: 'This seat reached its usage limit for the requested model. Nothing was produced or counted.',
+      details: { ...details, unbilled: true },
+    }
+  }
   return { type: 'api_error', code, message, ...(Object.keys(details).length ? { details } : {}) }
+}
+
+/**
+ * A native relay proved that the provider refused this one turn at a usage window
+ * for the requested model. It is not an account-wide failure of the relay key.
+ */
+export function isUnbilledModelQuotaRefusal(error, model) {
+  const quota = error?.details
+  return (
+    error?.code === 'native_rate_limit' &&
+    quota?.upstream_type === 'rate_limit_error' &&
+    quota.unbilled === true &&
+    typeof model === 'string' &&
+    quota.model === model &&
+    Number.isSafeInteger(quota.reset_seconds) &&
+    quota.reset_seconds > 0 &&
+    quota.reset_seconds <= 7 * 24 * 60 * 60
+  )
 }

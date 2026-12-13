@@ -1,6 +1,6 @@
 import { officialMessagesBody } from '../protocol/anthropic-messages.mjs'
 import { prepareClassifierBody } from '../protocol/request-purpose.mjs'
-import { safeNativeRelayError } from '../protocol/native-relay-error.mjs'
+import { isUnbilledModelQuotaRefusal, safeNativeRelayError } from '../protocol/native-relay-error.mjs'
 import { consumeClaudeSSEData } from '../protocol/convert.mjs'
 import { isCompleteAssistantMessage, mapUpstreamError } from '../core/errors.mjs'
 import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
@@ -234,7 +234,13 @@ export async function runApiInference({
 
   if (status >= 400) {
     const payload = await readApiJson(upstream).catch(() => ({}))
-    if (inspectAdmission && !isNativeAdmissionError(payload)) coolApiKey(scheduler, store, picked.key)
+    // A proved, unbilled refusal for one model leaves the key usable for its other models.
+    if (
+      inspectAdmission &&
+      !isNativeAdmissionError(payload) &&
+      !isUnbilledModelQuotaRefusal(payload?.error, picked.upstream_model)
+    )
+      coolApiKey(scheduler, store, picked.key)
     const passthroughError =
       cfg.api_passthrough === true ? safeNativeRelayError(status, payload?.error, picked.upstream_model) : null
     const message = payload?.error?.message || payload?.message || `upstream ${status}`

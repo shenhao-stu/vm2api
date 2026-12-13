@@ -4,7 +4,8 @@ import math
 from pathlib import Path
 
 
-def terminal_reset(events, native_id, at_ms, now, *, model_change=False, accounted=False):
+def quota_refusal(events, native_id, at_ms, *, accounted=False):
+    """The window reset and provider code of one turn refused at a usage limit, counting nothing."""
     if any(e.get('type') == 'stream_event' for e in events):
         return None
     assistants = [e for e in events if e.get('type') == 'assistant']
@@ -38,6 +39,14 @@ def terminal_reset(events, native_id, at_ms, now, *, model_change=False, account
     if (limit.get('status') != 'rejected' or type(reset) is not int or type(at_ms) is not int
             or not 0 < at_ms / 1000 < reset):
         return None
+    return reset, api_error
+
+
+def terminal_reset(events, native_id, at_ms, now, *, model_change=False, accounted=False):
+    refusal = quota_refusal(events, native_id, at_ms, accounted=accounted)
+    if refusal is None:
+        return None
+    reset, api_error = refusal
     if reset > now and not (model_change and api_error == 'model_requires_usage_credits'):
         return None
     return reset
@@ -134,6 +143,34 @@ def accounted_usage(directory, claims, request, native_id, result):
 def retired_request(directory, state, claims, now, *, requested_model=None):
     """Retire a reset quota channel without making its consumed request retryable."""
     return checked_request(directory, state, claims, now, requested_model, accounted=True)
+
+
+def refused_before_reset(directory, state, claims, now):
+    """The provider's usage window refused this channel's own request and has not reset.
+
+    The proof is the one that later retires the channel: a single dispatch, no
+    stream event, a rejected window, and no tokens or cost for the turn (for a
+    resident CLI, totals that still equal its earlier completed turns). Here the
+    window is still closed, so the request stays consumed on this relay. Nothing
+    ran and nothing was counted, which lets a pool give the caller's turn to
+    another account. Returns (request, model, reset) or None.
+    """
+    try:
+        evidence = request_evidence(directory, state, claims)
+        if evidence is None:
+            return None
+        request, native_id, at_ms, model, events = evidence
+        results = [e for e in events if e.get('type') == 'result']
+        for accounted in (False, True):
+            if accounted and (len(results) != 1 or not accounted_usage(
+                    directory, claims, request, native_id, results[0])):
+                continue
+            refusal = quota_refusal(events, native_id, at_ms, accounted=accounted)
+            if refusal is not None and refusal[0] > now and isinstance(model, str):
+                return request, model, refusal[0]
+        return None
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None
 
 
 def checked_request(directory, state, claims, now, requested_model, *, accounted):
