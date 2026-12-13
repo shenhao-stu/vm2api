@@ -112,6 +112,32 @@ class ForeignThinking(unittest.TestCase):
         self.assertEqual(kept[0]['content'], [self.thinking, text('(no content)')])
 
 
+class EmptyAnswerPlaceholder(unittest.TestCase):
+    """A Claude Code caller sends an answer that came back empty as the text "(no content)"."""
+
+    def test_it_is_left_out_like_any_answer_that_shows_nothing(self):
+        for content in ([text('(no content)')], [text(' (no content)\n')],
+                        [{'type': 'thinking', 'thinking': 't', 'signature': 's'}, text('(no content)')]):
+            with self.subTest(content=content):
+                self.assertTrue(history.shows_nothing(content))
+                # The only answer so far: both user turns are still the first turn.
+                self.assertEqual(history.import_plan([user([text('quota')]), assistant(content),
+                                                      user([text('and then?')])]),
+                                 ([], [text('quota'), text('and then?')]))
+
+    def test_the_turn_before_and_after_it_reach_the_provider_as_one(self):
+        messages = [user([text('start')]), assistant([text('calling'), tool('t1')]), user([result('t1')]),
+                    assistant([text('(no content)')]), user([text('continue')])]
+        prefix, tail = history.import_plan(messages)
+        self.assertEqual(prefix, messages[:2])
+        self.assertEqual(tail, [result('t1'), text('continue')])
+
+    def test_an_answer_that_says_more_is_kept(self):
+        for content in ([text('(no content) but more')], [text('(no content)'), tool('t1')]):
+            with self.subTest(content=content):
+                self.assertFalse(history.shows_nothing(content))
+
+
 class WorkerAdmission(unittest.TestCase):
     setUp = fixtures.ChannelTests.setUp
     tearDown = fixtures.ChannelTests.tearDown

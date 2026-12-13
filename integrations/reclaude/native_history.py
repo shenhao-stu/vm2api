@@ -136,9 +136,16 @@ def trailing_system_text(messages):
 
 
 def shows_nothing(blocks):
-    """An assistant turn with nothing for its reader: only thinking, or blank text."""
+    """An assistant turn with nothing for its reader.
+
+    Only thinking, blank text, or the placeholder a Claude Code caller puts in
+    an answer that came back empty: the native CLI drops a message that holds
+    nothing else when it loads a transcript (34059, 2026-12-14: the turn after
+    an empty answer could not start, "No message found with message.uuid").
+    """
     return not any(b.get('type') not in _THINKING
-                   and (b.get('type') != 'text' or str(b.get('text', '')).strip()) for b in blocks)
+                   and (b.get('type') != 'text' or str(b.get('text', '')).strip() not in ('', NO_CONTENT))
+                   for b in blocks)
 
 
 def without_empty_answers(conversation):
