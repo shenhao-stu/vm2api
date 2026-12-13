@@ -40,6 +40,12 @@ ABORTED_TERMINAL_REASONS = frozenset({
 })
 
 
+# How long a launch waits for the provider's policy confirmation.
+POLICY_WAIT_SECONDS = 30
+# A launch that only finds out whether launches may resume waits less.
+POLICY_PROBE_SECONDS = 15
+
+
 class ContractError(ValueError):
     pass
 
@@ -620,12 +626,38 @@ class Turn:
         return event
 
 
+_ORGANIZATIONS = {}
+
+
+def account_organization(profile):
+    """The organization the relay's account belongs to right now, as its CLI records it.
+
+    A provider-side seat keeps its device and login while the account behind it
+    is replaced. Thinking is signed for the organization that produced it, so a
+    conversation has to know when that changed. Only a digest is kept.
+    """
+    if profile is None:
+        return None
+    path = Path(profile) / ".claude.json"
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if _ORGANIZATIONS.get("key") != key:
+            value = json.loads(path.read_bytes())["oauthAccount"]["organizationUuid"]
+            _ORGANIZATIONS.update(key=key, value=(
+                hashlib.sha256(value.lower().encode()).hexdigest()[:16]
+                if isinstance(value, str) and value else None))
+        return _ORGANIZATIONS["value"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def confirmed_personal_max(profile, initialized):
     """Personal plans do not receive the Team/Enterprise server-settings marker."""
     response = initialized.get("response") or {}
     account = response.get("account") or {}
     if (initialized.get("subtype") != "success" or account.get("apiProvider") != "firstParty"
-            or account.get("subscriptionType") != "Claude Max"):
+            or account.get("subscriptionType") not in {"Claude Max", "Claude Ultra"}):
         return False
     try:
         if (profile.parents[2] / "current").read_text().strip() != profile.parent.name:
@@ -633,7 +665,7 @@ def confirmed_personal_max(profile, initialized):
         if any((profile / name).exists() for name in ("policy-limits.json", "remote-settings.json")):
             return False
         oauth = json.loads((profile / ".credentials.json").read_text())["claudeAiOauth"]
-        return (oauth.get("subscriptionType") == "max"
+        return (oauth.get("subscriptionType") in {"max", "ultra"}
                 and set(("user:inference", "user:profile")).issubset(oauth.get("scopes") or []))
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -661,6 +693,9 @@ class Session:
         # Why the last turn needed a CLI launch, and how long the launch took.
         self.cold_reason = self.launch_ms = None
         self.usage_observer = None
+        self.policy_wait_seconds = POLICY_WAIT_SECONDS
+        # The organization that produced this conversation's turns here.
+        self.organization = None
         self.directory = Path(directory)
         existed = self.directory.exists()
         self.directory.mkdir(mode=0o700, exist_ok=restore)
@@ -789,6 +824,11 @@ class Session:
         self.resume_uuid = str(uuid.UUID(state["assistant_uuid"]))
         self.resume_message_id = state.get("message_id")
         self.checkpoint_configuration = state["configuration"]
+        try:
+            recorded = json.loads((self.directory / "organization.safe.json").read_text())["organization"]
+            self.organization = recorded if isinstance(recorded, str) else None
+        except (OSError, ValueError, KeyError, TypeError):
+            self.organization = None
         self.history = copy.deepcopy(history)
         self.seen = {state["request_sha256"]}
         if state["status"] == "awaiting_tools":
@@ -862,6 +902,24 @@ class Session:
                     state['history_controls_sha256'] = controls_sha
         self.write_checkpoint(state)
         self.checkpoint_configuration = state.get("configuration")
+        if status in {"idle", "awaiting_tools"}:
+            self.record_organization()
+
+    def record_organization(self):
+        """Kept beside the checkpoint, whose own fields are verified exactly."""
+        current = account_organization(self.history_profile)
+        if current is None or current == self.organization:
+            return
+        self.organization = current
+        try:
+            (self.directory / "organization.safe.json").write_text(json.dumps({"organization": current}))
+        except OSError:
+            pass
+
+    def organization_changed(self):
+        """The account behind this relay was replaced since this conversation's last turn here."""
+        current = account_organization(self.history_profile)
+        return self.organization is not None and current is not None and current != self.organization
 
     def write_checkpoint(self, state):
         path = self.directory / "continuation.json"
@@ -905,6 +963,12 @@ class Session:
                       != history_shape(messages)[prefix - 1])
         if len(tail) <= 1 and not self.structured_checkpoint and not normalized:
             last = self.history[-1]
+            if tail and self.history_profile is not None and self.organization_changed():
+                # The native transcript holds thinking signed for the account this
+                # relay had before. Resuming it would send that thinking to an
+                # organization that cannot verify it; the caller's history can be
+                # imported without it, with the tool graph intact.
+                return initial_request(body, allow_history_import=True)
             if (tail and self.history_profile is not None and not self.pending_ids
                     and last.get('role') == 'assistant' and isinstance(last.get('content'), list)
                     and not visible_output(last['content'])):
@@ -1266,7 +1330,9 @@ class Session:
     def await_native_policy(self):
         """Wait for this native process to confirm the real organizational policy."""
         path = self.policy_log
-        deadline = time.monotonic() + min(self.timeout, 90)
+        # 800 launches on two seats confirmed in 2 s at the median and 13 s at the
+        # most (2026-12-13); a caller no longer waits 90 s for one that will not.
+        deadline = time.monotonic() + min(self.timeout, self.policy_wait_seconds)
         ready = (
             "Policy limits: Applied new restrictions successfully",
             "Policy limits: Cache still valid (304 Not Modified)",
@@ -1475,8 +1541,10 @@ class Session:
                     self.pending_ids = set()
                     self.structured_checkpoint = False
                 if imported:
-                    own = {signature(m) for m in history_shape(self.history)
-                           if m['role'] == 'assistant'}
+                    # Turns this relay produced for an account it no longer has
+                    # are as foreign to the provider as another relay's.
+                    own = set() if self.organization_changed() else {
+                        signature(m) for m in history_shape(self.history) if m['role'] == 'assistant'}
                     imported = without_foreign_thinking(imported, own, signature)
                     # A new caller-owned transcript; no other native session is read.
                     self.close()

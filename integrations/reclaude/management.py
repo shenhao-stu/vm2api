@@ -134,6 +134,10 @@ def official_quota(config, now=None):
         return None
 
 
+# The provider took the account behind the seat out of service and replaces it itself.
+ACCOUNT_SWAP_CHECKS = ("native_account_needs_review", "native_account_unavailable")
+
+
 # Scheduling stops once this share of the seat quota or less is left, and comes
 # back only when at least the larger share is available again.
 SEAT_PAUSE_REMAINING = 0.01
@@ -233,7 +237,8 @@ class Manager:
         r = self.runtime()
         sub = self.sub()
         revoked = r.get("revoked") or r.get("auth_latched")
-        under_review = "native_account_needs_review" in (r.get("failed_checks") or ())
+        refusals = [check for check in ACCOUNT_SWAP_CHECKS if check in (r.get("failed_checks") or ())]
+        under_review = bool(refusals)
         if (revoked or under_review) and sub.get("schedulable") is not False:
             sub = self.sub("pause")
             if sub.get("schedulable") is not False:
@@ -251,10 +256,11 @@ class Manager:
             evidence = self.root / "account-review.json"
             if not evidence.exists():
                 data = {"at": time.time(), "sub_account": self.config["sub_account"],
-                        "paused": True, "reason": "account_needs_review"}
+                        "paused": True, "reason": refusals[0].removeprefix("native_")}
                 with evidence.open("x") as file:
                     json.dump(data, file)
-                self.record("account_needs_review", **data)
+                self.record(data["reason"], **data)
+        swap = self._account_swap(under_review, r)
         guard = (guard_status(self.config, r.get("exit_guard") or {})
                  if self.config.get("guard_source") == "runtime" else guard_status(self.config))
         seat = seat_quota(self.config)
@@ -266,14 +272,81 @@ class Manager:
                   "observed_at": time.time(), "runtime": r, "guard": guard,
                   "usage": relay_usage(self.config), "official_quota": official_quota(self.config),
                   "seat_quota": seat, "seat_quota_paused": self.seat_pause.exists(),
+                  "upstream_swap": swap,
                   "sub": sub, "authorization_latched": (self.root / "authorization-latch.json").exists()}
         self._resume_reset_seat(result)
+        self._resume_swapped_seat(result)
         self.cached = result
         return result
 
     @property
     def seat_pause(self):
         return self.root / "seat-quota-pause.json"
+
+    def _account_swap(self, refused, runtime):
+        """When the provider's account replacement began and was last seen; kept across restarts."""
+        path = self.root / "upstream-swap.json"
+        try:
+            swap = json.loads(path.read_text())
+            if not isinstance(swap, dict) or type(swap.get("count")) is not int:
+                raise ValueError("invalid")
+        except (OSError, ValueError):
+            swap = {"active": False, "since_ms": None, "last_seen_ms": None, "count": 0}
+        now_ms = int(time.time() * 1000)
+        organization = (runtime.get("account") or {}).get("org")
+        before = dict(swap)
+        if refused:
+            if not swap["active"]:
+                swap.update(active=True, since_ms=now_ms, count=swap["count"] + 1,
+                            organization_before=organization)
+            swap["last_seen_ms"] = now_ms
+        elif swap["active"]:
+            swap.update(active=False, cleared_ms=now_ms)
+            swap["replaced"] = (organization != swap.get("organization_before")
+                                if organization and swap.get("organization_before") else None)
+            self.record("upstream_account_available", replaced=swap["replaced"],
+                        seconds=round((now_ms - (swap["since_ms"] or now_ms)) / 1000))
+        if swap != before:
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(swap))
+            temporary.replace(path)
+        return {key: swap.get(key) for key in ("active", "since_ms", "last_seen_ms", "count", "cleared_ms", "replaced")}
+
+    def _resume_swapped_seat(self, state):
+        """Opt-in: undo only the pause made for an account replacement, once the seat proves usable.
+
+        The proof is a /usage reading through the relay's own CLI taken after the
+        refusal ended, with no launch pause, the same checks as a manual resume,
+        and a fresh exit check. Without `auto_resume_after_swap` the pause stays
+        until an operator resumes it, as before.
+        """
+        evidence = self.root / "account-review.json"
+        swap = state["upstream_swap"]
+        if (not self.config.get("auto_resume_after_swap") or not evidence.exists() or swap["active"]
+                or state["sub"].get("schedulable") is not False or self.seat_pause.exists()):
+            return
+        runtime = state["runtime"]
+        reading = ((runtime.get("plan_usage") or {}).get("sync") or {}).get("last_success_at_ms")
+        if (type(reading) is not int or type(swap.get("cleared_ms")) is not int or reading <= swap["cleared_ms"]
+                or (runtime.get("launch_backoff") or {}).get("failures") != 0):
+            return
+        try:
+            self.require_schedule_ready(state)
+        except ManagementError:
+            return
+        if time.monotonic() < self.exit_retry_at:
+            return
+        try:
+            self.runtime("verify_exit")
+        except ManagementError:
+            self.exit_retry_at = time.monotonic() + 300
+            return
+        sub = self.sub("resume")
+        if not sub.get("schedulable"):
+            return
+        state["sub"] = sub
+        evidence.replace(self.root / ("account-review.%d.json" % int(time.time() * 1000)))
+        self.record("upstream_swap_resumed", replaced=swap.get("replaced"))
 
     def _pause_exhausted_seat(self, seat, sub):
         """Stop scheduling a seat whose quota is used up. In-flight turns are not touched."""

@@ -6,22 +6,34 @@ import math
 from pathlib import Path
 
 
-def current_account_needs_review(error, daemon_started_at):
+# The provider took the account behind this seat out of service and replaces it
+# itself ("当前绑定账号暂不可用，系统将自动处理"). The device and login stay valid.
+ACCOUNT_REFUSALS = {"account_needs_review": "native_account_needs_review",
+                    "account_banned": "native_account_unavailable"}
+
+
+def current_account_refusal(error, daemon_started_at):
+    """The failed check for an account the provider refused at its last sync, or None."""
     if not isinstance(error, dict) or error.get("kind") != "account_sync_failed":
-        return False
+        return None
     observed_at = error.get("at_ms")
     if type(observed_at) is not int or type(daemon_started_at) is not int or observed_at < daemon_started_at:
-        return False
+        return None
     detail = error.get("detail")
     prefix = "sync current account: unexpected status 403: "
     if not isinstance(detail, str) or not detail.startswith(prefix):
-        return False
+        return None
     try:
         response = json.loads(detail[len(prefix):])
     except ValueError:
-        return False
+        return None
     failure = response.get("error") if isinstance(response, dict) else None
-    return isinstance(failure, dict) and failure.get("code") == "account_needs_review"
+    code = failure.get("code") if isinstance(failure, dict) else None
+    return ACCOUNT_REFUSALS.get(code) if isinstance(code, str) else None
+
+
+def current_account_needs_review(error, daemon_started_at):
+    return current_account_refusal(error, daemon_started_at) == "native_account_needs_review"
 
 
 class NativeHealth:
@@ -93,10 +105,10 @@ class NativeHealth:
                 failed.append("native_control_authorization_revoked")
             if self.authorization_revoked(state):
                 failed.append("native_device_revoked")
-            elif same_binding and current_account_needs_review(
+            elif same_binding and (refusal := current_account_refusal(
                 identity.get("last_error"), state["daemon"].get("started_at_ms")
-            ):
-                failed.append("native_account_needs_review")
+            )):
+                failed.append(refusal)
             elif identity.get("last_error"):
                 failed.append("native_identity_error")
             return failed

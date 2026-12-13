@@ -1,4 +1,5 @@
 """Fixed-target NAS agent. Stops only the HTTP worker; native OAuth stays alive."""
+import hashlib
 import ipaddress
 import json
 import os
@@ -72,6 +73,19 @@ def sync_usage(config):
     raise ValueError("usage_sync_pending")
 
 
+def account(config):
+    """Plan and a digest of the organization behind the seat; never an address or a token."""
+    profile = Path(config["home"]) / ".rec/claude/accounts" / str(config["binding"]) / "config"
+    try:
+        organization = json.loads((profile / ".claude.json").read_bytes())["oauthAccount"]["organizationUuid"]
+        oauth = json.loads((profile / ".credentials.json").read_bytes())["claudeAiOauth"]
+        text = lambda value: value if isinstance(value, str) and 0 < len(value) <= 64 else None
+        return {"org": hashlib.sha256(organization.lower().encode()).hexdigest()[:16],
+                "subscription": text(oauth.get("subscriptionType")), "tier": text(oauth.get("rateLimitTier"))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def status(config):
     native = NativeHealth(config["home"], config["binding"])
     inspection = json.loads(run(["docker", "inspect", config["container"]]))[0]
@@ -81,7 +95,7 @@ def status(config):
     reports = {key: h[key] for key in WORKER_REPORTS if isinstance(h.get(key), dict)}
     if type(h.get("execution_slots")) is int:
         reports["execution_slots"] = h["execution_slots"]
-    return {**reports,
+    return {**reports, "account": account(config),
             "ok": True, "exit_guard": guard_status(config) if config.get("guard_file") else None,
             "official_windows": account_windows(config), "container_running": inspection["State"]["Running"],
             "container_started_at": inspection["State"]["StartedAt"],

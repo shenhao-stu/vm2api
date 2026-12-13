@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 from adapter import Limits, Rejection, RelayHandler, RelayServer, load_relay_key, request_trace
 from native_bridge_session import ContractError, NativeProviderError, NativeRateLimit, RequestRejected, Session, Turn
+from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, memory_pressure, session_key
 from native_health import NativeHealth, validate_official
 from native_bridge_session import history_shape, signature
@@ -564,6 +565,8 @@ class NativeHandler(RelayHandler):
             record["pool_lease_ms"] = round((time.monotonic() - lease_started) * 1000)
             process = getattr(session, "process", None)
             record["native_cli_reused"] = process is not None and process.poll() is None
+            # A launch that only probes whether launches may resume keeps its caller a short time.
+            session.policy_wait_seconds = POLICY_PROBE_SECONDS if launch_epoch else POLICY_WAIT_SECONDS
             before = set((session.directory / "dispatch").glob("*.consumed.json"))
             if launch_epoch is None and not record["native_cli_reused"]:
                 # The CLI went away between the check and the lease.

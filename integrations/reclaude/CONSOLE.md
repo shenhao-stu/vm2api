@@ -199,6 +199,42 @@ account, and the conversation's channel on this relay stays as it was. A reading
 older than twenty minutes closes nothing. `official_windows` from a browser reader
 stays supported for deployments that still run one.
 
+### When the provider replaces the account behind a seat
+
+ReClaude takes a seat's underlying account out of service and replaces it itself;
+its account sync then answers 403 `account_needs_review` or `account_banned`
+("当前绑定账号暂不可用，系统将自动处理"). The device and login stay valid, so this is
+not a revocation and no latch is set.
+
+- The worker's readiness check names it `native_account_needs_review` or
+  `native_account_unavailable`. While it holds, every request is answered 503
+  `native_not_ready` before a session is leased or a CLI started. Nothing is
+  dispatched, so a pool gives the same request to another account, which imports
+  the caller's history.
+- The manager pauses the seat's Sub2API account and keeps `account-review.json`.
+  Status reports `upstream_swap` (`active`, `since_ms`, `last_seen_ms`, `count`,
+  and after it ends `cleared_ms` and `replaced`, from a digest of the
+  organization the NAS agent reports in `runtime.account`). The digest and the
+  plan tier are the only account facts that leave the seat.
+- Scheduling stays paused until an operator resumes it. With
+  `auto_resume_after_swap: true` in the management configuration the manager
+  resumes its own pause once the refusal has ended, the worker has no launch
+  pause, a `/usage` reading through the relay's own CLI succeeded after the
+  refusal ended, the usual readiness checks pass and the exit check succeeds. An
+  operator's pause, a quota pause and a revocation are never undone by it.
+- A conversation that returns to the seat after the replacement is imported from
+  the caller's history without the thinking the previous account signed, tool
+  calls and results intact. The worker records a digest of the organization with
+  each completed turn (`organization.safe.json` beside the checkpoint) to know.
+  This is the relay's form of the genuine client's notice "Claude can't use
+  thinking from another organization": that notice is raised by a signed-in
+  client whose own login moved to another organization; a caller using an API key
+  through the relay never receives it.
+
+A launch waits at most 30 seconds for the provider's policy confirmation, and 15
+when it only probes whether launches may resume (800 launches confirmed in 2 s at
+the median and 13 s at the most). A caller used to wait 90.
+
 ### Multiple native accounts
 
 Repeat `--config` for each enrolled account on the same loopback management server. Give each configuration its own Relay ID, device binding, Sub2API account, state directory and fixed broker commands. All entries use the same panel authentication URL and browser origin. Each monitor refreshes its own account. A controller outage or device revocation is reported on that account's card. Start, stop and log requests carry the Relay ID in the path. Keep one native HOME, worker port, session directory, API key and usage ledger per account.
