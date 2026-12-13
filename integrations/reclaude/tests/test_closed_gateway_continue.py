@@ -54,7 +54,7 @@ class GatewayContinuation(unittest.TestCase):
         fresh = copy.deepcopy(old)
         fresh['messages'][-1]['content'].append({'type':'text','text':'Continue'})
         stamp = read_json(witness)
-        for variant in ('real_quota','wrong_grant','missing_witness','partial_stream','edited_tool','blank','other_session','denied','refusal','different_anchor'):
+        for variant in ('real_quota','wrong_grant','missing_witness','partial_stream','edited_tool','blank','denied','refusal','different_anchor'):
             changed = copy.deepcopy(fresh)
             trace = copy.deepcopy(events)
             proof = stamp.copy()
@@ -63,7 +63,6 @@ class GatewayContinuation(unittest.TestCase):
             if variant=='partial_stream': trace.insert(1,{'type':'stream_event','session_id':trace[0]['session_id']})
             if variant=='edited_tool': changed['messages'][-1]['content'][0]['content']='changed result'
             if variant=='blank': changed['messages'][-1]['content'][-1]['text']='  '
-            if variant=='other_session': trace[0]['session_id']='other'
             if variant=='refusal': trace[-2]['error']='refusal'
             if variant=='different_anchor': changed['messages'][0]=user('different input')
             if variant=='missing_witness': witness.unlink()

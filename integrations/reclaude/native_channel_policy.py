@@ -176,6 +176,28 @@ def consumed_text_extension(channels, identity, messages, final_user, signature)
     return None
 
 
+def appended_text_prior(consumed, messages, final_user, signature):
+    """The claimed request this one equals once its newly appended caller text is removed.
+
+    Tool results alone never prove a new turn: a client may report the same
+    history in another shape and so repeat a paid request under a new digest.
+    Text added after the exact claimed input does. At least one result block
+    must remain, and the appended blocks must be non-empty text.
+    """
+    index = next(i for i, message in enumerate(messages) if message is final_user)
+    blocks = final_user['content']
+    # A bounded number of trailing blocks, without altering upstream history.
+    for split in range(len(blocks) - 1, max(0, len(blocks) - 17), -1):
+        block = blocks[split]
+        if block['type'] != 'text' or not block['text'].strip():
+            break
+        prior = signature(messages[:index] + [{**final_user, 'content': blocks[:split]}]
+                          + messages[index + 1:])
+        if prior in consumed:
+            return prior
+    return None
+
+
 def select_channel(tenant, body, snapshot, *, native, session_identity,
                    allow_history_import=False, check_capacity=True):
     """Choose an existing directory, a new directory, or a rejection.
@@ -364,6 +386,28 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
                 if check_capacity and not (target and target.resident) and snapshot.resident_total >= snapshot.capacity:
                     return reject('native_session_capacity')
                 return Decision('reuse' if target else 'create', 'verified_overload_continuation',
+                                scope, request_sha, key)
+            # The caller sent a request this relay already claimed, and added its
+            # own text after it: it did not receive, or could not use, that turn's
+            # answer (an answer cut off inside its thinking, a turn that ended in a
+            # provider error) and now asks again in its own words. That is a turn
+            # the caller composed, not a repeat. It runs in a channel of its own
+            # from the caller's history; the claimed request stays consumed.
+            prior = appended_text_prior(snapshot.consumed, messages, final_user, native.signature)
+            if prior is not None:
+                key = native.signature(['native-claimed-extension-v1', scope, prior, request_sha])
+                # A channel prepared for this very request that never dispatched is used again.
+                target = next((c for c in channels if c.key == key), None)
+                if target and (target.status != 'prepared' or target.identity != identity):
+                    return reject('native_channel_ambiguous')
+                if not target and any(c.key == key for c in snapshot.channels):
+                    return reject('native_channel_collision')
+                if snapshot.memory_pressure:
+                    return reject('native_memory_pressure')
+                if (check_capacity and not (target and target.resident)
+                        and snapshot.resident_total >= snapshot.capacity):
+                    return reject('native_session_capacity')
+                return Decision('reuse' if target else 'create', 'verified_claimed_text_extension',
                                 scope, request_sha, key)
         return reject('request_already_consumed', 'tool_result_without_pending_owner')
     if len(owners) != 1:
