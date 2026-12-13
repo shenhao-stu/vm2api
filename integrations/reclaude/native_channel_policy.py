@@ -36,6 +36,7 @@ class Channel:
     sibling: PaidSibling | None = None
     completed: tuple[CompletedBoundary, ...] = ()
     tool_handoff: ToolHandoff | None = None
+    extendable_request: str | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class Snapshot:
     # Caller histories (signatures) that busy channels of this scope are serving now,
     # known from the lease before any claim of theirs is durable.
     inflight_requests: frozenset[str] = frozenset()
+    unbilled_retries: frozenset[tuple[str, Identity]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,7 @@ class Decision:
     channel_key: str | None = None
     sibling: PaidSibling | None = None
     tool_handoff: ToolHandoff | None = None
+    admission_reason: str | None = None
 
 
 def logical_key(tenant, session_id):
@@ -107,6 +110,11 @@ def consistent_snapshot(snapshot, native):
             or not digest(snapshot.logical_key) or not all(digest(s) for s in snapshot.consumed)
             or type(snapshot.inflight_requests) is not frozenset
             or not all(digest(s) for s in snapshot.inflight_requests)
+            or type(snapshot.unbilled_retries) is not frozenset
+            or any(not digest(request) or type(identity) is not Identity
+                   or identity.logical_key != snapshot.logical_key
+                   or request in snapshot.consumed
+                   for request, identity in snapshot.unbilled_retries)
             or any(type(c) is not Channel or type(c.identity) is not Identity
                    for c in snapshot.channels)):
         return False
@@ -119,6 +127,10 @@ def consistent_snapshot(snapshot, native):
                 or not all(digest(s) for s in (channel.key, channel.history_sha256,
                     channel.identity.logical_key, channel.identity.system_sha256,
                     channel.identity.anchor_sha256))):
+            return False
+        if channel.extendable_request is not None and (
+                channel.status != 'terminal_error' or not digest(channel.extendable_request)
+                or channel.extendable_request not in snapshot.consumed):
             return False
         if (type(channel.completed) is not tuple or len(channel.completed) > 8
                 or any(type(c) is not CompletedBoundary or type(c.length) is not int
@@ -139,6 +151,28 @@ def consistent_snapshot(snapshot, native):
     return True
 
 
+def consumed_text_extension(channels, identity, messages, final_user, signature):
+    """Match the exact consumed input after removing only newly appended caller text."""
+    candidates = [c for c in channels if c.identity == identity and c.extendable_request]
+    if not candidates:
+        return None
+    # Check a bounded number of trailing blocks without altering upstream history.
+    index = next(i for i, message in enumerate(messages) if message is final_user)
+    blocks = final_user['content']
+    for split in range(len(blocks) - 1, max(0, len(blocks) - 17), -1):
+        block = blocks[split]
+        if block['type'] != 'text' or not block['text'].strip():
+            break
+        prefix = messages[:index] + [{**final_user, 'content': blocks[:split]}] + messages[index+1:]
+        prior = signature(prefix)
+        parents = [c for c in candidates if c.extendable_request == prior]
+        if len(parents) == 1:
+            return parents[0].key
+        if parents:
+            break
+    return None
+
+
 def select_channel(tenant, body, snapshot, *, native, session_identity,
                    allow_history_import=False, check_capacity=True):
     """Choose an existing directory, a new directory, or a rejection.
@@ -152,8 +186,8 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
     messages = native.history_shape(body["messages"])
     request_sha = native.signature(messages)
 
-    def reject(code):
-        return Decision("reject", code, scope, request_sha)
+    def reject(code, reason=None):
+        return Decision("reject", code, scope, request_sha, admission_reason=reason)
 
     if (type(snapshot.capacity) is not int or not 1 <= snapshot.capacity <= 10
             or type(snapshot.resident_total) is not int or snapshot.resident_total < 0):
@@ -219,7 +253,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
     if any(c.status not in {"prepared", "idle", "awaiting_tools"} for c in channels):
         return reject("native_session_incomplete_no_replay")
     if request_sha in snapshot.consumed:
-        return reject("request_already_consumed")
+        return reject("request_already_consumed", "exact_history_claim")
 
     # This validates the entire caller tool graph without importing or executing it.
     # It also rejects missing/duplicate results, rather than dropping them to fit.
@@ -233,7 +267,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
     if meaningful != final_user['content']:
         normalized = [({**m, 'content': meaningful} if m is final_user else m) for m in messages]
         if native.signature(normalized) in snapshot.consumed:
-            return reject('request_already_consumed')
+            return reject('request_already_consumed', 'empty_text_normalized_claim')
     transferred = [c for c in channels if c.tool_handoff
                    and final_results.intersection(c.tool_handoff.tool_ids)]
     if transferred:
@@ -242,7 +276,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
         target = transferred[0]
         if (target.status != 'prepared' or target.tool_handoff.first_request != request_sha
                 or target.identity != identity):
-            return reject('request_already_consumed')
+            return reject('request_already_consumed', 'tool_handoff_mismatch')
         if snapshot.memory_pressure:
             return reject('native_memory_pressure')
         if check_capacity and not target.resident and snapshot.resident_total >= snapshot.capacity:
@@ -251,12 +285,18 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
     # Results for tools issued by an abandoned turn continue that completed
     # tool_use through the caller's own history, never through its channel.
     issued = snapshot.issued_tool_ids - snapshot.abandoned_tool_ids
-    if not (final_results & issued):
+    owners = [c for c in channels if final_results & c.pending_ids]
+    # A failed channel can still own issued IDs, even when its exact result
+    # submission was rejected before output or usage. Import that witnessed
+    # request into a fresh channel while keeping live owners authoritative.
+    retry_retired_tools = (bool(final_results & issued) and not owners and allow_history_import
+                           and (request_sha, identity) in snapshot.unbilled_retries)
+    if not (final_results & issued) or retry_retired_tools:
         # A verified tool-use terminal is also a completed upstream turn. Its
         # pending client tools do not own unrelated caller history. Only results
         # for our own issued tools need the strict owner path below.
         compatible = []
-        for channel in channels:
+        for channel in (() if retry_retired_tools else channels):
             if channel.identity != identity or (channel.status == 'prepared'
                     and channel.sibling and channel.sibling.first_request != request_sha):
                 continue
@@ -291,7 +331,6 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
         if any(c.key == key for c in snapshot.channels):
             return reject('native_channel_collision')
         return Decision('create', 'validated_caller_history', scope, request_sha, key)
-    owners = [c for c in channels if final_results & c.pending_ids]
     if not owners:
         # Old tool results may remain in a caller's merged Continue message.
         # Require the completed paid input plus newly appended text; tool-only
@@ -310,7 +349,20 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
             sibling = extensions[0]
             return Decision('create', 'verified_paid_user_extension', scope, request_sha,
                             sibling.key(native.signature), sibling=sibling)
-        return reject('request_already_consumed')
+        if allow_history_import:
+            parent = consumed_text_extension(snapshot.channels, identity, messages, final_user, native.signature)
+            if parent is not None:
+                key = native.signature(['native-overload-continuation-v1', scope, parent, request_sha])
+                target = next((c for c in channels if c.key == key), None)
+                if target and (target.status != 'prepared' or target.identity != identity):
+                    return reject('native_channel_ambiguous')
+                if snapshot.memory_pressure:
+                    return reject('native_memory_pressure')
+                if check_capacity and not (target and target.resident) and snapshot.resident_total >= snapshot.capacity:
+                    return reject('native_session_capacity')
+                return Decision('reuse' if target else 'create', 'verified_overload_continuation',
+                                scope, request_sha, key)
+        return reject('request_already_consumed', 'tool_result_without_pending_owner')
     if len(owners) != 1:
         return reject('native_channel_ambiguous')
     selected = owners[0]
@@ -325,7 +377,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
             return reject(str(error))
         handoff = prove_handoff(selected, messages, request_sha) if allow_history_import else None
         if not handoff:
-            return reject(str(error))
+            return reject(str(error), 'pending_tool_boundary_unverified')
         if snapshot.memory_pressure:
             return reject('native_memory_pressure')
         if check_capacity and snapshot.resident_total >= snapshot.capacity:

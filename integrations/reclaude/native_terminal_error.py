@@ -1,7 +1,29 @@
 """Read-only proof that one consumed request ended in a native server error."""
 import json
+import re
+from typing import NamedTuple
 
 from native_quota_rejection import accounted_usage
+
+
+ABORTED_TERMINAL_REASONS = frozenset({
+    'native_requested_an_unregistered_tool',
+    'native_stop_without_terminal_reason',
+    'native_structured_output_incomplete_no_replay',
+    'native_structured_output_invalid_no_replay',
+    'native_structured_output_too_large',
+})
+
+
+class TerminalFailure(NamedTuple):
+    request: str
+    overload: bool
+    closed_gateway: bool = False
+    aborted_local: bool = False
+
+    @property
+    def allows_text_extension(self):
+        return self.overload or self.closed_gateway or self.aborted_local
 
 
 def gateway_terminal(events, native_id):
@@ -20,6 +42,57 @@ def gateway_terminal(events, native_id):
     status = assistant.get('api_error_status')
     marker = {400: 'native_gateway_error_no_replay', 429: 'native_dispatch_already_consumed'}.get(status)
     return bool(marker and result.get('api_error_status') == status and marker in text)
+
+
+def closed_gateway_extension(events, native_id):
+    """The local gate's pre-stream failure ended without a model or tool result."""
+    if len(events) < 4 or any(e.get('session_id') != native_id for e in events):
+        return False
+    echoes, (status, assistant, result) = events[:-3], events[-3:]
+    marker = 'API Error: 400 native_gateway_error_no_replay'
+    message = assistant.get('message', {})
+    return (
+        all(e.get('type') == 'user' and e.get('message', {}).get('role') == 'user' for e in echoes)
+        and status.get('type') == 'system' and status.get('subtype') == 'status'
+        and gateway_terminal(events, native_id)
+        and assistant.get('error') == 'unknown' and assistant.get('api_error_status') == 400
+        and message.get('type') == 'message' and message.get('role') == 'assistant'
+        and message.get('stop_reason') == 'stop_sequence'
+        and message.get('content') == [{'type': 'text', 'text': marker}]
+        and result.get('result') == marker and result.get('subtype') == 'success'
+    )
+
+
+def overload_terminal(events, native_id):
+    """Recognize the native CLI's closed, pre-stream 529 for this grant only."""
+    if len(events) < 4 or any(e.get('session_id') != native_id for e in events):
+        return False
+    echoes, (status, assistant, result) = events[:-3], events[-3:]
+    if (any(e.get('type') != 'user' or e.get('message', {}).get('role') != 'user' for e in echoes)
+            or [status.get('type'), assistant.get('type'), result.get('type')] != ['system', 'assistant', 'result']
+            or status.get('subtype') != 'status'):
+        return False
+    message = assistant.get('message', {})
+    marker = result.get('result')
+    if not isinstance(marker, str):
+        return False
+    if assistant.get('error') == 'unknown':
+        matches = marker == 'API Error: Overloaded'
+    else:
+        matches = assistant.get('error') == 'server_error' and re.fullmatch(
+            r'API Error: 529 Overloaded\. This is a server-side issue, usually temporary — try again in a moment\. '
+            r'If it persists, check your inference gateway \([a-zA-Z0-9.\[\]:_-]+\)\.', marker
+        ) is not None
+    return (
+        matches and assistant.get('is_api_error_message') is True
+        and assistant.get('api_error_status') == result.get('api_error_status') == 529
+        and message.get('model') == '<synthetic>' and message.get('type') == 'message'
+        and message.get('role') == 'assistant' and message.get('stop_reason') == 'stop_sequence'
+        and message.get('content') == [{'type': 'text', 'text': marker}]
+        and result.get('is_error') is True and result.get('subtype') == 'success'
+        and result.get('terminal_reason') == 'api_error' and result.get('result') == marker
+        and type(result.get('num_turns')) is int and result['num_turns'] >= 1
+    )
 
 
 def terminal_usage(events, native_id):
@@ -109,6 +182,78 @@ def exhausted_output_then_local_retry(events, native_id, model):
                and final_usage[k] == initial[k] >= 0 for k in keys) and final_usage['output_tokens'] > 0
 
 
+def tool_stop_without_tools_then_local_retry(events, native_id, model):
+    """A single text-only turn ended with stop_reason=tool_use, then hit our local 429 guard."""
+    steps = [e for e in events if e.get('type') != 'system']
+    if (len(steps) < 9
+            or any(e.get('session_id') != native_id for e in steps)
+            or any(e.get('subtype') not in ('init', 'status', 'thinking_tokens')
+                   for e in events if e.get('type') == 'system')
+            or not gateway_terminal(steps[-2:], native_id)):
+        return False
+    prefix, tail = steps[:-5], steps[-5:]
+    if [e.get('type') for e in tail] != [
+            'rate_limit_event', 'user', 'rate_limit_event', 'assistant', 'result']:
+        return False
+    allowed, retry, rejected, denial, result = tail
+    limit = rejected.get('rate_limit_info') or {}
+    if ((allowed.get('rate_limit_info') or {}).get('status') not in ('allowed', 'allowed_warning')
+            or retry.get('isSynthetic') is not True or retry.get('message', {}).get('role') != 'user'
+            or limit.get('status') != 'rejected' or limit.get('resetsAt') is not None
+            or limit.get('rateLimitType') is not None or denial.get('error') != 'rate_limit'
+            or denial.get('api_error_status') != 429 or denial.get('api_error') or result.get('api_error')):
+        return False
+    if any(e.get('type') not in ('stream_event', 'assistant', 'user') for e in prefix):
+        return False
+    if any(e.get('error') or e.get('is_api_error_message')
+           for e in prefix if e.get('type') == 'assistant'):
+        return False
+    streams = [e.get('event') or {} for e in prefix if e.get('type') == 'stream_event']
+    if len(streams) < 5 or streams[0].get('type') != 'message_start' or streams[-1].get('type') != 'message_stop':
+        return False
+    if streams[-2].get('type') != 'message_delta':
+        return False
+    start, delta = streams[0], streams[-2]
+    message = start.get('message') or {}
+    if (message.get('role') != 'assistant' or message.get('type') != 'message'
+            or not message.get('id') or not model or message.get('model') != model
+            or message.get('content') != [] or message.get('stop_reason') is not None
+            or delta.get('delta', {}).get('stop_reason') != 'tool_use'):
+        return False
+    middle = streams[1:-2]
+    block_starts = [e for e in middle if e.get('type') == 'content_block_start']
+    block_stops = [e for e in middle if e.get('type') == 'content_block_stop']
+    if (not block_starts or len(block_starts) != len(block_stops)
+            or any(e.get('type') not in ('content_block_start', 'content_block_delta', 'content_block_stop')
+                   for e in middle)
+            or any((e.get('content_block') or {}).get('type') not in ('text', 'thinking')
+                   for e in block_starts)):
+        return False
+    final_usage = delta.get('usage', {})
+    initial = message.get('usage', {})
+    in_keys = ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
+    return (all(type(initial.get(k)) is int and type(final_usage.get(k)) is int
+                and final_usage[k] == initial[k] >= 0 for k in in_keys)
+            and type(initial.get('output_tokens')) is int and initial['output_tokens'] >= 0
+            and type(final_usage.get('output_tokens')) is int
+            and final_usage['output_tokens'] >= initial['output_tokens']
+            and final_usage['output_tokens'] > 0)
+
+
+def aborted_turn_terminal(aborted_reason, events, native_id):
+    """The worker killed both CLI and dispatch proxy after rejecting a local stream contract."""
+    if aborted_reason not in ABORTED_TERMINAL_REASONS or not events:
+        return False
+    if any(e.get('session_id') not in (None, native_id) for e in events):
+        return False
+    return any(
+        e.get('type') == 'stream_event'
+        and e.get('session_id') == native_id
+        and (e.get('event') or {}).get('type') == 'message_start'
+        for e in events
+    )
+
+
 def terminal_evidence(directory, state, claims):
     """The failed channel's current grant, with its own slice of the CLI output."""
     def read(path):
@@ -136,6 +281,11 @@ def terminal_evidence(directory, state, claims):
         gateway_path = directory / 'dispatch' / (grant_id + '.gateway-error.json')
         gateway = read(gateway_path) if gateway_path.exists() else {}
         status = gateway.get('status') if gateway.get('id') == grant_id else None
+        aborted_path = directory / 'dispatch' / (grant_id + '.aborted-terminal.json')
+        aborted = read(aborted_path) if aborted_path.exists() else {}
+        aborted_reason = (aborted.get('reason')
+                          if aborted.get('id') == grant_id and aborted.get('session_id') == native_id
+                          else None)
         if (receipt.get('id') != grant_id or receipt.get('session_id') != native_id
                 or receipt.get('model') != grant.get('model')
                 or type(final.get('upstream_attempts')) is not int
@@ -153,28 +303,49 @@ def terminal_evidence(directory, state, claims):
             events = [json.loads(line) for line in stream.read(2 * 1024 * 1024 + 1).splitlines() if line.strip()]
         return {'request': request, 'native_id': native_id, 'model': grant.get('model'), 'final': final,
                 'gateway': status if type(status) is int and status in (502, 503, 504) else None,
+                'aborted_reason': aborted_reason if aborted_reason in ABORTED_TERMINAL_REASONS else None,
+                'pending_ids': claim.get('pending_ids'),
                 'events': events}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
-def failed_request(directory, state, claims):
+def terminal_failure(directory, state, claims):
     """The old request remains consumed; this proof only retires its broken CLI."""
     try:
         found = terminal_evidence(directory, state, claims)
         if found is None:
             return None
         final, events, native_id = found['final'], found['events'], found['native_id']
-        complete = final['denied'] == 0 and terminal_usage(events, native_id) is not None
+        is_overload = final['denied'] == 0 and overload_terminal(events, native_id)
+        complete = is_overload or (final['denied'] == 0 and terminal_usage(events, native_id) is not None)
         # Header failure can have unknown provider cost. Keep the old grant
         # consumed; this only permits a different, newly authored caller turn.
         complete = complete or (found['gateway'] is not None and gateway_terminal(events, native_id))
         complete = complete or (final['denied'] == 1 and interrupted_terminal(events, native_id))
         if not complete and final['denied'] == final['upstream_attempts'] == len(claims) == 1:
             complete = exhausted_output_then_local_retry(events, native_id, found['model'])
-        return found['request'] if complete else None
+        aborted_local = False
+        if not complete and not found['pending_ids']:
+            if aborted_turn_terminal(found['aborted_reason'], events, native_id):
+                complete = aborted_local = True
+            elif final['denied'] == 1 and tool_stop_without_tools_then_local_retry(
+                    events, native_id, found['model']):
+                complete = aborted_local = True
+        if not complete:
+            return None
+        closed_gateway = (
+            found['gateway'] == 502 and final['denied'] == 0
+            and not found['pending_ids'] and closed_gateway_extension(events, native_id)
+        )
+        return TerminalFailure(found['request'], is_overload, closed_gateway, aborted_local)
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def failed_request(directory, state, claims):
+    result = terminal_failure(directory, state, claims)
+    return result.request if result else None
 
 
 def unbilled_gateway_failure(directory, state, claims):

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 import test_native_configuration_channels as fixtures
-from native_bridge_session import ContractError, history_shape, signature
+from native_bridge_session import ContractError, history_shape, initial_request, signature
 from native_channel_store import UNBILLED_REDISPATCHES, read_json, write_json
 from native_http import refused_unbilled
 from native_terminal_error import failed_request, unbilled_gateway_failure
@@ -30,7 +30,7 @@ class UnbilledRefusalTests(unittest.TestCase):
     tearDown = fixtures.ChannelTests.tearDown
     new_pool = fixtures.ChannelTests.new_pool
 
-    def refuse(self, status=503, events=None, final=None):
+    def refuse(self, status=503, events=None, final=None, prior_usage=False):
         """Dispatch self.body once and leave the evidence of a gateway failure."""
         with self.pool.lease('tenant-a', self.body) as active:
             active.caller_request_sha = signature(history_shape(self.body['messages']))
@@ -45,8 +45,39 @@ class UnbilledRefusalTests(unittest.TestCase):
             active.dispatch_process = None
             active.failed = True
             active.checkpoint('failed')
+            if prior_usage:
+                events = refusal(active.native_id, modelUsage={grant['model']: {
+                    'inputTokens': 3, 'outputTokens': 2,
+                    'cacheReadInputTokens': 0, 'cacheCreationInputTokens': 0}})
+                events[-1].update(num_turns=2, total_cost_usd=0.01)
             self.write(active, events or refusal(active.native_id))
         return active
+
+    def test_unbilled_tool_result_can_retry_without_repeating_the_tool_call(self):
+        tool_id = 'toolu_read'
+        self.body['tools'] = [{'name': 'Read', 'input_schema': {'type': 'object'}}]
+        assistant = [{'type': 'tool_use', 'id': tool_id, 'name': 'Read', 'input': {'path': 'sample.txt'}}]
+        with self.pool.lease('tenant-a', self.body) as active:
+            history = fixtures.ChannelTests.completed(self, active, self.body, assistant, pending=(tool_id,))
+        result = {'type': 'tool_result', 'tool_use_id': tool_id, 'content': 'sample'}
+        self.body['messages'] = history + [{'role': 'user', 'content': [result]}]
+        first = self.refuse(final={'upstream_attempts': 2, 'denied': 0}, prior_usage=True)
+        self.assertTrue(refused_unbilled(first))
+        original_grants = sorted((first.directory / 'dispatch').glob('*.consumed.json'))
+        self.pool.close()
+        self.pool = self.new_pool()
+
+        changed = copy.deepcopy(self.body)
+        changed['messages'][-1]['content'][0]['content'] = 'different tool output'
+        with self.assertRaisesRegex(ContractError, '^request_already_consumed$'):
+            with self.pool.lease('tenant-a', changed):
+                self.fail('an altered tool result has no retry proof')
+        with self.pool.lease('tenant-a', self.body) as retry:
+            self.assertNotEqual(retry.directory, first.directory)
+            imported, tail = initial_request(self.body, allow_history_import=True)
+            self.assertEqual(imported, history_shape(history))
+            self.assertEqual(tail, history_shape(self.body['messages'])[-1]['content'])
+        self.assertEqual(sorted((first.directory / 'dispatch').glob('*.consumed.json')), original_grants)
 
     def write(self, active, events):
         (active.directory / 'stdout.private.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))

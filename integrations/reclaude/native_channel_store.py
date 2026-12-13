@@ -14,7 +14,7 @@ from native_paid_sibling import CompletedBoundary, PaidSibling
 from native_channel_policy import Channel, Identity, Snapshot, request_identity
 from native_quota_rejection import rejected_request, retired_request
 from native_tool_handoff import ToolHandoff
-from native_terminal_error import failed_request, unbilled_gateway_failure
+from native_terminal_error import terminal_failure, unbilled_gateway_failure
 
 
 # An unknown terminal may still be executing upstream. Only after the channel's
@@ -173,6 +173,7 @@ class ChannelStore:
             return None
         channels, consumed, issued_tools = [], set(), set()
         unbilled = {}
+        unbilled_retries = set()
         complete, unknown = True, False
         paid = {}
         # A channel whose own turn failed or never reached a terminal is
@@ -217,7 +218,8 @@ class ChannelStore:
             rejected = rejected_request(directory, state, claim_values, time.time(), requested_model=requested_model) if status == 'failed' else None
             retired_quota = rejected or (retired_request(directory, state, claim_values, time.time(),
                                                         requested_model=requested_model) if status == 'failed' else None)
-            terminal_error = failed_request(directory, state, claim_values) if status == 'failed' else None
+            terminal = terminal_failure(directory, state, claim_values) if status == 'failed' else None
+            terminal_error = terminal.request if terminal else None
             refused_unbilled = (unbilled_gateway_failure(directory, state, claim_values)
                                 if terminal_error and not retired_quota else None)
             if refused_unbilled:
@@ -334,6 +336,8 @@ class ChannelStore:
                     raise ValueError('invalid tool handoff')
             except (KeyError, TypeError, ValueError):
                 raise native.ContractError('native_channel_evidence_unknown') from None
+            if refused_unbilled:
+                unbilled_retries.add((refused_unbilled, identity))
             boundaries = []
             for claim in sorted(completed, key=lambda c: c['history_length'], reverse=True)[:8]:
                 digest, count = claim['history_sha256'], claim['history_length']
@@ -352,7 +356,8 @@ class ChannelStore:
                                     resident=entry is not None, busy=busy,
                                     pending_ids=pending, history_controls=controls,
                                     history_pending=pending_witness, paid_input=paid_input, sibling=sibling,
-                                    completed=tuple(boundaries), tool_handoff=tool_handoff))
+                                    completed=tuple(boundaries), tool_handoff=tool_handoff,
+                                    extendable_request=terminal_error if status == 'terminal_error' and terminal.allows_text_extension else None))
         consumed.update(request for request, failures in unbilled.items()
                         if failures > UNBILLED_REDISPATCHES)
         parents = {c.key: c.identity for c in channels}
@@ -377,7 +382,8 @@ class ChannelStore:
                         abandoned=frozenset(abandoned),
                         abandoned_requests=frozenset(abandoned_requests & consumed),
                         abandoned_tool_ids=frozenset(abandoned_tools - live_tools),
-                        inflight_requests=frozenset(inflight_requests))
+                        inflight_requests=frozenset(inflight_requests),
+                        unbilled_retries=frozenset(pair for pair in unbilled_retries if pair[0] not in consumed))
 
     def bind(self, session, request_sha, grant_id):
         directory = session.directory / 'caller-grants'

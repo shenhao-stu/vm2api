@@ -68,13 +68,14 @@ class ReplyCache:
             handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".reply-")
             with os.fdopen(handle, "w") as file:
                 file.write(document)
-            os.replace(temporary, path)
-            self.prune(path.parent)
+            with self.lock:
+                os.replace(temporary, path)
+                self.prune(path.parent, newest=path)
         except OSError:
             return False
         return True
 
-    def prune(self, directory):
+    def prune(self, directory, *, newest=None):
         """Drop expired answers and keep only the newest few per caller session."""
         now = self.clock()
         kept = []
@@ -86,8 +87,9 @@ class ReplyCache:
             if now - modified > self.ttl_seconds:
                 path.unlink(missing_ok=True)
             else:
-                kept.append((modified, path))
-        for _, path in sorted(kept)[:-self.per_scope]:
+                # A clock correction or coarse mtime must not evict this write.
+                kept.append((path == newest, modified, path))
+        for _, _, path in sorted(kept)[:-self.per_scope]:
             path.unlink(missing_ok=True)
 
     def sweep(self):
@@ -98,12 +100,13 @@ class ReplyCache:
         except OSError:
             return removed
         for directory in directories:
-            self.prune(directory)
-            try:
-                directory.rmdir()
-                removed += 1
-            except OSError:
-                pass
+            with self.lock:
+                self.prune(directory)
+                try:
+                    directory.rmdir()
+                    removed += 1
+                except OSError:
+                    pass
         return removed
 
     def load(self, scope, request, model):

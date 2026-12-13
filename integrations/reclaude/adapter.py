@@ -76,12 +76,14 @@ class Rejection(Exception):
 # What the caller should do after a refusal that protects an already dispatched
 # request. The message keeps the code first, so matching on the code still works.
 GUIDANCE = {
+    "history_prefix_mismatch":
+        "这次续接的历史与已记录的对话不一致。请等同一会话的其他回复结束，核对工具结果后，从最新回复继续。",
     "request_already_consumed":
-        "这条请求已经发给上游并计入一次调用，不能原样重发。请发送新的内容继续；"
-        "如果客户端反复重发同一条请求，请用 /new 开启新会话。",
+        "重复执行保护已拦截本次请求。请先核对上一条回复和工具执行结果。"
+        "如果当前会话持续报错，可用 /new 开启新会话，仅继续尚未完成的步骤。",
     "native_request_consumed_no_replay":
-        "这条请求已发给上游，但结果没有完整返回，无法确认是否已执行，因此不会重发。"
-        "请停止重试，先核对上一步工具是否已执行，再用 /new 开启新会话，仅提交尚未执行的任务。",
+        "这条请求已发给上游，但结果没有完整返回，为防重复执行已阻断原样重放。"
+        "请勿重发同一内容；先核对上一步工具是否已执行，可直接发送新指令（如“继续”）在当前会话续接，或用 /new 开启新会话。",
     "native_upstream_gateway_error":
         "上游网关拒绝了这次调用，没有产生输出，也没有计入用量。可以原样重试；连续失败时请稍后再试。",
     "native_request_in_flight_no_replay":
@@ -611,7 +613,14 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self.server.inference.release()
 
     def send_error_json(self, status, code, details=None):
-        guidance = GUIDANCE.get(code) or (NO_REPLAY_GUIDANCE if code.endswith("_no_replay") else None)
+        if (code == "native_request_consumed_no_replay" and isinstance(details, dict)
+                and details.get("upstream_type") == "rate_limit_error"):
+            guidance = (
+                "当前席位该模型触发上游额度限制，已阻断自动重放；系统已自动标记冷却，"
+                "请直接发送下一条消息（如“继续”），将自动切换可用席位续接当前会话，无需 /clear。"
+            )
+        else:
+            guidance = GUIDANCE.get(code) or (NO_REPLAY_GUIDANCE if code.endswith("_no_replay") else None)
         error = {"type": "api_error", "code": code, "message": code + "：" + guidance if guidance else code}
         if details:
             error["details"] = details

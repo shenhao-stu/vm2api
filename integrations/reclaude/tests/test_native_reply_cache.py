@@ -270,6 +270,18 @@ class ReplyCacheStore(unittest.TestCase):
         self.assertFalse(self.cache.store(self.scope, "b" * 64, "m", self.message, ["x" * 3000]))
         self.assertEqual(list(Path(self.temp.name).rglob("*.json")), [])
 
+    def test_pruning_never_discards_the_answer_just_completed(self):
+        import os
+        # Older files may have newer mtimes after a wall clock correction.
+        for key in ("2" * 64, "3" * 64):
+            self.assertTrue(self.cache.store(self.scope, key, "m", self.message, []))
+            later = time.time() + 1
+            os.utime(self.cache.path(self.scope, key), (later, later))
+        fresh = "1" * 64
+        self.assertTrue(self.cache.store(self.scope, fresh, "m", self.message, []))
+        self.assertIsNotNone(self.cache.load(self.scope, fresh, "m"))
+        self.assertEqual(len(list((self.cache.root / self.scope).glob("*.json"))), 2)
+
     def test_keeps_only_recent_answers_and_sweeps_expired_sessions(self):
         for index, request in enumerate(("1" * 64, "2" * 64, "3" * 64)):
             self.assertTrue(self.cache.store(self.scope, request, "m", self.message, []))

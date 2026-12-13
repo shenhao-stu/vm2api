@@ -6,12 +6,15 @@ export function safeNativeRelayError(status, error, model) {
 
   const details = consumed ? { no_replay: true } : {}
   const quota = error?.details
-  if (consumed && quota?.upstream_type === 'gateway_error' && [502, 503, 504].includes(quota.upstream_status)) {
-    return {
-      type: 'api_error', code,
-      message: `ReClaude gateway returned HTTP ${quota.upstream_status}. This request was dispatched once. To continue with new input and the same local history, use claude --resume <session-id> --fork-session.`,
-      details: { ...details, upstream_type: 'gateway_error', upstream_status: quota.upstream_status },
-    }
+  let message = code
+  if (
+    consumed &&
+    typeof error?.message === 'string' &&
+    error.message.startsWith(`${code}：`) &&
+    error.message.length <= 240 &&
+    !/[\u0000-\u001f\u007f]/.test(error.message)
+  ) {
+    message = error.message
   }
   if (
     quota?.upstream_type === 'rate_limit_error' &&
@@ -27,6 +30,33 @@ export function safeNativeRelayError(status, error, model) {
     if (Number.isSafeInteger(quota.reset_at) && quota.reset_at > 0 && quota.reset_at <= 253402300799) {
       details.reset_at = quota.reset_at
     }
+    if (quota.api_error === 'usage_limit_reached' || quota.api_error === 'model_requires_usage_credits') {
+      details.api_error = quota.api_error
+    }
+    if (quota.quota_scope === 'account' || quota.quota_scope === 'model') {
+      details.quota_scope = quota.quota_scope
+    }
+    if (quota.quota_family === 'fable') {
+      details.quota_family = 'fable'
+    }
+    if (
+      typeof quota.weekly_utilization === 'number' &&
+      Number.isFinite(quota.weekly_utilization) &&
+      quota.weekly_utilization >= 1 &&
+      quota.weekly_utilization <= 1000000
+    ) {
+      details.weekly_utilization = quota.weekly_utilization
+    }
+  } else if (
+    consumed &&
+    quota?.upstream_type === 'gateway_error' &&
+    (quota.upstream_status === 502 || quota.upstream_status === 503 || quota.upstream_status === 504)
+  ) {
+    details.upstream_type = 'gateway_error'
+    details.upstream_status = quota.upstream_status
+    if (message === code) {
+      message = `ReClaude gateway returned HTTP ${quota.upstream_status}. This request was dispatched once. To continue with new input and the same local history, use claude --resume <session-id> --fork-session.`
+    }
   }
-  return { type: 'api_error', code, message: code, ...(Object.keys(details).length ? { details } : {}) }
+  return { type: 'api_error', code, message, ...(Object.keys(details).length ? { details } : {}) }
 }

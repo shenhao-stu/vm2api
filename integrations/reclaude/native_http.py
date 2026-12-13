@@ -304,6 +304,9 @@ class NativeHandler(RelayHandler):
                 try:
                     return context, context.__enter__()
                 except ContractError as error:
+                    reason = getattr(error, 'admission_reason', None)
+                    if reason:
+                        record['admission_reason'] = reason
                     if (not may_wait or str(error) not in ADMISSION_WAIT_CODES
                             or expired.is_set()):
                         raise

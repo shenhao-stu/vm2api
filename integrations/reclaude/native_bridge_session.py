@@ -31,6 +31,13 @@ STRUCTURED_RESPONSE_LIMIT = 16 * 1024 * 1024
 # ReClaude's launcher syncs account config over the network before the CLI
 # exists; a transient timeout exits with zero model dispatches. Relaunch once.
 POLICY_LAUNCH_ATTEMPTS = 2
+ABORTED_TERMINAL_REASONS = frozenset({
+    "native_requested_an_unregistered_tool",
+    "native_stop_without_terminal_reason",
+    "native_structured_output_incomplete_no_replay",
+    "native_structured_output_invalid_no_replay",
+    "native_structured_output_too_large",
+})
 
 
 class ContractError(ValueError):
@@ -705,6 +712,7 @@ class Session:
         self.reader = None
         self.native_id = str(uuid.uuid4())
         self.failed = False
+        self.abort_terminal_reason = None
         self.result = None
         self.result_message_id = None
         self.last_native_message_id = None
@@ -1406,6 +1414,7 @@ class Session:
             raise RequestRejected("session_busy")
         mutation_started = False
         initialization_boundary = None
+        self.abort_terminal_reason = None
         try:
             if self.failed:
                 raise ContractError("session_failed_no_replay")
@@ -1576,8 +1585,6 @@ class Session:
                         converted_events = [converted]
                     if event.get("type") == "message_stop":
                         if not turn.message or not turn.message.get("stop_reason"):
-                            self.failed = True
-                            self.close()
                             raise ContractError("native_stop_without_terminal_reason")
                         if turn.message['stop_reason'] == 'refusal':
                             # A refusal may have no assistant UUID. Preserve its
@@ -1633,6 +1640,8 @@ class Session:
                 raise RequestRejected(str(exc)) from None
             if not mutation_started:
                 raise RequestRejected(str(exc)) from None
+            if str(exc) in ABORTED_TERMINAL_REASONS:
+                self.abort_terminal_reason = str(exc)
             self.failed = True
             self.close()
             raise
@@ -1775,7 +1784,46 @@ class Session:
             if self.dispatch_process.stdout:
                 self.dispatch_process.stdout.close()
         if self.failed:
+            self._write_aborted_terminal()
             self.checkpoint("failed")
+
+    def _write_aborted_terminal(self):
+        if (self.abort_terminal_reason not in ABORTED_TERMINAL_REASONS
+                or not self.last_grant_id
+                or (self.process is not None and self.process.poll() is None)
+                or (self.dispatch_process is not None and self.dispatch_process.poll() is None)
+                or (self.reader is not None and self.reader is not threading.current_thread()
+                    and self.reader.is_alive())):
+            return
+        dispatch_dir = self.directory / "dispatch"
+        consumed = dispatch_dir / (self.last_grant_id + ".consumed.json")
+        target = dispatch_dir / (self.last_grant_id + ".aborted-terminal.json")
+        if not consumed.is_file() or consumed.is_symlink() or target.exists():
+            return
+        temp = target.with_suffix(".tmp")
+        try:
+            with os.fdopen(
+                os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w"
+            ) as out:
+                json.dump(
+                    {
+                        "id": self.last_grant_id,
+                        "session_id": self.native_id,
+                        "reason": self.abort_terminal_reason,
+                    },
+                    out,
+                    sort_keys=True,
+                )
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, target)
+            descriptor = os.open(dispatch_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError:
+            temp.unlink(missing_ok=True)
 
 
 def mcp(directory):

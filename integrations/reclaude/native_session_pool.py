@@ -13,6 +13,13 @@ import uuid
 from native_bridge_session import ContractError, initial_request, native_options
 
 
+def check_admission(decision):
+    if decision.action == 'reject':
+        error = ContractError(decision.code)
+        error.admission_reason = decision.admission_reason
+        raise error
+
+
 def memory_pressure(path, high_bytes):
     if high_bytes == 0:
         return False
@@ -230,8 +237,7 @@ class SessionPool:
                             tenant, body, snapshot, native=native,
                             session_identity=session_identity,
                             allow_history_import=self.allow_history_import, check_capacity=False)
-                        if decision.action == 'reject':
-                            raise ContractError(decision.code)
+                        check_admission(decision)
                         key = decision.channel_key
                 entry = self.entries.get(key)
                 if entry is not None:
@@ -261,8 +267,7 @@ class SessionPool:
                             decision = select_channel(
                                 tenant, body, snapshot, native=native, session_identity=session_identity,
                                 allow_history_import=True, check_capacity=False)
-                            if decision.action == 'reject':
-                                raise ContractError(decision.code)
+                            check_admission(decision)
                     if decision and decision.action == 'create':
                         session = self.channel_store.prepare_channel(decision, body, self.factory, self.recover)
                     else:
