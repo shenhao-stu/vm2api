@@ -1,11 +1,10 @@
-import { useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronDown } from 'lucide-react'
+import { RefreshCw, TriangleAlert } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useNow } from '@/hooks/use-now'
-import { Button } from '@/components/ui/button'
 import {
   Dialog,
   DialogContent,
@@ -22,15 +21,18 @@ import {
 import { isOpen } from './native-relay-onboarding-state'
 import {
   relayPollMs,
-  relayState,
   supportsUsageSync,
   type NativeRelay,
 } from './native-relay-state'
-import { FleetSummary } from './relay/fleet-summary'
-import { RELAY_GRID } from './relay/layout'
+import { RACK_FOOT_BUTTON, RACK_PANEL, RackZone } from './rack-chrome'
+import { fleetSummary, seatShortNames, seatZones } from './relay/fleet-model'
+import { SEAT_BLADE_MIN } from './relay/layout'
 import { syncErrorText } from './relay/plan-usage-model'
 import { RelayLogsView, type RelayLogs } from './relay/relay-logs'
-import { SeatCard } from './relay/seat-card'
+import { RelayRackHead } from './relay/relay-rack'
+import { SeatBlade } from './relay/seat-blade'
+import { SeatDetailsDialog } from './relay/seat-details'
+import type { SeatActionKey } from './relay/seat-menu'
 import { relayKey as key, useRelayOnboarding } from './use-relay-onboarding'
 
 const endpoint = '/api/panel/native-relays'
@@ -70,7 +72,18 @@ function reportSync(data: unknown) {
   else toast.success('已请求同步额度，读数稍后更新')
 }
 
-export function NativeRelays({ enabled }: { enabled: boolean }) {
+/**
+ * ReClaude 席位池。和下面的 VM 机架是同一种面板：机架头、按状态分段、刀片网格。
+ * `tail` 是排在席位后面的其他 Relay 分段（Airoam）；这个控制器没有原生 Relay 时，
+ * 它单独成一块面板。
+ */
+export function NativeRelays({
+  enabled,
+  tail,
+}: {
+  enabled: boolean
+  tail?: ReactNode
+}) {
   const qc = useQueryClient()
   const now = useNow()
   const [action, setAction] = useState<{
@@ -78,6 +91,7 @@ export function NativeRelays({ enabled }: { enabled: boolean }) {
     verb: 'start' | 'stop'
   } | null>(null)
   const [logTarget, setLogTarget] = useState<NativeRelay | null>(null)
+  const [detailId, setDetailId] = useState<string | null>(null)
   const [seatsOpen, setSeatsOpenState] = useState(readSeatsOpen)
   const setSeatsOpen = (open: boolean) => {
     setSeatsOpenState(open)
@@ -149,15 +163,20 @@ export function NativeRelays({ enabled }: { enabled: boolean }) {
     },
   })
   const flow = useRelayOnboarding(enabled)
+  const items = useMemo(() => query.data?.items ?? [], [query.data])
+  const summary = useMemo(() => fleetSummary(items, now), [items, now])
+  const names = useMemo(() => seatShortNames(items), [items])
+  const zones = useMemo(() => seatZones(items, now), [items, now])
   if (!enabled) return null
-  const items = query.data?.items ?? []
   const joining = flow.sessions.filter(isOpen)
-  // 没有 Relay 也没有启用接入入口的控制器不显示这个区块。
-  if (!query.error && !items.length && !flow.view) return null
-  const serving = items.filter(
-    (relay) => relayState(relay, now) === '运行中'
-  ).length
-  // 组织号只存在接入记录里；接入结束超过一天的席位读不到，卡片上就不显示。
+  // 没有 Relay 也没有启用接入入口的控制器不显示席位池；其他 Relay 单独成一块。
+  if (!query.error && !items.length && !flow.view)
+    return tail ? (
+      <section className={cn(RACK_PANEL, 'mb-5')} aria-label='其他 Relay'>
+        {tail}
+      </section>
+    ) : null
+  // 组织号只存在接入记录里；接入结束超过一天的席位读不到，详情里就不显示。
   const orgs = new Map(
     flow.sessions.flatMap((session) =>
       session.result.relay_id
@@ -166,111 +185,125 @@ export function NativeRelays({ enabled }: { enabled: boolean }) {
     )
   )
   const syncSupported = items.some(supportsUsageSync)
-  const cards = joining.length + items.length
+  const node =
+    items.length && items.every((relay) => relay.node === items[0].node)
+      ? items[0].node
+      : null
+  const detail = items.find((relay) => relay.id === detailId) ?? null
+  const act = (relay: NativeRelay, verb: SeatActionKey) => {
+    if (verb === 'sync') sync.mutate(relay)
+    else if (verb === 'logs') setLogTarget(relay)
+    else if (verb === 'details') setDetailId(relay.id)
+    else setAction({ relay, verb })
+  }
   return (
-    <section className='mb-5 space-y-3' aria-label='原生 Relay'>
-      <div className='flex flex-wrap items-center justify-between gap-2'>
-        <div className='flex flex-wrap items-baseline gap-x-2 gap-y-0.5'>
-          <h2 className='font-semibold'>原生 Relay</h2>
-          <span className='text-xs text-muted-foreground'>ReClaude 席位池</span>
-          {items.length ? (
-            <span className='text-xs text-muted-foreground tabular-nums'>
-              {serving}/{items.length} 运行中
-              {joining.length ? ` · ${joining.length} 个接入中` : ''}
-            </span>
-          ) : null}
-        </div>
-        <div className='flex items-center gap-2'>
-          {cards ? (
-            <Button
-              variant='ghost'
-              size='sm'
-              aria-expanded={seatsOpen}
-              aria-controls='native-relay-seats'
-              onClick={() => setSeatsOpen(!seatsOpen)}
-            >
-              <ChevronDown
-                aria-hidden='true'
-                className={cn(
-                  'motion-safe:transition-transform',
-                  !seatsOpen && '-rotate-90'
-                )}
-              />
-              {seatsOpen ? '收起席位' : `展开 ${cards} 个席位`}
-            </Button>
-          ) : null}
-          <Button
-            variant='outline'
-            size='sm'
-            disabled={query.isFetching}
-            onClick={() => {
-              void query.refetch()
-              void flow.refresh()
-            }}
-          >
-            刷新状态
-          </Button>
-          <OnboardingButton flow={flow} />
-        </div>
-      </div>
+    <section className={cn(RACK_PANEL, 'mb-5')} aria-label='原生 Relay'>
+      <RelayRackHead
+        summary={summary}
+        node={node}
+        now={now}
+        open={seatsOpen}
+        onToggle={() => setSeatsOpen(!seatsOpen)}
+      />
       {query.error ? (
         <p
           role='status'
-          className='flex flex-wrap items-center gap-2 rounded-[10px] px-3.5 py-2 text-xs shadow-[inset_0_0_0_1px_var(--hairline)]'
-          style={{
-            color: 'var(--status-warn)',
-            backgroundColor: 'var(--status-warn-bg)',
-          }}
+          className='flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-[color:var(--hairline)] px-4 py-2 text-xs text-muted-foreground'
         >
+          <TriangleAlert
+            aria-hidden='true'
+            className='size-3.5 shrink-0 text-[color:var(--status-warn)]'
+          />
           <span>
             原生 Relay 状态暂不可用：{query.error.message}
             {items.length ? '。下面是上一次读到的状态。' : ''}
           </span>
           <button
             type='button'
-            className='cursor-pointer underline underline-offset-2'
+            className='cursor-pointer text-foreground underline underline-offset-2'
             onClick={() => void query.refetch()}
           >
             重新读取
           </button>
         </p>
       ) : null}
-      {items.length ? <FleetSummary relays={items} now={now} /> : null}
-      {!items.length && !joining.length && !query.error ? (
-        <p className='rounded-[10px] px-6 py-8 text-center text-sm text-muted-foreground shadow-[inset_0_0_0_1px_var(--hairline)]'>
-          还没有原生
-          Relay。添加一个席位：选出口、完成一次设备授权，其余步骤自动完成。
-        </p>
-      ) : null}
+      <div id='native-relay-seats' hidden={!seatsOpen}>
+        {!items.length && !joining.length && !query.error ? (
+          <p className='m-0 px-6 py-8 text-center text-sm text-muted-foreground'>
+            还没有原生
+            Relay。添加一个席位：选出口、完成一次设备授权，其余步骤自动完成。
+          </p>
+        ) : null}
+        {zones.map((zone) => (
+          <RackZone
+            key={zone.key}
+            tone={zone.tone}
+            label={zone.label}
+            count={zone.relays.length}
+            hint={zone.hint}
+            color={zone.color}
+            minBlade={SEAT_BLADE_MIN}
+          >
+            {zone.relays.map((relay) => (
+              <SeatBlade
+                key={relay.id}
+                relay={relay}
+                name={names.get(relay.id) ?? relay.name}
+                now={now}
+                busy={change.isPending}
+                syncing={syncing.has(relay.id)}
+                syncSupported={syncSupported}
+                onSchedule={(checked) =>
+                  change.mutate({
+                    relay,
+                    verb: checked ? 'resume_schedule' : 'pause_schedule',
+                  })
+                }
+                onAction={(verb) => act(relay, verb)}
+              />
+            ))}
+          </RackZone>
+        ))}
+        {joining.length ? (
+          <RackZone
+            tone='none'
+            label='接入中'
+            count={joining.length}
+            hint='新席位正在接入，完成后自动加入席位池'
+            color='var(--select-solid)'
+            minBlade={SEAT_BLADE_MIN}
+          >
+            {joining.map((session) => (
+              <OnboardingCard
+                key={session.seat}
+                session={session}
+                flow={flow}
+              />
+            ))}
+          </RackZone>
+        ) : null}
+        {tail}
+      </div>
       <div
-        id='native-relay-seats'
-        hidden={!seatsOpen}
-        className={cn(RELAY_GRID, 'items-stretch empty:hidden')}
+        className={cn(
+          'flex flex-wrap items-center justify-end gap-2 px-4 pb-3',
+          // 收起时底栏紧跟机架头，补上上边距。
+          (!seatsOpen || (!zones.length && !joining.length && !tail)) && 'pt-3'
+        )}
       >
-        {joining.map((session) => (
-          <OnboardingCard key={session.seat} session={session} flow={flow} />
-        ))}
-        {items.map((relay) => (
-          <SeatCard
-            key={relay.id}
-            relay={relay}
-            now={now}
-            org={orgs.get(relay.id)}
-            busy={change.isPending}
-            syncing={syncing.has(relay.id)}
-            syncSupported={syncSupported}
-            onSchedule={(checked) =>
-              change.mutate({
-                relay,
-                verb: checked ? 'resume_schedule' : 'pause_schedule',
-              })
-            }
-            onSync={() => sync.mutate(relay)}
-            onLogs={() => setLogTarget(relay)}
-            onStart={() => setAction({ relay, verb: 'start' })}
-            onStop={() => setAction({ relay, verb: 'stop' })}
-          />
-        ))}
+        <button
+          type='button'
+          className={RACK_FOOT_BUTTON}
+          disabled={query.isFetching}
+          onClick={() => {
+            void query.refetch()
+            void flow.refresh()
+          }}
+        >
+          <RefreshCw aria-hidden='true' />
+          刷新状态
+        </button>
+        <OnboardingButton flow={flow} />
       </div>
       <ConfirmDialog
         open={!!action}
@@ -314,6 +347,12 @@ export function NativeRelays({ enabled }: { enabled: boolean }) {
           ) : null}
         </DialogContent>
       </Dialog>
+      <SeatDetailsDialog
+        relay={detail}
+        org={detail ? orgs.get(detail.id) : undefined}
+        now={now}
+        onClose={() => setDetailId(null)}
+      />
       <OnboardingDialog flow={flow} />
     </section>
   )

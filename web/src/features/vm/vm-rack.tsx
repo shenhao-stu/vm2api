@@ -3,10 +3,15 @@ import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Plus, Server } from 'lucide-react'
 import { fmtNum, fmtUsd } from '@/lib/format'
-import { cn } from '@/lib/utils'
 import type { FleetGroup } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
-import { StatusMark } from '@/components/status-mark'
+import {
+  RACK_FOOT_BUTTON,
+  RACK_PANEL,
+  RackFigure,
+  RackHead,
+  RackZone,
+} from '@/features/vm/rack-chrome'
 import { VmBlade, type RackSize } from '@/features/vm/vm-rack-blade'
 import {
   buildRacks,
@@ -44,77 +49,34 @@ function RackHeader({
   accounts?: UsageAccountRow[]
 }) {
   const t = rackTotals(rack.vms, accounts)
-  const groups = GROUP_SWATCH.filter((g) => t.groups[g.key] > 0)
   return (
-    <header className='grid items-center gap-x-6 gap-y-2.5 border-b border-[color:var(--hairline)] px-4 py-3 md:grid-cols-[minmax(160px,auto)_minmax(200px,1fr)] xl:grid-cols-[minmax(180px,auto)_minmax(220px,1fr)_auto]'>
-      <div className='grid gap-0.5'>
-        <h2 className='m-0 flex items-center gap-2 text-sm font-[620] tracking-[-0.01em]'>
-          <Server className='size-4 text-muted-foreground' aria-hidden='true' />
-          {rack.label}
-        </h2>
-        <span className='ps-6 font-mono text-[11.5px] text-[color:var(--text-tertiary)]'>
-          {rack.nodeId ? rack.nodeId : '控制面本机'}
-        </span>
-      </div>
-      <div className='grid min-w-0 gap-1.5'>
-        <div className='flex h-2 gap-0.5 overflow-hidden rounded-[3px]'>
-          {groups.map((g) => (
-            <i
-              key={g.key}
-              title={`${g.label} ${t.groups[g.key]}`}
-              className='min-w-1'
-              style={{
-                flexGrow: t.groups[g.key],
-                flexBasis: 0,
-                backgroundColor: g.color,
-              }}
-            />
-          ))}
-        </div>
-        <div className='flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground'>
-          {groups.map((g) => (
-            <span key={g.key} className='inline-flex items-center gap-1.5'>
-              <span
-                aria-hidden='true'
-                className='size-[7px] rounded-[2px]'
-                style={{ backgroundColor: g.color }}
-              />
-              {g.label}
-              <b className='font-semibold text-foreground tabular-nums'>
-                {t.groups[g.key]}
-              </b>
-            </span>
-          ))}
-        </div>
-      </div>
-      <dl className='m-0 flex gap-5 md:col-span-2 xl:col-span-1'>
-        {t.seatsMax > 0 ? (
-          <div className='grid min-w-16 gap-0.5'>
-            <dt className='text-[11.5px] text-muted-foreground'>席位</dt>
-            <dd className='m-0 text-[15px] font-[620] tracking-[-0.015em] tabular-nums'>
-              {t.seatsUsed}/{t.seatsMax}
-            </dd>
-            <dd className='m-0 mt-0.5 h-1 overflow-hidden rounded-full bg-[color:var(--track)]'>
-              <i
-                className='block h-full rounded-full bg-[color:var(--status-ok-solid)]'
-                style={{ width: `${(t.seatsUsed / t.seatsMax) * 100}%` }}
-              />
-            </dd>
-          </div>
-        ) : null}
-        {t.ledger.map((r) => (
-          <div key={r.key} className='grid min-w-16 gap-0.5'>
-            <dt className='text-[11.5px] text-muted-foreground'>{r.label}</dt>
-            <dd className='m-0 text-[15px] font-[620] tracking-[-0.015em] tabular-nums'>
-              {fmtUsd(r.cost, r.cost >= 100 ? 0 : 2)}
-            </dd>
-            <dd className='m-0 font-mono text-[11px] text-[color:var(--text-tertiary)] tabular-nums'>
-              {fmtNum(r.tokens)} tok
-            </dd>
-          </div>
-        ))}
-      </dl>
-    </header>
+    <RackHead
+      icon={
+        <Server className='size-4 text-muted-foreground' aria-hidden='true' />
+      }
+      title={rack.label}
+      sub={rack.nodeId ? rack.nodeId : '控制面本机'}
+      groups={GROUP_SWATCH.filter((g) => t.groups[g.key] > 0).map((g) => ({
+        ...g,
+        count: t.groups[g.key],
+      }))}
+    >
+      {t.seatsMax > 0 ? (
+        <RackFigure
+          label='席位'
+          value={`${t.seatsUsed}/${t.seatsMax}`}
+          bar={t.seatsUsed / t.seatsMax}
+        />
+      ) : null}
+      {t.ledger.map((r) => (
+        <RackFigure
+          key={r.key}
+          label={r.label}
+          value={fmtUsd(r.cost, r.cost >= 100 ? 0 : 2)}
+          sub={`${fmtNum(r.tokens)} tok`}
+        />
+      ))}
+    </RackHead>
   )
 }
 
@@ -145,68 +107,40 @@ export function VmRack({
         <section
           key={rack.nodeId ?? 'local'}
           aria-label={rack.label}
-          className='rounded-xl border bg-card'
+          className={RACK_PANEL}
         >
           <RackHeader rack={rack} accounts={accounts} />
           {rack.zones.map(({ zone, vms: zoneVms }) => (
-            <div
+            <RackZone
               key={zone.key}
-              className='border-[color:var(--hairline)] [&+&]:border-t'
+              tone={zone.tone}
+              label={zone.label}
+              count={zoneVms.length}
+              hint={zone.hint}
+              color={zone.color}
+              minBlade={BLADE_MIN[size]}
             >
-              <div className='flex items-center gap-2 px-4 pt-2.5 text-[12.5px]'>
-                <StatusMark
-                  tone={{
-                    cls: zone.tone,
-                    key: zone.key,
-                    label: zone.label,
-                    text: zone.label,
-                  }}
-                  className='font-semibold'
-                />
-                <span className='font-mono text-xs font-semibold text-muted-foreground tabular-nums'>
-                  {zoneVms.length}
-                </span>
-                <span className='hidden text-[11.5px] text-[color:var(--text-tertiary)] md:inline'>
-                  {zone.hint}
-                </span>
-                <span
-                  aria-hidden='true'
-                  className='ms-1 h-px flex-1'
-                  style={{
-                    background: `linear-gradient(to right, color-mix(in oklch, ${zone.color} 45%, transparent), transparent 70%)`,
-                  }}
-                />
-              </div>
-              <div
-                className='grid gap-2 p-2 sm:px-3 sm:pt-2.5 sm:pb-3'
-                style={{
-                  gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${BLADE_MIN[size]}), 1fr))`,
-                }}
-              >
-                {zoneVms.map((vm) =>
-                  size === 's' ? (
-                    <VmUnit key={vm.id} vm={vm} accounts={accounts} now={now} />
-                  ) : (
-                    <VmBlade
-                      key={vm.id}
-                      vm={vm}
-                      accounts={accounts}
-                      size={size}
-                      now={now}
-                    />
-                  )
-                )}
-              </div>
-            </div>
+              {zoneVms.map((vm) =>
+                size === 's' ? (
+                  <VmUnit key={vm.id} vm={vm} accounts={accounts} now={now} />
+                ) : (
+                  <VmBlade
+                    key={vm.id}
+                    vm={vm}
+                    accounts={accounts}
+                    size={size}
+                    now={now}
+                  />
+                )
+              )}
+            </RackZone>
           ))}
           {onCreate ? (
             <div className='flex justify-end px-4 pb-3'>
               <button
                 type='button'
                 onClick={onCreate}
-                className={cn(
-                  'inline-flex h-7 items-center gap-1.5 rounded-lg border border-dashed px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
-                )}
+                className={RACK_FOOT_BUTTON}
               >
                 <Plus className='size-3.5' aria-hidden='true' />
                 创建槽位

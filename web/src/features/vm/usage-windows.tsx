@@ -67,6 +67,82 @@ export function VmUsageWindows({
 // 数值列保持完整；金额与 token 靠右成组，不随容器宽度分散。
 const LEDGER_GRID =
   'grid grid-cols-[2.25rem_minmax(max-content,1fr)_max-content] items-center gap-x-2 gap-y-1'
+const LEDGER_GRID_PLAIN =
+  'grid grid-cols-[2.25rem_minmax(max-content,1fr)] items-center gap-x-2 gap-y-1'
+
+export type LedgerRow = {
+  key: string
+  label: string
+  /** undefined 表示没有这项计量，写「—」而不是 $0。 */
+  cost: number | undefined
+  /** 不提供 token 的账（原生 Relay 的滚动计量）整列省掉。 */
+  tokens?: number
+  total?: boolean
+}
+
+/** 成本账的行：标签靠左，金额与 token 靠右成组。只管长相，数据由调用方给。 */
+export function LedgerRows({
+  rows,
+  className,
+}: {
+  rows: LedgerRow[]
+  className?: string
+}) {
+  const withTokens = rows.some((r) => r.tokens !== undefined)
+  return (
+    <div
+      className={cn(
+        withTokens ? LEDGER_GRID : LEDGER_GRID_PLAIN,
+        'min-w-0',
+        className
+      )}
+    >
+      {rows.map((r) => (
+        <div
+          key={r.key}
+          className={cn(
+            'grid grid-cols-subgrid items-center',
+            withTokens ? 'col-span-3' : 'col-span-2',
+            METRIC_ROW,
+            r.total && 'shadow-[inset_0_1px_0_var(--hairline)]'
+          )}
+        >
+          <span
+            className={cn(
+              'text-xs font-medium',
+              r.total ? 'text-foreground' : 'text-muted-foreground'
+            )}
+          >
+            {r.label}
+          </span>
+          <span
+            className={cn(
+              'text-right font-mono text-xs whitespace-nowrap tabular-nums',
+              !r.cost
+                ? MUTED_NUM
+                : r.total
+                  ? 'font-semibold text-foreground'
+                  : 'text-foreground/80'
+            )}
+          >
+            {r.cost === undefined ? '—' : fmtUsd(r.cost, 2)}
+          </span>
+          {withTokens ? (
+            <span
+              className={cn(
+                'text-right font-mono text-xs whitespace-nowrap tabular-nums',
+                r.tokens ? 'text-muted-foreground' : MUTED_NUM
+              )}
+            >
+              {fmtNum(r.tokens)}
+              <span className={MUTED_NUM}> tok</span>
+            </span>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  )
+}
 
 /**
  * 成本账：5H / 7D / 总计 × 费用 · token。整页每台槽位的费用与 token
@@ -82,51 +158,13 @@ export function VmCostLedger({
   className?: string
 }) {
   return (
-    <div className={cn(LEDGER_GRID, 'min-w-0', className)}>
-      {vmCostLedger(vm, accounts).map((r) => {
-        const total = r.key === 'total'
-        return (
-          <div
-            key={r.key}
-            className={cn(
-              'col-span-3 grid grid-cols-subgrid items-center',
-              METRIC_ROW,
-              total && 'shadow-[inset_0_1px_0_var(--hairline)]'
-            )}
-          >
-            <span
-              className={cn(
-                'text-xs font-medium',
-                total ? 'text-foreground' : 'text-muted-foreground'
-              )}
-            >
-              {r.label}
-            </span>
-            <span
-              className={cn(
-                'text-right font-mono text-xs whitespace-nowrap tabular-nums',
-                !r.cost
-                  ? MUTED_NUM
-                  : total
-                    ? 'font-semibold text-foreground'
-                    : 'text-foreground/80'
-              )}
-            >
-              {fmtUsd(r.cost, 2)}
-            </span>
-            <span
-              className={cn(
-                'text-right font-mono text-xs whitespace-nowrap tabular-nums',
-                r.tokens ? 'text-muted-foreground' : MUTED_NUM
-              )}
-            >
-              {fmtNum(r.tokens)}
-              <span className={MUTED_NUM}> tok</span>
-            </span>
-          </div>
-        )
-      })}
-    </div>
+    <LedgerRows
+      className={className}
+      rows={vmCostLedger(vm, accounts).map((r) => ({
+        ...r,
+        total: r.key === 'total',
+      }))}
+    />
   )
 }
 

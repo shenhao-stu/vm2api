@@ -22,7 +22,7 @@ export const RISK_SOLID: Record<RiskLevel, string> = {
   bad: 'var(--status-bad-solid)',
 }
 
-const RISK_TEXT: Record<RiskLevel, string> = {
+export const RISK_FG: Record<RiskLevel, string> = {
   ok: 'text-[color:var(--status-ok)]',
   caution: 'text-[color:var(--status-caution)]',
   warn: 'text-[color:var(--status-warn)]',
@@ -30,7 +30,7 @@ const RISK_TEXT: Record<RiskLevel, string> = {
 }
 
 export function riskFg(value: number): string {
-  return RISK_TEXT[riskLevel(value)]
+  return RISK_FG[riskLevel(value)]
 }
 
 /**
@@ -50,6 +50,7 @@ export function UsageMeter({
   label,
   size = 'md',
   ticks = size === 'md',
+  level = riskLevel(value),
   className,
 }: {
   /** 已用百分比（0–100，越高越危险）。 */
@@ -57,9 +58,10 @@ export function UsageMeter({
   label?: string
   size?: 'sm' | 'md'
   ticks?: boolean
+  /** 换档点不是 70 / 85 / 100 的读数由调用方自己定档。 */
+  level?: RiskLevel
   className?: string
 }) {
-  const level = riskLevel(value)
   const solid = RISK_SOLID[level]
   // 非零但极小的值给 1.5% 底宽，否则 1% 的条渲染成看不见的一根线，
   // 和真正的 0% 无法区分。
@@ -71,6 +73,10 @@ export function UsageMeter({
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={Math.min(100, Math.max(0, Math.round(value)))}
+      // 条封顶在 100%，读屏要听到真实读数。
+      aria-valuetext={
+        value > 100 ? `${Math.round(value)}%，已超出额度` : undefined
+      }
       className={cn(
         'relative w-full overflow-hidden rounded-full track-recessed',
         size === 'sm' ? 'h-[5px]' : 'h-2',

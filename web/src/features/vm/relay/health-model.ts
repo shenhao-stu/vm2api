@@ -189,7 +189,7 @@ export function upstreamSwap(
   }
 }
 
-export const UPSTREAM_SWAP_TEXT = '上游换号保护 · 会话已自动迁移到其他席位'
+export const UPSTREAM_SWAP_TEXT = '上游换号保护 · 会话已迁移'
 
 /** 需要管理员知道、但不属于四项健康检查的情况。 */
 export function seatNotices(relay: NativeRelay, now: number): SeatNotice[] {
@@ -198,7 +198,7 @@ export function seatNotices(relay: NativeRelay, now: number): SeatNotice[] {
     notices.push({
       key: 'management',
       cls: 'none',
-      text: '管理连接不可用：下面只有配置信息，运行状态、额度与操作暂时读不到。',
+      text: '管理连接不可用，运行状态与额度暂时读不到',
     })
     return notices
   }
@@ -224,8 +224,9 @@ export function seatNotices(relay: NativeRelay, now: number): SeatNotice[] {
     notices.push({
       key: 'upstream_swap_cleared',
       cls: 'info',
-      text: `底层号已恢复${swap.replaced ? ' · 已更换新号' : ''} · 调度仍暂停，核对后可恢复调度`,
+      text: `底层号已恢复${swap.replaced ? ' · 已更换新号' : ''} · 调度仍暂停`,
       hint: times([
+        '核对后用调度开关恢复',
         `恢复于 ${fmtClock(swap.clearedMs)}`,
         swap.count == null ? null : `累计换号 ${swap.count} 次`,
       ]),
@@ -234,15 +235,28 @@ export function seatNotices(relay: NativeRelay, now: number): SeatNotice[] {
     notices.push({
       key: 'policy',
       cls: 'warn',
-      text: '共享池调度配置与约定不一致，核对后才能恢复调度。',
+      text: '调度配置与共享池约定不一致，核对后可恢复调度',
     })
   if (relay.seat_quota_paused)
     notices.push({
       key: 'seat_quota',
       cls: 'caution',
-      text: '席位美元额度用尽，已自动暂停调度；额度恢复后自动恢复，在途请求不受影响。',
+      text: '席位美元额度用尽，已自动停调；额度恢复后自动恢复',
+      hint: '在途请求不受影响',
     })
   const backoff = launchBackoffText(relay)
   if (backoff) notices.push({ key: 'launch', cls: 'warn', text: backoff })
   return notices
+}
+
+/** 刀片上只放最要紧的一条；其余的在详情里。顺序就是 `seatNotices` 的顺序。 */
+export function seatNotice(relay: NativeRelay, now: number): SeatNotice | null {
+  return seatNotices(relay, now)[0] ?? null
+}
+
+/** 没通过的健康检查的名字，跟在状态后面；全部通过或读不到时为空。 */
+export function failingChecks(relay: NativeRelay): HealthCheck[] {
+  return healthChecks(relay).filter(
+    (check) => check.cls !== 'ok' && check.cls !== 'none'
+  )
 }

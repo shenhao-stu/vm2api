@@ -65,21 +65,58 @@ export function tierStyle(vm: Vm): CSSProperties | undefined {
   return TIER_VARS[tierVisual(vm).key]
 }
 
+/** 同一套色标变量，给不是 Vm 的刀片（原生 Relay 席位）用。 */
+export function tierVars(key: string): CSSProperties | undefined {
+  return TIER_VARS[key]
+}
+
+/** 刀片右上角的实心等级徽标。`plain` 时文案原样显示，不强制大写。 */
+export function TierChip({
+  badge,
+  plain = false,
+  className,
+  children,
+}: {
+  /** `tierVisual` / `tierSkin` 给出的徽标配色。 */
+  badge: string
+  plain?: boolean
+  className?: string
+  children: ReactNode
+}) {
+  return (
+    <span
+      className={cn(
+        'inline-flex h-[18px] shrink-0 items-center rounded-[5px] px-1.5 text-[10px] leading-none font-bold tracking-[0.04em] whitespace-nowrap',
+        !plain && 'uppercase',
+        badge,
+        className
+      )}
+    >
+      {children}
+    </span>
+  )
+}
+
 export function TierBadge({ vm, className }: { vm: Vm; className?: string }) {
   const skin = tierVisual(vm)
   if (skin.key === 'none') return null
   return (
-    <span
-      className={cn(
-        'inline-flex h-[18px] shrink-0 items-center rounded-[5px] px-1.5 text-[10px] leading-none font-bold tracking-[0.04em] uppercase',
-        skin.badge,
-        className
-      )}
-    >
+    <TierChip badge={skin.badge} className={className}>
       {claudeTier(vm).label}
-    </span>
+    </TierChip>
   )
 }
+
+/**
+ * 刀片的表面：10px 圆角、发丝描边、悬停提亮，左沿一截 `--tc` 色标。
+ * VM 刀片和 Relay 席位刀片共用，内边距与行间距由各自按尺寸追加。
+ */
+export const BLADE_SURFACE =
+  "relative grid min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] rounded-[10px] shadow-[inset_0_0_0_1px_var(--hairline)] transition-[background-color,box-shadow] duration-150 ease-out hover:bg-muted hover:shadow-[inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring before:absolute before:top-3 before:left-0 before:h-[18px] before:w-[3px] before:rounded-r-[2px] before:bg-[color:var(--tc,transparent)] before:content-['']"
+
+/** 刀片底栏：发丝分隔，左边容量条，右边开关与菜单。 */
+export const BLADE_FOOTER =
+  'hairline-t flex min-h-9 min-w-0 items-center gap-2 pt-1.5 text-[11.5px] text-muted-foreground'
 
 export const BLADE_STATE_CLASS: Record<BladeState, string> = {
   live: 'bg-muted/50',
@@ -133,18 +170,47 @@ export function VmSeats({
   compact?: boolean
 }) {
   if (vm.seats_max == null) return null
-  const used = Number(vm.seats_used) || 0
-  const max = Number(vm.seats_max) || 0
-  const grace = Math.min(used, Number(vm.seats_grace) || 0)
-  const queued = Number(vm.queue_depth) || 0
+  return (
+    <CapacityBar
+      label='席位'
+      used={Number(vm.seats_used) || 0}
+      max={Number(vm.seats_max) || 0}
+      grace={Number(vm.seats_grace) || 0}
+      queued={Number(vm.queue_depth) || 0}
+      compact={compact}
+      title={seatTitle(vm)}
+    />
+  )
+}
+
+/** 底栏的容量条：`标签 ▬▬ 已用/上限`。`used` 为 null 表示读不到，写「—」不画条。 */
+export function CapacityBar({
+  label,
+  used: usedRaw,
+  max,
+  grace: graceRaw = 0,
+  queued = 0,
+  compact = false,
+  title,
+}: {
+  label: string
+  used: number | null
+  max: number
+  grace?: number
+  queued?: number
+  compact?: boolean
+  title?: string
+}) {
+  const used = usedRaw ?? 0
+  const grace = Math.min(used, graceRaw)
   const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
   const active = share(used - grace)
   return (
     <span
       className='inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap'
-      title={seatTitle(vm)}
+      title={title}
     >
-      {compact ? null : <span>席位</span>}
+      {compact ? null : <span>{label}</span>}
       <span
         aria-hidden='true'
         className={cn(
@@ -170,7 +236,7 @@ export function VmSeats({
               : 'text-foreground'
           )}
         >
-          {used}
+          {usedRaw == null ? '—' : used}
         </b>
         /{max}
       </span>
@@ -417,8 +483,8 @@ export const VmBlade = memo(function VmBlade({
       aria-label={`查看 ${vm.id} 详情`}
       style={tierStyle(vm)}
       className={cn(
-        'relative grid min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_1fr_auto] rounded-[10px] shadow-[inset_0_0_0_1px_var(--hairline)] transition-[background-color,box-shadow] duration-150 ease-out hover:bg-muted hover:shadow-[inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
-        "before:absolute before:top-3 before:left-0 before:h-[18px] before:w-[3px] before:rounded-r-[2px] before:bg-[color:var(--tc,transparent)] before:content-['']",
+        BLADE_SURFACE,
+        'grid-rows-[auto_auto_1fr_auto]',
         large
           ? 'gap-2.5 px-3 ps-3.5 pt-3 pb-2'
           : 'gap-2 px-2.5 ps-3 pt-2.5 pb-1.5',
@@ -476,7 +542,7 @@ export const VmBlade = memo(function VmBlade({
       ) : (
         <BladeCallout vm={vm} accounts={accounts} state={state} />
       )}
-      <div className='hairline-t flex min-h-9 min-w-0 items-center gap-2 pt-1.5 text-[11.5px] text-muted-foreground'>
+      <div className={BLADE_FOOTER}>
         <VmSeats vm={vm} />
         <BladeControls vm={vm} />
       </div>

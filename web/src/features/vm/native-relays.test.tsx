@@ -12,6 +12,8 @@ import {
 import { NativeRelays } from './native-relays'
 import { relayUsageModel } from './relay-usage-model'
 import { planUsageView } from './relay/plan-usage-model'
+import { SeatDetails } from './relay/seat-details'
+import { seatActions } from './relay/seat-menu'
 
 const relay: NativeRelay = {
   id: 'native-fixture',
@@ -60,14 +62,17 @@ describe('native Relay VM management', () => {
     expect(relayState(item, now)).toBe('部分模型冷却')
     expect(canResumeSchedule(item)).toBe(true)
     expect(scheduleLabel(item, now + 60000)).toBe('已开启')
-    const html = render(true, item)
-    expect(html).toContain('claude-fable-5-2')
-    expect(html).toContain('额度冷却至')
     const doc = new Window().document
-    doc.body.innerHTML = html
+    doc.body.innerHTML = render(true, item)
+    // 状态那一行点名在冷却的模型和到期时间；已到期的那个不提。
+    const blade = doc.querySelector('article')!
+    expect(blade.textContent).toContain('部分模型冷却')
+    expect(blade.textContent).toMatch(/claude-fable-5-2 至 \d\d:\d\d/)
+    expect(blade.textContent).not.toContain('claude-opus-5-5')
     expect(doc.body.textContent).not.toContain('100%')
+    expect(details(item, now)).toContain('claude-fable-5-2')
   })
-  it('never draws a stale official percentage as a live meter, and keeps it as the last reading', () => {
+  it('never draws a stale official percentage as a live meter, and keeps it in the details', () => {
     const now = Date.now()
     const item = {
       ...relay,
@@ -86,19 +91,17 @@ describe('native Relay VM management', () => {
     doc.body.innerHTML = render(true, item)
     const panel = doc.querySelector('[aria-label="ReClaude 官方套餐窗口"]')!
     expect(panel.querySelectorAll('[role=meter]')).toHaveLength(0)
-    // 过了重置时间的窗口没有当前值，连「上次」也不摆在条旁边。
+    // 一个可信的数都没有：刀片上只有一句说明，不画条，也不摆旧的百分比。
     expect(panel.textContent).not.toContain('15%')
-    expect(panel.textContent).toContain('已过重置时间，等待新读数')
-    // 只是读数太旧的窗口留一个带「上次」前缀的值和一道灰色的痕迹。
-    expect(panel.textContent).toContain('上次 46%')
-    expect(panel.textContent).toContain('已过期')
-    expect(panel.querySelector('[role=img]')?.getAttribute('aria-label')).toBe(
-      '7D 全模型 上次读数 46%，已过期'
-    )
-    // 原始读数在详情表里仍然查得到。
-    const table = doc.querySelector('article table')!
+    expect(panel.textContent).not.toContain('46%')
+    expect(panel.textContent).toContain('读数已过期 · 15 分钟前')
+    // 最后一次读到的值在详情表里仍然查得到，并标明为什么不算数。
+    doc.body.innerHTML = details(item, now)
+    const table = doc.querySelector('table')!
     expect(table.textContent).toContain('15%')
     expect(table.textContent).toContain('已过重置')
+    expect(table.textContent).toContain('46%')
+    expect(table.textContent).toContain('已过期')
     expect(planUsageView(item, now).windows.map((w) => w.usedPercent)).toEqual([
       null,
       null,
@@ -151,7 +154,10 @@ describe('native Relay VM management', () => {
     expect(switches).toHaveLength(2)
     expect(switches[0].getAttribute('aria-checked')).toBe('true')
     expect(switches[1].getAttribute('aria-checked')).toBe('false')
-    expect(switches[0].id).not.toBe(switches[1].id)
+    expect(switches[0].getAttribute('aria-label')).toBe(
+      'ReClaude fixture · 共享池调度'
+    )
+    expect(switches[1].getAttribute('aria-label')).toBe('Second · 共享池调度')
     const stopped = {
       ...relay,
       sub: { schedulable: false },
@@ -172,6 +178,11 @@ describe('native Relay VM management', () => {
       '授权锁存'
     )
   })
+  function details(item: NativeRelay, now = Date.now()) {
+    return renderToStaticMarkup(<SeatDetails relay={item} now={now} />)
+  }
+  const menu = (item: NativeRelay) =>
+    seatActions(item, { busy: false, syncing: false, syncSupported: false })
   function render(enabled: boolean, item = relay, extra: NativeRelay[] = []) {
     const client = new QueryClient()
     client.setQueryData(['panel', 'native-relays'], { items: [item, ...extra] })
@@ -185,19 +196,27 @@ describe('native Relay VM management', () => {
     const html = render(true)
     for (const text of [
       'ReClaude fixture',
-      'claude-fable-5-1',
-      '查看日志',
-      '启动 Relay',
-      '停止 Relay',
+      'Sub 42',
+      '设备 1',
       '203.0.113.1',
     ]) {
       expect(html).toContain(text)
     }
+    // 操作收在「…」菜单里：同步、日志、启停、详情；没有重建或删除。
+    expect(html).toContain('aria-label="更多操作 ReClaude fixture"')
+    expect(menu(relay).map((action) => action.label)).toEqual([
+      '查看日志',
+      '启动 Relay',
+      '停止 Relay',
+      '详情',
+    ])
+    // 模型清单在详情里。
+    expect(details(relay)).toContain('claude-fable-5-1')
     expect(html).not.toContain('重建')
     expect(html).not.toContain('删除')
   })
   it('separates Relay metering and the dated official quota', () => {
-    const html = render(true, {
+    const item = {
       ...relay,
       usage: {
         total_usd: 12.5,
@@ -213,17 +232,22 @@ describe('native Relay VM management', () => {
         resets_at_ms: 2000,
         stale: true,
       },
-    })
-    for (const value of ['1.25', '12.5', '81', '80', '缺少计价', '待更新']) {
-      expect(html).toContain(value)
     }
     const doc = new Window().document
-    doc.body.innerHTML = html
-    expect(doc.querySelectorAll('article [role=meter]')).toHaveLength(0)
-    expect(doc.body.textContent).toContain('$81.00 / $80.00')
+    doc.body.innerHTML = render(true, item)
+    // 刀片上是本 Relay 的美元计量；没有套餐窗口读数就不画条，也不摆 0%。
+    const blade = doc.querySelector('article')!
+    for (const value of ['$1.25', '$7.25', '$12.50'])
+      expect(blade.textContent).toContain(value)
+    expect(blade.querySelectorAll('[role=meter]')).toHaveLength(0)
+    expect(blade.textContent).toContain('尚无额度读数')
     expect(doc.body.textContent).not.toContain('0%')
-    expect(doc.body.textContent).toContain('$7.25')
-    expect(render(true)).toContain('官方未提供 5H / 7D 百分比')
+    // 官方的美元额度和缺计价的条数在详情里，标明读数待更新。
+    doc.body.innerHTML = details(item)
+    expect(doc.body.textContent).toContain('$81.00 / $80.00')
+    expect(doc.body.textContent).toContain('套餐美元额度（待更新）')
+    expect(doc.body.textContent).toContain('缺少计价')
+    expect(doc.body.textContent).toContain('1 条未计入')
   })
   it('keeps personal percentage windows separate from the other account', () => {
     const now = Date.now()
@@ -252,12 +276,12 @@ describe('native Relay VM management', () => {
     expect(cards[1].textContent).toContain('98%')
     expect(cards[1].querySelectorAll('[role=meter]')).toHaveLength(2)
     expect(cards[1].querySelectorAll('progress')).toHaveLength(0)
-    for (const card of cards) {
-      const quota = card.querySelector('[aria-label="ReClaude 官方套餐窗口"]')
-      expect(quota?.textContent).toContain('5H')
-      expect(quota?.textContent).toContain('7D')
-      expect(quota?.textContent).toContain('套餐')
-    }
+    const quota = (card: (typeof cards)[number]) =>
+      card.querySelector('[aria-label="ReClaude 官方套餐窗口"]')!.textContent
+    expect(quota(cards[0])).toBe('尚无额度读数')
+    expect(quota(cards[1])).toContain('5H')
+    expect(quota(cards[1])).toContain('7D')
+    expect(quota(cards[1])).toContain('17%')
   })
   it('does not turn unknown scheduling or an exit latch into ready', () => {
     expect(relayState({ ...relay, sub: { schedulable: null } })).toBe(
@@ -405,21 +429,38 @@ describe('native Relay VM management', () => {
     expect(planUsageView(item, now).freshness).toBe('fresh')
     expect(model.quotaStale).toBe(true)
     expect(model.rows.map((r) => r.label)).toEqual(['近5H', '近7D', '总计'])
-    const html = render(true, item)
-    expect(html).toContain('官方 · 全员')
-    expect(html).toContain('本 Relay')
-    expect(html).toContain('滚动统计')
+    const doc = new Window().document
+    doc.body.innerHTML = render(true, item)
+    const blade = doc.querySelector('article')!
+    expect(blade.querySelectorAll('[role=meter]')).toHaveLength(2)
+    expect(blade.textContent).toContain('28%')
+    expect(blade.textContent).not.toContain('已过期')
+    // 两种口径在详情里分开写明。
+    const text = details(item, now)
+    expect(text).toContain('套餐窗口读数（官方 · 全员）')
+    expect(text).toContain('本 Relay 计量（滚动统计）')
+    expect(text).toContain('套餐美元额度（待更新）')
   })
   it('does not show the administrative runtime to non-admins', () => {
     expect(render(false)).toBe('')
   })
   it('disables start while the authorization is latched', () => {
-    const html = render(true, { ...relay, authorization_latched: true })
-    const window = new Window()
-    window.document.body.innerHTML = html
-    const start = window.document.querySelector(
-      'button[aria-label="启动 Relay"]'
-    ) as unknown as HTMLButtonElement | null
-    expect(start?.disabled).toBe(true)
+    const action = (item: NativeRelay, key: string) =>
+      menu(item).find((row) => row.key === key)!
+    expect(
+      action({ ...relay, authorization_latched: true }, 'start').disabled
+    ).toBe(true)
+    expect(action(relay, 'start').disabled).toBe(false)
+    // worker 已停、调度也关着的席位没有可停的东西。
+    expect(
+      action(
+        {
+          ...relay,
+          sub: { schedulable: false },
+          runtime: { ...relay.runtime, http_active: false },
+        },
+        'stop'
+      ).disabled
+    ).toBe(true)
   })
 })

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { NativeRelay } from '../native-relay-state'
-import { fleetSummary } from './fleet-model'
+import {
+  fleetSummary,
+  rackGroupOf,
+  seatShortNames,
+  seatZones,
+} from './fleet-model'
 import {
   DAY,
   HOUR,
@@ -107,8 +112,28 @@ const cirrus = {
   management_unavailable: true,
 } as unknown as NativeRelay
 
+/** 换号保护中：上游在换底层号，管理端已停调。 */
+const swapped = {
+  ...atlas({ failed_checks: ['native_account_needs_review'] }),
+  id: 'swapped',
+  name: 'Swapped',
+  upstream_swap: {
+    active: true,
+    since_ms: NOW - 12 * MINUTE,
+    last_seen_ms: NOW - MINUTE,
+    count: 2,
+  },
+  sub: { schedulable: false },
+}
+
+const paused = relayFixture({
+  id: 'paused',
+  name: 'Paused',
+  sub: { schedulable: false },
+})
+
 describe('relay fleet summary', () => {
-  it('adds up seats, slots and headroom for a mixed pool', () => {
+  it('adds up seats, slots and groups for a mixed pool', () => {
     const summary = fleetSummary([atlas(), borealis, team, cirrus], NOW)
     expect(summary.total).toBe(4)
     expect(summary.counts).toEqual({
@@ -120,54 +145,39 @@ describe('relay fleet summary', () => {
       fault: 0,
       unknown: 1,
     })
-    expect(summary.online).toBe(3)
+    expect(summary.groups).toEqual({
+      available: 2,
+      cooling: 1,
+      swap: 0,
+      paused: 0,
+      check: 1,
+    })
     expect(summary.schedulable).toBe(2)
-    expect(summary.exhausted).toBe(1)
     // 连不上的席位不贡献槽位，也不被当成 0 个在途。
     expect(summary.inFlight).toBe(5)
     expect(summary.slots).toBe(28)
     // 空闲只算能接新请求的席位：冷却中的 10 个槽位不算。
     expect(summary.freeSlots).toBe(13)
-    expect(summary.resident).toEqual({
-      resident: 10,
-      capacity: 24,
-      prepared: 3,
-    })
-    expect(summary.verdict).toEqual({ cls: 'ok', text: '可承接新请求' })
+    // 还有两席在接单：不报警，只说几席可调度。
+    expect(summary.verdict).toEqual({ cls: 'ok', text: '2/4 席可调度' })
   })
 
   it('names the lowest remaining 5H and 7D among schedulable seats only', () => {
-    const { headroom, bottleneck } = fleetSummary(
-      [atlas(), borealis, team, cirrus],
-      NOW
-    )
-    expect(headroom.five_hour.seats.map((seat) => seat.remaining)).toEqual([
-      58,
-      0,
-      77,
-      null,
-    ])
-    expect(headroom.five_hour.seats.map((seat) => seat.schedulable)).toEqual([
-      true,
-      false,
-      true,
-      false,
-    ])
+    const { headroom } = fleetSummary([atlas(), borealis, team, cirrus], NOW)
     // Borealis 剩 0%，但它在冷却、不接新请求，不是池的瓶颈。
-    expect(headroom.five_hour.lowest).toMatchObject({
+    expect(headroom.five_hour).toMatchObject({
       id: 'atlas',
+      name: 'Atlas',
       remaining: 58,
+      resetsAtMs: NOW + 2 * HOUR + 14 * MINUTE,
+      level: 'ok',
+      overage: false,
     })
-    expect(headroom.five_hour.known).toBe(2)
-    expect(headroom.seven_day.lowest).toMatchObject({
+    expect(headroom.seven_day).toMatchObject({
       id: 'team',
+      name: 'Team',
       remaining: 12,
       level: 'caution',
-    })
-    expect(bottleneck).toEqual({
-      kind: 'headroom',
-      text: '瓶颈：Team · 7D 余 12%，2天6小时后重置',
-      seat: { id: 'team', name: 'Team' },
     })
   })
 
@@ -200,62 +210,40 @@ describe('relay fleet summary', () => {
     const plain = relayFixture({ id: 'plain', name: 'Plain' })
     const summary = fleetSummary([plain], NOW)
     expect(summary.perf).toBeNull()
-    expect(summary.resident).toBeNull()
     expect(summary.slots).toBe(10)
     expect(summary.freeSlots).toBe(10)
-    expect(summary.headroom.five_hour.lowest).toBeNull()
-    expect(summary.headroom.five_hour.seats[0].remaining).toBeNull()
-    expect(summary.verdict.cls).toBe('ok')
-    expect(summary.bottleneck).toEqual({
-      kind: 'unknown',
-      text: '可调度席位还没有可信的额度读数',
-      seat: null,
-    })
+    expect(summary.headroom).toEqual({ five_hour: null, seven_day: null })
+    expect(summary.verdict).toEqual({ cls: 'ok', text: '可承接新请求' })
   })
 
-  it('says why nothing is schedulable', () => {
-    const paused = relayFixture({
-      id: 'paused',
-      name: 'Paused',
-      sub: { schedulable: false },
-    })
+  it('says so when nothing is schedulable', () => {
     const summary = fleetSummary([borealis, cirrus, paused], NOW)
     expect(summary.schedulable).toBe(0)
-    expect(summary.freeSlots).toBeNull()
-    expect(summary.verdict).toEqual({ cls: 'bad', text: '暂不可承接新请求' })
-    expect(summary.bottleneck).toEqual({
-      kind: 'none_schedulable',
-      text: '没有可调度的席位：1 个额度冷却，1 个已暂停，1 个状态未知',
-      seat: null,
+    expect(summary.groups).toEqual({
+      available: 0,
+      cooling: 1,
+      swap: 0,
+      paused: 1,
+      check: 1,
     })
-    expect(summary.headroom.five_hour.lowest).toBeNull()
+    expect(summary.freeSlots).toBeNull()
+    expect(summary.verdict).toEqual({ cls: 'bad', text: '无可用席位' })
+    expect(summary.headroom.five_hour).toBeNull()
   })
 
-  it('reports saturated slots before quota headroom', () => {
+  it('reports saturated slots before anything else', () => {
     const summary = fleetSummary([atlas({ active_requests: 10 })], NOW)
     expect(summary.freeSlots).toBe(0)
     expect(summary.verdict).toEqual({ cls: 'warn', text: '执行槽位已占满' })
-    expect(summary.bottleneck.kind).toBe('slots')
   })
 
-  it('calls the pool tight only when every schedulable seat is nearly out', () => {
-    const nearlyOut = atlas({
-      plan_usage: planFixture([
-        planWindow('five_hour', 96, NOW + HOUR),
-        planWindow('seven_day', 40, NOW + DAY),
-      ]),
-    })
-    expect(fleetSummary([nearlyOut], NOW).verdict).toEqual({
+  it('warns when a single seat is left to carry the pool', () => {
+    expect(fleetSummary([atlas(), borealis, paused], NOW).verdict).toEqual({
       cls: 'caution',
-      text: '可承接，余量紧张',
+      text: '仅剩 1 席可调度',
     })
-    expect(fleetSummary([nearlyOut], NOW).bottleneck.text).toBe(
-      '瓶颈：Atlas · 5H 余 4%，1小时后重置'
-    )
-    // 另一个席位还有余量，池就不算紧张；最紧的席位照样点名。
-    const mixed = fleetSummary([nearlyOut, team], NOW)
-    expect(mixed.verdict.cls).toBe('ok')
-    expect(mixed.bottleneck.seat).toEqual({ id: 'atlas', name: 'Atlas' })
+    // 池里本来就只有一个席位时，它在接单就是正常。
+    expect(fleetSummary([atlas()], NOW).verdict.cls).toBe('ok')
   })
 
   it('counts a seat with only a model-scoped window full as still schedulable', () => {
@@ -268,22 +256,13 @@ describe('relay fleet summary', () => {
     })
     const summary = fleetSummary([fableFull], NOW)
     expect(summary.counts.partial).toBe(1)
+    expect(summary.groups.available).toBe(1)
     expect(summary.schedulable).toBe(1)
-    expect(summary.exhausted).toBe(0)
-    expect(summary.bottleneck.text).toBe('最紧：Atlas · 7D 余 80%，1天后重置')
+    expect(summary.headroom.seven_day).toMatchObject({ remaining: 80 })
+    expect(rackGroupOf(fableFull, NOW)).toBe('available')
   })
 
-  it('puts a seat under upstream swap protection in its own bucket, not under schedulable', () => {
-    const swapped = {
-      ...atlas({ failed_checks: ['native_account_needs_review'] }),
-      upstream_swap: {
-        active: true,
-        since_ms: NOW - 12 * MINUTE,
-        last_seen_ms: NOW - MINUTE,
-        count: 2,
-      },
-      sub: { schedulable: false },
-    }
+  it('puts a seat under upstream swap protection in its own group, not under schedulable', () => {
     const summary = fleetSummary([swapped, team], NOW)
     expect(summary.counts).toMatchObject({
       serving: 1,
@@ -291,18 +270,19 @@ describe('relay fleet summary', () => {
       paused: 0,
       fault: 0,
     })
+    expect(summary.groups.swap).toBe(1)
     expect(summary.schedulable).toBe(1)
     // 它的空闲槽位和额度余量都不算进池里。
     expect(summary.freeSlots).toBe(6)
-    expect(summary.headroom.five_hour.lowest).toMatchObject({ id: 'team' })
-    expect(summary.headroom.five_hour.seats[0].schedulable).toBe(false)
-    expect(fleetSummary([atlas(), team], NOW).counts.swap).toBe(0)
-    expect(fleetSummary([swapped], NOW).bottleneck.text).toBe(
-      '没有可调度的席位：1 个换号保护'
-    )
+    expect(summary.headroom.five_hour).toMatchObject({ id: 'team' })
+    expect(fleetSummary([atlas(), team], NOW).groups.swap).toBe(0)
+    expect(fleetSummary([swapped], NOW).verdict).toEqual({
+      cls: 'bad',
+      text: '无可用席位',
+    })
   })
 
-  it('says so when the tightest seat keeps serving on extra usage', () => {
+  it('flags the tightest seat that keeps serving on extra usage', () => {
     const over = atlas({
       plan_usage: planFixture(
         [
@@ -314,13 +294,10 @@ describe('relay fleet summary', () => {
     })
     const summary = fleetSummary([over], NOW)
     expect(summary.schedulable).toBe(1)
-    expect(summary.headroom.five_hour.lowest).toMatchObject({
+    expect(summary.headroom.five_hour).toMatchObject({
       remaining: 0,
       overage: true,
     })
-    expect(summary.bottleneck.text).toBe(
-      '瓶颈：Atlas · 5H 余 0%，31分钟后重置（额外用量已开启，用满后按量继续）'
-    )
   })
 
   it('falls back to first-text latency when no seat has first-event latency', () => {
@@ -354,6 +331,110 @@ describe('relay fleet summary', () => {
     const summary = fleetSummary([], NOW)
     expect(summary.total).toBe(0)
     expect(summary.inFlight).toBeNull()
-    expect(summary.verdict.cls).toBe('none')
+    expect(summary.verdict).toEqual({ cls: 'none', text: '没有席位' })
+  })
+})
+
+describe('relay rack zones', () => {
+  it('keeps the precise zone while seats are out for one reason only', () => {
+    const zones = seatZones([swapped, atlas()], NOW)
+    expect(zones.map((zone) => zone.key)).toEqual(['available', 'swap'])
+    expect(zones[1]).toMatchObject({
+      label: '换号保护',
+      tone: 'warn',
+      hint: '会话已迁移到其他席位',
+    })
+    expect(seatZones([atlas(), borealis], NOW)[1]).toMatchObject({
+      key: 'cooling',
+      label: '额度冷却',
+      tone: 'caution',
+    })
+    expect(seatZones([atlas()], NOW).map((zone) => zone.key)).toEqual([
+      'available',
+    ])
+    expect(seatZones([], NOW)).toEqual([])
+  })
+
+  it('names the held zone after what is in it', () => {
+    const held = (relays: NativeRelay[]) =>
+      seatZones(relays, NOW).find((zone) => zone.key === 'held')!
+    expect(held([paused, cirrus])).toMatchObject({
+      label: '已停调 / 待检查',
+      tone: 'bad',
+      hint: '核对并处理后才能恢复调度',
+    })
+    // 要处理的排在只是停着的前面。
+    expect(held([paused, cirrus]).relays.map((relay) => relay.id)).toEqual([
+      'cirrus',
+      'paused',
+    ])
+    expect(held([cirrus])).toMatchObject({ label: '待检查', tone: 'bad' })
+    expect(held([paused])).toMatchObject({
+      label: '已停调',
+      tone: 'off',
+      hint: '人工停了调度，在途请求不受影响',
+    })
+  })
+
+  it('folds seats that are out for different reasons into one zone', () => {
+    const zones = seatZones([paused, borealis, swapped, atlas(), cirrus], NOW)
+    expect(zones.map((zone) => zone.key)).toEqual(['available', 'out'])
+    expect(zones[1]).toMatchObject({
+      label: '暂不接单',
+      // 段的颜色和形状跟着最要紧的那一种。
+      tone: 'bad',
+      hint: '待检查 1 · 换号保护 1 · 额度冷却 1 · 已停调 1',
+    })
+    // 要人处理的在前，自己会恢复的在后，只是停着的最后。
+    expect(zones[1].relays.map((relay) => relay.id)).toEqual([
+      'cirrus',
+      'swapped',
+      'borealis',
+      'paused',
+    ])
+    const waiting = seatZones([borealis, swapped], NOW)
+    expect(waiting.map((zone) => zone.key)).toEqual(['out'])
+    expect(waiting[0]).toMatchObject({
+      tone: 'warn',
+      hint: '换号保护 1 · 额度冷却 1',
+    })
+  })
+})
+
+describe('seat short names', () => {
+  const named = (id: string, name: string, node = 'AgentNAS') =>
+    relayFixture({ id, name, node })
+
+  it('drops the prefix every seat shares', () => {
+    const names = seatShortNames([
+      named('a', 'ReClaude · AgentNAS · SOCKS 09'),
+      named('b', 'ReClaude · AgentNAS · HAO'),
+      named('c', 'ReClaude · AgentNAS · Abu (Ultra)'),
+    ])
+    expect([...names.values()]).toEqual(['SOCKS 09', 'HAO', 'Abu (Ultra)'])
+  })
+
+  it('keeps what tells seats on different nodes apart', () => {
+    const names = seatShortNames([
+      named('a', 'ReClaude · AgentNAS · HAO'),
+      named('b', 'ReClaude · Tokyo · HAO', 'Tokyo'),
+    ])
+    expect([...names.values()]).toEqual(['AgentNAS · HAO', 'Tokyo · HAO'])
+  })
+
+  it('always leaves the last segment, even for identical names', () => {
+    const names = seatShortNames([
+      named('a', 'Pool · A'),
+      named('b', 'Pool · A'),
+    ])
+    expect([...names.values()]).toEqual(['A', 'A'])
+    expect(seatShortNames([named('a', 'Solo')]).get('a')).toBe('Solo')
+  })
+
+  it('drops the fixed prefix and the node from a pool of one', () => {
+    expect(
+      seatShortNames([named('a', 'ReClaude · AgentNAS · HAO')]).get('a')
+    ).toBe('HAO')
+    expect(seatShortNames([named('a', 'ReClaude')]).get('a')).toBe('ReClaude')
   })
 })

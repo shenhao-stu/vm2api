@@ -13,18 +13,18 @@ describe('relay account plan badge', () => {
       planBadge(
         seat({ org, subscription: 'max', tier: 'default_claude_max_20x' })
       )
-    ).toEqual({ label: 'Max 20x', tone: 'max' })
+    ).toEqual({ label: 'MAX 20x', tone: 'max' })
     expect(
       planBadge(
         seat({ org, subscription: 'max', tier: 'default_claude_max_5x' })
       )
-    ).toEqual({ label: 'Max 5x', tone: 'max' })
+    ).toEqual({ label: 'MAX 5x', tone: 'max' })
     // 订阅类型没给也认得出档位。
     expect(
       planBadge(
         seat({ org, subscription: null, tier: 'default_claude_max_5x' })
       )
-    ).toEqual({ label: 'Max 5x', tone: 'max' })
+    ).toEqual({ label: 'MAX 5x', tone: 'max' })
   })
 
   it('prefixes a team subscription and names Ultra', () => {
@@ -32,22 +32,22 @@ describe('relay account plan badge', () => {
       planBadge(
         seat({ org, subscription: 'team', tier: 'default_claude_max_20x' })
       )
-    ).toEqual({ label: 'Team · Max 20x', tone: 'max' })
+    ).toEqual({ label: 'TEAM 20x', tone: 'max' })
     expect(planBadge(seat({ org, subscription: 'team', tier: null }))).toEqual({
-      label: 'Team',
+      label: 'TEAM',
       tone: 'neutral',
     })
     expect(planBadge(seat({ org, subscription: 'ultra', tier: null }))).toEqual(
-      { label: 'Ultra', tone: 'max' }
+      { label: 'ULTRA', tone: 'max' }
     )
   })
 
-  it('falls back to the capitalised subscription and never prints a raw tier', () => {
+  it('falls back to the subscription in capitals and never prints a raw tier', () => {
     expect(
       planBadge(
         seat({ org, subscription: 'enterprise', tier: 'default_raven' })
       )
-    ).toEqual({ label: 'Enterprise', tone: 'neutral' })
+    ).toEqual({ label: 'ENTERPRISE', tone: 'neutral' })
     expect(
       planBadge(seat({ org, subscription: null, tier: 'default_raven' }))
     ).toBeNull()

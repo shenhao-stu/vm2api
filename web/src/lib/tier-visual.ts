@@ -53,6 +53,11 @@ const SKIN: Record<'pro' | 'max' | 'codex', TierVisual> = {
   },
 }
 
+/** 不经过 Vm 直接取等级皮肤：别的席位类型（原生 Relay）也用同一枚徽标。 */
+export function tierSkin(key: 'pro' | 'max' | 'codex' | 'none'): TierVisual {
+  return key === 'none' ? NEUTRAL : SKIN[key]
+}
+
 export function tierVisual(vm: Vm | undefined): TierVisual {
   if (isCodexVm(vm)) return SKIN.codex
   const key = claudeTier(vm).key

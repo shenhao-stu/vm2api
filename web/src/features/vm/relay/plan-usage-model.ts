@@ -41,6 +41,8 @@ export type PlanWindowState = 'fresh' | 'stale' | 'reset_passed' | 'missing'
 export type PlanWindowView = {
   key: string
   label: string
+  /** 刀片上那一行的短标签：`5H` / `7D` / 模型名。 */
+  shortLabel: string
   scope: string | null
   state: PlanWindowState
   /** 当前可信的已用百分比；不是 `fresh` 时为 null。可以超过 100。 */
@@ -122,6 +124,8 @@ function windowView(
   return {
     key,
     label: planWindowLabel(key, scope),
+    shortLabel:
+      key === 'five_hour' ? '5H' : key === 'seven_day' ? '7D' : (scope ?? key),
     scope,
     state,
     usedPercent: fresh ? percent : null,

@@ -1,25 +1,25 @@
 import type { NativeRelay } from '../native-relay-state'
 
 /**
- * 席位名旁边的套餐徽标。只认已知的档位名；认不出的档位不原样贴出来，
- * 退回显示订阅类型。组织摘要（`org`）不参与徽标。
+ * 席位刀片右上角的套餐徽标，和 VM 刀片的 MAX / PRO 徽标同一种样式。
+ * 只认已知的档位名；认不出的档位不原样贴出来，退回显示订阅类型。
+ * 组织摘要（`org`）不参与徽标。
  */
 export type PlanBadge = {
+  /** 例如 `MAX 20x` / `TEAM 5x` / `ULTRA`。 */
   label: string
   /** `max`：Claude Max / Ultra 档，走等级轴的紫色；其余走中性。 */
   tone: 'max' | 'neutral'
 }
 
-const TIER_LABEL: Record<string, string> = {
-  default_claude_max_20x: 'Max 20x',
-  default_claude_max_5x: 'Max 5x',
+/** 档位名里的倍率。 */
+const TIER_MULTIPLE: Record<string, string> = {
+  default_claude_max_20x: '20x',
+  default_claude_max_5x: '5x',
 }
 
 const text = (value: unknown) =>
   typeof value === 'string' && value.trim() ? value.trim() : null
-
-const capitalise = (value: string) =>
-  value.charAt(0).toUpperCase() + value.slice(1)
 
 export function planBadge(relay: NativeRelay): PlanBadge | null {
   const account = relay.runtime.account
@@ -27,17 +27,17 @@ export function planBadge(relay: NativeRelay): PlanBadge | null {
   const subscription = text(account.subscription)
   const tier = text(account.tier)
   const kind = subscription?.toLowerCase()
-  const tierLabel = tier ? (TIER_LABEL[tier.toLowerCase()] ?? null) : null
+  const multiple = tier ? (TIER_MULTIPLE[tier.toLowerCase()] ?? null) : null
   if (kind === 'ultra' || tier?.toLowerCase() === 'ultra')
-    return { label: 'Ultra', tone: 'max' }
+    return { label: 'ULTRA', tone: 'max' }
   if (kind === 'team')
-    return tierLabel
-      ? { label: `Team · ${tierLabel}`, tone: 'max' }
-      : { label: 'Team', tone: 'neutral' }
-  if (tierLabel) return { label: tierLabel, tone: 'max' }
+    return multiple
+      ? { label: `TEAM ${multiple}`, tone: 'max' }
+      : { label: 'TEAM', tone: 'neutral' }
+  if (multiple) return { label: `MAX ${multiple}`, tone: 'max' }
   // 没见过的组合：显示订阅类型，不猜档位。
   return subscription
-    ? { label: capitalise(subscription), tone: 'neutral' }
+    ? { label: subscription.toUpperCase(), tone: 'neutral' }
     : null
 }
 

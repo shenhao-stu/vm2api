@@ -302,7 +302,7 @@ describe('seat health', () => {
     expect(notice).toMatchObject({
       key: 'upstream_swap',
       cls: 'warn',
-      text: '上游换号保护 · 会话已自动迁移到其他席位 · 已持续 12分钟',
+      text: '上游换号保护 · 会话已迁移 · 已持续 12分钟',
     })
     expect(notice.hint).toContain('累计 3 次')
     expect(healthChecks(active)[2]).toMatchObject({
@@ -322,7 +322,7 @@ describe('seat health', () => {
       }),
       NOW
     )
-    expect(undated[0].text).toBe('上游换号保护 · 会话已自动迁移到其他席位')
+    expect(undated[0].text).toBe('上游换号保护 · 会话已迁移')
     expect(undated[0].hint).toBeUndefined()
   })
 
@@ -382,7 +382,7 @@ describe('seat health', () => {
     expect(notice).toMatchObject({
       key: 'upstream_swap_cleared',
       cls: 'info',
-      text: '底层号已恢复 · 已更换新号 · 调度仍暂停，核对后可恢复调度',
+      text: '底层号已恢复 · 已更换新号 · 调度仍暂停',
     })
     // 检查项已经恢复：状态是普通的「已暂停」，恢复调度的开关可用。
     expect(relayState(cleared(), NOW)).toBe('已暂停')
@@ -391,7 +391,11 @@ describe('seat health', () => {
     const sameAccount = cleared()
     sameAccount.upstream_swap!.replaced = null
     expect(seatNotices(sameAccount, NOW)[0].text).toBe(
-      '底层号已恢复 · 调度仍暂停，核对后可恢复调度'
+      '底层号已恢复 · 调度仍暂停'
+    )
+    // 怎么恢复写在提示里，刀片上那一行不换行。
+    expect(seatNotices(sameAccount, NOW)[0].hint).toContain(
+      '核对后用调度开关恢复'
     )
     // 调度已经恢复，或者不知道什么时候恢复的：什么都不显示。
     expect(seatNotices(cleared({ sub: { schedulable: true } }), NOW)).toEqual(

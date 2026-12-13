@@ -94,11 +94,11 @@ export function fmtMoney(value: number | undefined | null): string {
   return value > 0 && value < 0.01 ? '<$0.01' : currency.format(value)
 }
 
-/** 统计窗口的名字：`近 1 小时` / `近 24 小时` / `近 30 分钟`。 */
+/** 统计窗口的名字：`近1小时` / `近24小时` / `近30分钟`。 */
 export function fmtWindow(seconds: number | null): string {
   if (seconds == null || seconds <= 0) return '滚动统计'
   if (seconds % 86_400 === 0 && seconds > 86_400)
-    return `近 ${seconds / 86_400} 天`
-  if (seconds % 3600 === 0) return `近 ${seconds / 3600} 小时`
-  return `近 ${Math.round(seconds / 60)} 分钟`
+    return `近${seconds / 86_400}天`
+  if (seconds % 3600 === 0) return `近${seconds / 3600}小时`
+  return `近${Math.round(seconds / 60)}分钟`
 }

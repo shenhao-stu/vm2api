@@ -193,9 +193,13 @@ export function VmListPage() {
       )}
       <NativeRelays
         enabled={me.data?.role === 'admin' && selectedController() === 'main'}
-      />
-      <AiroamRelay
-        enabled={me.data?.role === 'admin' && selectedController() === 'main'}
+        tail={
+          <AiroamRelay
+            enabled={
+              me.data?.role === 'admin' && selectedController() === 'main'
+            }
+          />
+        }
       />
       <QueryGate
         loading={vmsQ.isLoading}

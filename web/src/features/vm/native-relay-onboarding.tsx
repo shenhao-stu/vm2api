@@ -30,28 +30,34 @@ import {
   type OnboardingSession,
   type PhaseState,
 } from './native-relay-onboarding-state'
+import { RACK_FOOT_BUTTON } from './rack-chrome'
 import type { RelayOnboarding } from './use-relay-onboarding'
 
 export const RELAY_CARD =
   'relative flex min-w-0 flex-col gap-2.5 rounded-[10px] bg-muted/50 p-3 ps-3.5 text-card-foreground shadow-[inset_0_0_0_1px_var(--hairline)]'
 
-/** Relay 区块标题栏里的入口；有流程在进行时变成回到进度的入口。 */
+/** 席位池面板底部的入口；有流程在进行时变成回到进度的入口。 */
 export function OnboardingButton({ flow }: { flow: RelayOnboarding }) {
   if (!flow.view) return null
+  // 和 VM 机架底部的「创建槽位」同一种虚线按钮。
   return flow.current ? (
-    <Button
-      size='sm'
-      variant='outline'
+    <button
+      type='button'
+      className={RACK_FOOT_BUTTON}
       onClick={() => flow.setDialog({ seat: flow.current!.seat })}
     >
       <Loader2 className='animate-spin' aria-hidden='true' />
       查看接入进度
-    </Button>
+    </button>
   ) : (
-    <Button size='sm' onClick={() => flow.setDialog({ seat: null })}>
+    <button
+      type='button'
+      className={RACK_FOOT_BUTTON}
+      onClick={() => flow.setDialog({ seat: null })}
+    >
       <Plus aria-hidden='true' />
       添加原生 Relay
-    </Button>
+    </button>
   )
 }
 

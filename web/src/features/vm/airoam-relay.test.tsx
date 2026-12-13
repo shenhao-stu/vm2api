@@ -15,10 +15,12 @@ it('shows live model and execution capacity separately from resident sessions', 
       }}
     />
   )
-  expect(html).toContain('claude-opus-5-5')
-  expect(html).toContain('运行中')
-  expect(html).toContain('2/4')
-  expect(html).toContain('7/8')
+  // 数字和分母分属两个标签，按可见文本核对。
+  const text = html.replace(/<[^>]+>/g, '')
+  expect(text).toContain('claude-opus-5-5')
+  expect(text).toContain('运行中')
+  expect(text).toContain('执行槽位2/4')
+  expect(text).toContain('常驻会话 7/8')
   expect(html).not.toContain('<button')
 })
 

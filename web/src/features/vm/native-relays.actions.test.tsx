@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { relayPollMs, type NativeRelay } from './native-relay-state'
 import { NativeRelays } from './native-relays'
+import { seatActions } from './relay/seat-menu'
 import { planFixture, planWindow, relayFixture } from './relay/test-fixtures'
 import { onboardingKey, relayKey } from './use-relay-onboarding'
 
@@ -90,6 +91,23 @@ const posts = () =>
 const press = (node: ParentNode, selector: string) =>
   act(async () => node.querySelector<HTMLButtonElement>(selector)!.click())
 
+/** 打开席位的「…」菜单，点其中一项。菜单内容渲染在 body 下。 */
+async function choose(node: ParentNode, label: string) {
+  const trigger = node.querySelector<HTMLButtonElement>(
+    'button[aria-label^="更多操作"]'
+  )!
+  await act(async () => {
+    trigger.dispatchEvent(
+      new PointerEvent('pointerdown', { bubbles: true, button: 0 })
+    )
+  })
+  const item = [...document.querySelectorAll('[role=menuitem]')].find(
+    (row) => row.textContent === label
+  ) as HTMLElement | undefined
+  expect(item, `menu item ${label}`).toBeDefined()
+  await act(async () => item!.click())
+}
+
 describe('native Relay actions', () => {
   it('posts sync_usage with nothing but a fresh UUID operation id', async () => {
     const node = await mount(seat())
@@ -158,10 +176,16 @@ describe('native Relay actions', () => {
     expect(
       node.querySelector('button[role=switch]')?.hasAttribute('disabled')
     ).toBe(false)
-    expect(
-      node.querySelector<HTMLButtonElement>('button[aria-label="停止 Relay"]')
-        ?.disabled
-    ).toBe(false)
+    const actions = seatActions(seat(), {
+      busy: false,
+      syncing: true,
+      syncSupported: true,
+    })
+    expect(actions.find((row) => row.key === 'stop')?.disabled).toBe(false)
+    expect(actions.find((row) => row.key === 'sync')).toMatchObject({
+      label: '同步中',
+      disabled: true,
+    })
     expect(posts()).toHaveLength(1)
     await act(async () => finish(seat()))
     expect(
@@ -184,7 +208,15 @@ describe('native Relay actions', () => {
   it('offers no sync on a backend without CLI usage sync', async () => {
     const node = await mount(relayFixture())
     expect(node.querySelector('button[aria-label="同步额度"]')).toBeNull()
-    expect(node.querySelector('button[aria-label="查看日志"]')).not.toBeNull()
+    await choose(node, '查看日志')
+    expect(
+      [...document.querySelectorAll('[role=menuitem]')].some(
+        (row) => row.textContent === '同步额度'
+      )
+    ).toBe(false)
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain(
+      '诊断日志'
+    )
     expect(posts()).toHaveLength(0)
   })
 
@@ -202,7 +234,7 @@ describe('native Relay actions', () => {
 
   it('asks before stopping and sends nothing until confirmed', async () => {
     const node = await mount(seat())
-    await press(node, 'button[aria-label="停止 Relay"]')
+    await choose(node, '停止 Relay')
     expect(posts()).toHaveLength(0)
     const dialog = document.querySelector('[role=alertdialog]')!
     expect(dialog.textContent).toContain('停止此 Relay？')

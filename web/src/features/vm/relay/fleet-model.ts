@@ -4,7 +4,6 @@ import {
   type NativeRelay,
   type RelayAvailability,
 } from '../native-relay-state'
-import { fmtResetIn } from './format'
 import { capacityView, perfView } from './perf-model'
 import {
   planLevel,
@@ -14,47 +13,155 @@ import {
 } from './plan-usage-model'
 
 /**
- * Relay 池的汇总。回答两个问题：现在能不能接新请求，以及最先撑不住的是哪个席位。
- * 只统计有可信读数的席位；读不到的席位算「未知」，不算空闲也不算用尽。
+ * Relay 席位池的汇总，给机架头和分段用。回答三件事：现在能不能接新请求、
+ * 席位分别处在什么状态、最先撑不住的是哪个席位。
+ * 只统计有可信读数的席位；读不到的席位算「待检查」，不算空闲也不算用尽。
  */
 
-export const AVAILABILITY_ORDER: RelayAvailability[] = [
-  'serving',
-  'partial',
-  'cooling',
-  'swap',
-  'paused',
-  'fault',
-  'unknown',
+/** 机架头构成条上的五个分组，健康的在前。 */
+export type RackGroupKey = 'available' | 'cooling' | 'swap' | 'paused' | 'check'
+
+export type RackGroupDef = {
+  key: RackGroupKey
+  label: string
+  color: string
+}
+
+export const RACK_GROUPS: readonly RackGroupDef[] = [
+  { key: 'available', label: '可调度', color: 'var(--status-ok-solid)' },
+  { key: 'cooling', label: '额度冷却', color: 'var(--status-caution-solid)' },
+  { key: 'swap', label: '换号保护', color: 'var(--status-warn-solid)' },
+  { key: 'paused', label: '已停调', color: 'var(--status-none)' },
+  { key: 'check', label: '待检查', color: 'var(--status-bad-solid)' },
 ]
 
-/** 余量低于它的席位算瓶颈，对应已用 ≥80% 的预警线。 */
-const TIGHT_REMAINING = 20
-/** 所有可调度席位的余量都低于它时，整池算紧张，对应已用 ≥95%。 */
-const CRITICAL_REMAINING = 5
+const GROUP_OF: Record<RelayAvailability, RackGroupKey> = {
+  serving: 'available',
+  // 只有部分模型受限的席位照常接其余模型的请求。
+  partial: 'available',
+  cooling: 'cooling',
+  swap: 'swap',
+  paused: 'paused',
+  fault: 'check',
+  unknown: 'check',
+}
+
+export function rackGroupOf(relay: NativeRelay, now: number): RackGroupKey {
+  return GROUP_OF[relayAvailability(relay, now)]
+}
+
+/**
+ * 机架里的分段。已停调和待检查合成一段：两者都要人来处理，分开只会多扫一段；
+ * 构成条上仍然分开计数。不接单的席位同时有好几种原因时再并成「暂不接单」一段，
+ * 免得每种原因各占一行、每行只有一块刀片。
+ */
+export type RackZoneKey = 'available' | 'cooling' | 'swap' | 'held' | 'out'
+
+export type SeatZone = {
+  key: RackZoneKey
+  label: string
+  hint: string
+  /** StatusMark 的形状档。 */
+  tone: 'ok' | 'caution' | 'warn' | 'bad' | 'off'
+  color: string
+  relays: NativeRelay[]
+}
+
+const color = (key: RackGroupKey) =>
+  RACK_GROUPS.find((group) => group.key === key)!.color
+
+/** 并成一段时的先后：要人处理的在前，自己会恢复的在后，只是停着的最后。 */
+const OUT_ORDER: readonly {
+  key: RackGroupKey
+  tone: SeatZone['tone']
+}[] = [
+  { key: 'check', tone: 'bad' },
+  { key: 'swap', tone: 'warn' },
+  { key: 'cooling', tone: 'caution' },
+  { key: 'paused', tone: 'off' },
+]
+
+export function seatZones(relays: NativeRelay[], now: number): SeatZone[] {
+  const by = (key: RackGroupKey) =>
+    relays.filter((relay) => rackGroupOf(relay, now) === key)
+  const paused = by('paused')
+  const check = by('check')
+  const available: SeatZone = {
+    key: 'available',
+    label: '可调度',
+    hint: '正在接单',
+    tone: 'ok',
+    color: color('available'),
+    relays: by('available'),
+  }
+  const out: SeatZone[] = [
+    {
+      key: 'cooling',
+      label: '额度冷却',
+      hint: '窗口用满或限流，到点自动恢复',
+      tone: 'caution',
+      color: color('cooling'),
+      relays: by('cooling'),
+    },
+    {
+      key: 'swap',
+      label: '换号保护',
+      hint: '会话已迁移到其他席位',
+      tone: 'warn',
+      color: color('swap'),
+      relays: by('swap'),
+    },
+    {
+      key: 'held',
+      label:
+        paused.length && check.length
+          ? '已停调 / 待检查'
+          : check.length
+            ? '待检查'
+            : '已停调',
+      hint: check.length
+        ? '核对并处理后才能恢复调度'
+        : '人工停了调度，在途请求不受影响',
+      tone: check.length ? 'bad' : 'off',
+      color: color(check.length ? 'check' : 'paused'),
+      // 要处理的排在只是停着的前面。
+      relays: [...check, ...paused],
+    },
+  ]
+  const zones = [available, ...out].filter((zone) => zone.relays.length)
+  if (out.filter((zone) => zone.relays.length).length < 2) return zones
+  const groups = OUT_ORDER.map((group) => ({
+    ...group,
+    label: RACK_GROUPS.find((row) => row.key === group.key)!.label,
+    relays: by(group.key),
+  })).filter((group) => group.relays.length)
+  return [
+    ...(available.relays.length ? [available] : []),
+    {
+      key: 'out',
+      label: '暂不接单',
+      hint: groups
+        .map((group) => `${group.label} ${group.relays.length}`)
+        .join(' · '),
+      tone: groups[0].tone,
+      color: color(groups[0].key),
+      relays: groups.flatMap((group) => group.relays),
+    },
+  ]
+}
 
 export type HeadroomKey = 'five_hour' | 'seven_day'
 
-export type HeadroomSeat = {
+/** 某个窗口里余量最低的可调度席位。 */
+export type Headroom = {
   id: string
   name: string
-  /** 可信的剩余百分比；没有可信读数时为 null。 */
-  remaining: number | null
+  /** 可信的剩余百分比，0–100。 */
+  remaining: number
   resetsAtMs: number | null
-  /** 能接新请求的席位才参与「最低余量」。 */
-  schedulable: boolean
-  level: PlanLevel | null
+  level: PlanLevel
   /** 官方报告额外用量已开启：窗口用满后按量继续，不会停。 */
   overage: boolean
-}
-
-export type Headroom = {
-  key: HeadroomKey
-  /** 与卡片同序，一席一格。 */
-  seats: HeadroomSeat[]
-  lowest: HeadroomSeat | null
-  /** 可调度且有可信读数的席位数。 */
-  known: number
 }
 
 export type FleetPerf = {
@@ -73,33 +180,22 @@ export type FleetPerf = {
   slowest: { name: string; firstEventP90: number } | null
 }
 
-export type FleetBottleneck = {
-  kind: 'none_schedulable' | 'slots' | 'headroom' | 'unknown'
-  text: string
-  /** 最紧的席位；没有时为 null。 */
-  seat: { id: string; name: string } | null
-}
-
 export type FleetSummary = {
   total: number
   counts: Record<RelayAvailability, number>
-  /** worker 在运行的席位数。 */
-  online: number
+  groups: Record<RackGroupKey, number>
   /** 现在能接新请求的席位数：正常服务或只有部分模型受限。 */
   schedulable: number
-  /** 额度冷却或窗口用满的席位数。 */
-  exhausted: number
   /** 在途请求合计；一个都读不到时为 null。 */
   inFlight: number | null
   /** 在运行席位的执行槽位合计。 */
   slots: number
   /** 可调度席位上的空闲槽位；在途都读不到时为 null。 */
   freeSlots: number | null
-  resident: { resident: number; capacity: number; prepared: number } | null
-  headroom: Record<HeadroomKey, Headroom>
+  /** 可调度席位里各窗口余量最低的那个；没有可信读数时为 null。 */
+  headroom: Record<HeadroomKey, Headroom | null>
   perf: FleetPerf | null
   verdict: { cls: 'ok' | 'caution' | 'warn' | 'bad' | 'none'; text: string }
-  bottleneck: FleetBottleneck
 }
 
 const SCHEDULABLE: ReadonlySet<RelayAvailability> = new Set([
@@ -109,38 +205,36 @@ const SCHEDULABLE: ReadonlySet<RelayAvailability> = new Set([
 
 type Seat = {
   relay: NativeRelay
-  availability: RelayAvailability
+  name: string
   schedulable: boolean
   plan: PlanUsageView
 }
 
-function headroomOf(seats: Seat[], key: HeadroomKey): Headroom {
-  const rows = seats.map<HeadroomSeat>((seat) => {
+function headroomOf(seats: Seat[], key: HeadroomKey): Headroom | null {
+  let lowest: Headroom | null = null
+  for (const seat of seats) {
+    if (!seat.schedulable) continue
     const window = seat.plan.windows.find((w) => w.key === key)
-    const used = window?.usedPercent ?? null
-    return {
-      id: seat.relay.id,
-      name: seat.relay.name,
-      remaining: used == null ? null : Math.max(0, 100 - used),
-      resetsAtMs: window?.resetsAtMs ?? null,
-      schedulable: seat.schedulable,
-      level: used == null ? null : planLevel(used),
-      overage: seat.plan.extraUsage === true,
-    }
-  })
-  const known = rows.filter((row) => row.schedulable && row.remaining != null)
-  const lowest = known.reduce<HeadroomSeat | null>(
-    (best, row) =>
-      best == null || row.remaining! < best.remaining! ? row : best,
-    null
-  )
-  return { key, seats: rows, lowest, known: known.length }
+    const used = window?.usedPercent
+    if (used == null) continue
+    const remaining = Math.max(0, 100 - used)
+    if (lowest == null || remaining < lowest.remaining)
+      lowest = {
+        id: seat.relay.id,
+        name: seat.name,
+        remaining,
+        resetsAtMs: window?.resetsAtMs ?? null,
+        level: planLevel(used),
+        overage: seat.plan.extraUsage === true,
+      }
+  }
+  return lowest
 }
 
-function perfOf(relays: NativeRelay[]): FleetPerf | null {
-  const rows = relays.flatMap((relay) => {
-    const perf = perfView(relay)
-    return perf && perf.requests > 0 ? [{ relay, perf }] : []
+function perfOf(seats: Seat[]): FleetPerf | null {
+  const rows = seats.flatMap((seat) => {
+    const perf = perfView(seat.relay)
+    return perf && perf.requests > 0 ? [{ name: seat.name, perf }] : []
   })
   if (!rows.length) return null
   const windows = new Set(rows.map((row) => row.perf.windowSeconds))
@@ -154,7 +248,7 @@ function perfOf(relays: NativeRelay[]): FleetPerf | null {
   let textWeight = 0
   let textSum = 0
   let slowest: FleetPerf['slowest'] = null
-  for (const { relay, perf } of rows) {
+  for (const { name, perf } of rows) {
     requests += perf.requests
     succeeded += perf.succeeded
     failed += perf.failed
@@ -174,7 +268,7 @@ function perfOf(relays: NativeRelay[]): FleetPerf | null {
       perf.firstEventP90 != null &&
       perf.firstEventP90 > (slowest?.firstEventP90 ?? -1)
     )
-      slowest = { name: relay.name, firstEventP90: perf.firstEventP90 }
+      slowest = { name, firstEventP90: perf.firstEventP90 }
   }
   const finished = succeeded + failed
   return {
@@ -190,80 +284,41 @@ function perfOf(relays: NativeRelay[]): FleetPerf | null {
   }
 }
 
-const WINDOW_NAME: Record<HeadroomKey, string> = {
-  five_hour: '5H',
-  seven_day: '7D',
-}
+const SEPARATOR = ' · '
 
-const AVAILABILITY_WORD: Record<RelayAvailability, string> = {
-  serving: '可调度',
-  partial: '部分可用',
-  cooling: '额度冷却',
-  swap: '换号保护',
-  paused: '已暂停',
-  fault: '待检查',
-  unknown: '状态未知',
-}
-
-export function availabilityWord(availability: RelayAvailability) {
-  return AVAILABILITY_WORD[availability]
-}
-
-function bottleneckOf(
-  summary: Pick<
-    FleetSummary,
-    'schedulable' | 'freeSlots' | 'counts' | 'headroom'
-  >,
-  now: number
-): FleetBottleneck {
-  if (!summary.schedulable) {
-    const reasons = AVAILABILITY_ORDER.filter(
-      (key) => !SCHEDULABLE.has(key) && summary.counts[key] > 0
-    ).map((key) => `${summary.counts[key]} 个${AVAILABILITY_WORD[key]}`)
-    return {
-      kind: 'none_schedulable',
-      text: `没有可调度的席位：${reasons.join('，')}`,
-      seat: null,
-    }
+/**
+ * 席位的短名：去掉所有席位名字里共有的前缀段（例如「ReClaude · AgentNAS · 」），
+ * 刀片上只留能把它们区分开的那一段。只有一个席位时没有可比的对象，
+ * 就去掉固定的「ReClaude」和节点名。完整名字留在提示和详情里。
+ */
+export function seatShortNames(relays: NativeRelay[]): Map<string, string> {
+  const parts = relays.map((relay) => relay.name.split(SEPARATOR))
+  let shared = 0
+  if (relays.length > 1) {
+    // 每个名字至少留下最后一段。
+    const limit = Math.min(...parts.map((segments) => segments.length)) - 1
+    while (
+      shared < limit &&
+      parts.every((segments) => segments[shared] === parts[0][shared])
+    )
+      shared += 1
   }
-  if (summary.freeSlots === 0)
-    return {
-      kind: 'slots',
-      text: '可调度席位的执行槽位都在用，新请求要等在途请求结束',
-      seat: null,
-    }
-  const tightest = (['five_hour', 'seven_day'] as const)
-    .flatMap((key) => {
-      const lowest = summary.headroom[key].lowest
-      return lowest ? [{ key, lowest }] : []
+  return new Map(
+    relays.map((relay, index) => {
+      let segments = parts[index].slice(shared)
+      if (relays.length === 1)
+        while (
+          segments.length > 1 &&
+          (segments[0] === 'ReClaude' || segments[0] === relay.node)
+        )
+          segments = segments.slice(1)
+      return [relay.id, segments.join(SEPARATOR) || relay.name]
     })
-    .sort((a, b) => a.lowest.remaining! - b.lowest.remaining!)[0]
-  if (!tightest)
-    return {
-      kind: 'unknown',
-      text: '可调度席位还没有可信的额度读数',
-      seat: null,
-    }
-  const { key, lowest } = tightest
-  const remaining = Math.round(lowest.remaining!)
-  const reset = fmtResetIn(lowest.resetsAtMs, now)
-  return {
-    kind: 'headroom',
-    text: `${remaining <= TIGHT_REMAINING ? '瓶颈' : '最紧'}：${lowest.name} · ${WINDOW_NAME[key]} 余 ${remaining}%${reset ? `，${reset}` : ''}${lowest.overage ? '（额外用量已开启，用满后按量继续）' : ''}`,
-    seat: { id: lowest.id, name: lowest.name },
-  }
+  )
 }
 
 export function fleetSummary(relays: NativeRelay[], now: number): FleetSummary {
-  const seats = relays.map<Seat>((relay) => {
-    const availability = relayAvailability(relay, now)
-    return {
-      relay,
-      availability,
-      schedulable: SCHEDULABLE.has(availability),
-      plan: planUsageView(relay, now),
-    }
-  })
+  const names = seatShortNames(relays)
   const counts: Record<RelayAvailability, number> = {
     serving: 0,
     partial: 0,
@@ -273,74 +328,61 @@ export function fleetSummary(relays: NativeRelay[], now: number): FleetSummary {
     fault: 0,
     unknown: 0,
   }
-  let online = 0
+  const groups: Record<RackGroupKey, number> = {
+    available: 0,
+    cooling: 0,
+    swap: 0,
+    paused: 0,
+    check: 0,
+  }
   let slots = 0
   let inFlight: number | null = null
   let freeSlots: number | null = null
-  const pooled = { seats: 0, resident: 0, capacity: 0, prepared: 0 }
-  for (const seat of seats) {
-    counts[seat.availability] += 1
-    const capacity = capacityView(seat.relay)
+  const seats = relays.map<Seat>((relay) => {
+    const availability = relayAvailability(relay, now)
+    const schedulable = SCHEDULABLE.has(availability)
+    counts[availability] += 1
+    groups[GROUP_OF[availability]] += 1
+    const capacity = capacityView(relay)
     if (capacity.active != null) inFlight = (inFlight ?? 0) + capacity.active
-    if (!relayRunning(seat.relay)) continue
-    online += 1
-    slots += capacity.slots
-    if (seat.schedulable && capacity.free != null)
-      freeSlots = (freeSlots ?? 0) + capacity.free
-    if (capacity.pool) {
-      pooled.seats += 1
-      pooled.resident += capacity.pool.resident
-      pooled.capacity += capacity.pool.capacity
-      pooled.prepared += capacity.pool.prepared ?? 0
+    if (relayRunning(relay)) {
+      slots += capacity.slots
+      if (schedulable && capacity.free != null)
+        freeSlots = (freeSlots ?? 0) + capacity.free
     }
-  }
-  const schedulable = counts.serving + counts.partial
-  const headroom = {
-    five_hour: headroomOf(seats, 'five_hour'),
-    seven_day: headroomOf(seats, 'seven_day'),
-  }
-  // 一个席位的余量取它两个窗口里更低的那个；任何一个没有可信读数就不下结论。
-  const critical =
-    schedulable > 0 &&
-    seats
-      .filter((seat) => seat.schedulable)
-      .every((seat) => {
-        const remaining = (['five_hour', 'seven_day'] as const).map(
-          (key) =>
-            headroom[key].seats.find((row) => row.id === seat.relay.id)
-              ?.remaining ?? null
-        )
-        const known = remaining.filter((value) => value != null)
-        return known.length > 0 && Math.min(...known) <= CRITICAL_REMAINING
-      })
+    return {
+      relay,
+      name: names.get(relay.id) ?? relay.name,
+      schedulable,
+      plan: planUsageView(relay, now),
+    }
+  })
+  const schedulable = groups.available
   const verdict: FleetSummary['verdict'] = !relays.length
     ? { cls: 'none', text: '没有席位' }
     : !schedulable
-      ? { cls: 'bad', text: '暂不可承接新请求' }
+      ? { cls: 'bad', text: '无可用席位' }
       : freeSlots === 0
         ? { cls: 'warn', text: '执行槽位已占满' }
-        : critical
-          ? { cls: 'caution', text: '可承接，余量紧张' }
-          : { cls: 'ok', text: '可承接新请求' }
+        : schedulable === 1 && relays.length > 1
+          ? // 只剩一个席位在接单：它再出状况就没有可切换的去处。
+            { cls: 'caution', text: '仅剩 1 席可调度' }
+          : schedulable < relays.length
+            ? { cls: 'ok', text: `${schedulable}/${relays.length} 席可调度` }
+            : { cls: 'ok', text: '可承接新请求' }
   return {
     total: relays.length,
     counts,
-    online,
+    groups,
     schedulable,
-    exhausted: counts.cooling,
     inFlight,
     slots,
     freeSlots,
-    resident: pooled.seats
-      ? {
-          resident: pooled.resident,
-          capacity: pooled.capacity,
-          prepared: pooled.prepared,
-        }
-      : null,
-    headroom,
-    perf: perfOf(relays),
+    headroom: {
+      five_hour: headroomOf(seats, 'five_hour'),
+      seven_day: headroomOf(seats, 'seven_day'),
+    },
+    perf: perfOf(seats),
     verdict,
-    bottleneck: bottleneckOf({ schedulable, freeSlots, counts, headroom }, now),
   }
 }

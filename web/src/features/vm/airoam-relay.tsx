@@ -2,7 +2,14 @@ import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { StatusMark } from '@/components/status-mark'
-import { RELAY_GRID } from './relay/layout'
+import { RackZone } from './rack-chrome'
+import { SEAT_BLADE_MIN } from './relay/layout'
+import {
+  BLADE_FOOTER,
+  BLADE_STATE_CLASS,
+  BLADE_SURFACE,
+  CapacityBar,
+} from './vm-rack-blade'
 
 type RelayStatus = {
   state: 'ready' | 'paused' | 'unavailable' | 'unknown'
@@ -26,44 +33,67 @@ const tones = {
   unknown: 'none',
 }
 
+/** Airoam Relay 只有只读状态，没有开关和菜单；其余和席位刀片同一副骨架。 */
 export function AiroamRelayCard({ status }: { status?: RelayStatus }) {
   const state = status?.state ?? 'unknown'
+  const slots = status?.execution_slots
   return (
     <article
       aria-label='Airoam · AgentNAS Native Relay'
-      className='min-w-0 space-y-3 rounded-[10px] bg-muted/50 p-3 ps-3.5 shadow-[inset_0_0_0_1px_var(--hairline)]'
+      className={cn(
+        BLADE_SURFACE,
+        'cursor-default grid-rows-[1fr_auto] gap-2.5 px-3 ps-3.5 pt-3 pb-2 hover:bg-muted/50 hover:shadow-[inset_0_0_0_1px_var(--hairline)]',
+        BLADE_STATE_CLASS.live
+      )}
     >
-      <header className='flex items-center justify-between gap-3'>
-        <h2 className='text-[13px] font-semibold'>
+      <div className='grid min-w-0 content-start gap-y-0.5'>
+        <h3 className='m-0 truncate text-sm font-semibold tracking-[-0.012em]'>
           Airoam · AgentNAS Native Relay
-        </h2>
-        <StatusMark
-          variant='pill'
-          tone={{ key: state, cls: tones[state], text: labels[state] }}
-        />
-      </header>
-      <p className='text-xs break-words text-muted-foreground'>
-        {status?.models.length ? status.models.join(' · ') : '模型状态未知'}
-      </p>
-      <dl className='hairline-t grid grid-cols-2 gap-3 pt-2 text-xs'>
-        <div>
-          <dt className='text-muted-foreground'>执行槽位</dt>
-          <dd className='font-mono tabular-nums'>
-            {status?.active_requests ?? '—'}/{status?.execution_slots ?? '—'}
-          </dd>
-        </div>
-        <div>
-          <dt className='text-muted-foreground'>常驻会话</dt>
-          <dd className='font-mono tabular-nums'>
-            {status?.resident_sessions ?? '—'}/
-            {status?.resident_capacity ?? '—'}
-          </dd>
-        </div>
-      </dl>
+        </h3>
+        <p className='truncate font-mono text-[11.5px] text-muted-foreground'>
+          {status?.models.length ? status.models.join(' · ') : '模型状态未知'}
+        </p>
+        <p className='flex min-w-0 items-center text-[11.5px] leading-5'>
+          <StatusMark
+            tone={{ key: state, cls: tones[state], text: labels[state] }}
+            className='px-0'
+          />
+        </p>
+      </div>
+      <div className={BLADE_FOOTER}>
+        {slots == null ? (
+          <span>
+            执行槽位{' '}
+            <b className='font-semibold text-foreground tabular-nums'>
+              {status?.active_requests ?? '—'}
+            </b>
+            /—
+          </span>
+        ) : (
+          <CapacityBar
+            label='执行槽位'
+            used={status?.active_requests ?? null}
+            max={slots}
+          />
+        )}
+        <span className='ms-auto whitespace-nowrap'>
+          常驻会话{' '}
+          <span className='tabular-nums'>
+            <b className='font-semibold text-foreground'>
+              {status?.resident_sessions ?? '—'}
+            </b>
+            /{status?.resident_capacity ?? '—'}
+          </span>
+        </span>
+      </div>
     </article>
   )
 }
 
+/**
+ * Airoam Relay 在席位池面板里的那一段。它不是 ReClaude 席位，不计入上面的席位统计，
+ * 但和席位排在同一张网格里。
+ */
 export function AiroamRelay({ enabled }: { enabled: boolean }) {
   const query = useQuery({
     queryKey: ['panel', 'airoam-relay'],
@@ -73,10 +103,16 @@ export function AiroamRelay({ enabled }: { enabled: boolean }) {
     refetchInterval: 30_000,
   })
   if (!enabled) return null
-  // 与上方原生 Relay 网格同一套列宽，卡片左右边缘对齐。
   return (
-    <div className={cn('mb-5', RELAY_GRID)}>
+    <RackZone
+      tone='none'
+      label='其他 Relay'
+      count={1}
+      hint='不计入上面的席位统计'
+      color='var(--status-none)'
+      minBlade={SEAT_BLADE_MIN}
+    >
       <AiroamRelayCard status={query.error ? undefined : query.data} />
-    </div>
+    </RackZone>
   )
 }

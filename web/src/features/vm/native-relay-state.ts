@@ -325,6 +325,23 @@ export function supportsUsageSync(relay: NativeRelay) {
   return 'plan_usage' in relay.runtime || 'performance' in relay.runtime
 }
 
+/** 启动前提：授权、出口和原生环境都没有问题；锁存需要人工排查，启动不会解锁。 */
+export function canStartRelay(relay: NativeRelay) {
+  return !(
+    relay.sub.shared_policy_matches === false ||
+    relay.authorization_latched ||
+    !relay.guard.ready ||
+    relay.runtime.revoked ||
+    relay.runtime.auth_latched ||
+    relay.runtime.failed_checks.length > 0
+  )
+}
+
+/** worker 已经停了、调度也关着的席位没有可停的东西。 */
+export function canStopRelay(relay: NativeRelay) {
+  return !!relay.runtime.http_active || !!relay.sub.schedulable
+}
+
 export function canSyncUsage(relay: NativeRelay) {
   return relayRunning(relay) && !relay.runtime.plan_usage?.sync?.in_progress
 }
