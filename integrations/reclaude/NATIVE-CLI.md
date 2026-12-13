@@ -487,6 +487,39 @@ require complete result sets, and pending, unknown, failed or cross-tenant scope
 cannot escape their existing guards. This does not use prompt wording to identify
 background work and does not treat a retry as a new request.
 
+### Answers without a resume point
+
+The CLI writes an answer into its transcript block by block. An answer with no
+block (a `max_tokens: 1` probe, a turn that ended with nothing) leaves no line a
+later turn could resume at, and the transcript of an answer cut at a stop
+sequence holds text the caller never received. Such an answer is still complete
+and paid for. It is delivered; its claim records `state: complete` with the
+terminal usage and no history boundary; its CLI and proxy are stopped and the
+channel is retired like a locally closed failed one. The request stays consumed
+(an identical repeat is answered from the reply cache while it lasts), and the
+next turn imports the caller's history into a new channel. A Claude Code caller
+sends an empty answer back as the text `(no content)`; the import leaves that
+message out, as it does an answer that shows only thinking, because the CLI
+drops both when it loads a transcript.
+
+### Tool calls answered by more than one turn
+
+A subagent forked at a tool call sends the parent's history, the call (alone, or
+with the answer's other blocks) and a placeholder result, then its own task. The
+parent later sends the real result for the same call. Both are turns the caller
+composed. Every claim records `tool_results`: for its final user turn, a digest
+of what each tool call was answered with (normalized content and `is_error`; no
+content is stored). A request whose results are all for calls this caller
+session was issued, and whose set of results no consumed request has been given,
+may run in a channel of its own from the caller's history
+(`verified_other_tool_results`) when the calls' own channel cannot take it. The
+same results in another shape are the turn that already ran and stay refused,
+also on the calls' own channel and on a handoff. The rule is off for calls
+issued before a claim that recorded no results (workers before 2026-12-14), so
+those sessions keep the earlier refusal. Results that an idle channel waits for
+do not wait behind a busy channel of the same configuration: forks of one answer
+run side by side.
+
 ### Durable session failure boundaries
 
 A completed native terminal and an HTTP delivery failure are different states.

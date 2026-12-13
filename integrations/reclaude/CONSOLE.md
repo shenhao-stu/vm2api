@@ -80,6 +80,19 @@ unknown parameters remain pre-dispatch errors. This follows the
 Fable remains allowed on this independent API backend; Pro-slot Fable bans are
 unaffected.
 
+Two controls that the CLI cannot be given are handled where the request enters
+and the answer leaves the relay. `stop_sequences` (up to 16 non-blank strings):
+the model writes on, and the answer is cut before the first stop sequence in
+its text, later blocks are dropped, and it ends with `stop_reason:
+"stop_sequence"` and the matched `stop_sequence`. Usage stays what the provider
+counted. They cannot be combined with a structured `output_config.format`.
+`fallbacks` (`"default"` or a list of `{model}` entries): accepted and not
+passed on, because the relay only ever runs the requested model, which that
+permission covers. claude-cli 2.1.345 sends the first with its permission
+classifier and the second on its main loop. A rejected parameter the relay does
+not know is named in the audit row (`unknown_parameters`) only when it has the
+shape of an API field name; values are never recorded.
+
 For a live deployment that cannot reload the main gateway, publish the console
 static build in a separate asset namespace and add exact Nginx console-index
 locations plus the management route. Run `nginx -t` and gracefully reload only
