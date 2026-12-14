@@ -593,6 +593,18 @@ def dispatch_blocks(content):
     return result
 
 
+def allowed_tools(tools):
+    """The CLI's permission for the caller's tools; no argument at all when there are none.
+
+    `--allowedTools` takes one or more values. Given none, the CLI takes the
+    arguments that follow as its values: `--system-prompt-file` and the file's
+    path. The caller's system text was then never read, and the CLI sent its
+    own default prompt (harness guidance and a memory directory on this relay)
+    for every request without tools, since 2026-10-31.
+    """
+    return ["--allowedTools", *("mcp__caller__" + tool["name"] for tool in tools)] if tools else []
+
+
 def initial_request(body, allow_history_import=False):
     if not allow_history_import or not any(m.get('role') == 'assistant' for m in body['messages']):
         return [], fresh_prompt(body['messages'])
@@ -1346,8 +1358,7 @@ class Session:
             json.dumps(config),
             "--tools",
             "",
-            "--allowedTools",
-            *["mcp__caller__" + t["name"] for t in self.tools],
+            *allowed_tools(self.tools),
             "--system-prompt-file",
             str(self.directory / "system.txt"),
             "--system-prompt-snapshot",
