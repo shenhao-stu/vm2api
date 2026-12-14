@@ -538,6 +538,64 @@ counts). Nothing is removed while a release holds the relay
 (`management-paused`): the release compares grants and receipts before and
 after its restart.
 
+### Request bodies sent as what differs
+
+A conversation sends its whole history with every turn, and between a seat
+gateway and its relay that body crosses a link that carries one to two
+megabytes a second. Over two days on three seats (685 turns, 2026-12-14) the
+first event of an answer came after 5.2 s at the median: 2.7 s before the
+request left the relay and 2.8 s for the provider's first byte. Before it
+left, a warm turn spent 0.2 s with a body under 100 KB, 2.1 s under 4 MB, and
+6.5 s (27 s for the worst tenth) with 8 MB and more. The relay's own work on an
+8 MB body is 0.2 to 0.4 s; the rest is the body arriving, and while a large
+body arrives the other requests on the link wait.
+
+Consecutive bodies of a conversation begin with the same bytes. A gateway that
+marks its bodies (`X-Native-Relay-Body: full`) has each one kept by the relay
+(`state/bodies/<conversation>/<sha256>`, three per conversation, forgotten
+after thirty quiet minutes) and is told its handle
+(`X-Native-Relay-Body-Stored`). Its next body may come as
+`X-Native-Relay-Body: delta`: the handle, how many of that body's first bytes
+to keep, the rest, and the length and SHA-256 of the whole body
+(`native_body_delta.py`; the gateway's side is in `src/lib/pool/api-protocol.mjs`).
+
+The relay interprets nothing and trusts nothing: the rebuilt bytes must have
+that length and that SHA-256. A handle it no longer has is
+`409 native_body_base_unknown`, any other body than the one meant is
+`409 native_body_delta_mismatch`, and the gateway then sends the body whole.
+The gateway does the same after any refusal that carries no handle, which is
+what a relay answers that never took the body in: one that is paused or
+latched, or one rolled back to a version that reads the shortened body as the
+request itself. A relay names the handle before it starts anything, so a body
+is never sent a second time for a turn that ran.
+
+The gateway sends the fields with what stays the same in front: the tool
+definitions, the system text, the other fields, and the messages last. In the
+order they arrive the tools follow the messages, and a conversation of 3 MB
+sent 214 KB of every turn again, 202 KB of it Claude Code's tool definitions;
+in this order the same turns send 4 KB. A relay reads the fields by name, so
+their order is free. The tool definitions are also the same in every
+conversation of a client, so the first body of a new conversation is shortened
+against the newest body of another recent conversation with the same relay
+(the last six). Only bytes the two bodies have in common are taken from the
+other one, and the SHA-256 of the whole is checked as always.
+
+Bodies under 64 KB are neither marked nor kept. A relay that does not know the
+header returns no handle and always receives whole bodies, so the gateway and
+the relays can be released in either order. `--no-body-delta` turns keeping
+off. What the caller's request is, and what the CLI sends the provider, do not
+change by a byte.
+
+On real traffic (seat 34053, 2026-12-14, a 3 MB conversation, before the
+fields were reordered): the first body arrived whole in 12.1 s, the next five
+in 0.7 s at the median, 8% of their bytes.
+
+The audit has `body_read_ms` for every request, and `body_sent_bytes` beside
+`input_bytes` when the body arrived shortened. The larger share of a very large
+turn is not on this link: the CLI then uploads the same megabytes to the
+provider through the seat's own exit (first byte after 23 s at the median for
+8 MB and more), which a relay cannot shorten.
+
 ## Regression checks
 
 ```sh

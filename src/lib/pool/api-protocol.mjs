@@ -112,17 +112,39 @@ function coolApiKey(scheduler, store, key, header) {
  * The link to a relay carries one to two megabytes a second: a 10 MB body took
  * 6 seconds at the median before the relay could start on the turn.
  */
-const BODY_BLOCK = 64 * 1024
+const BODY_BLOCK = 16 * 1024
 // A smaller body crosses in a fraction of a second; it is neither kept nor shortened.
-const BODY_MIN = 256 * 1024
+const BODY_MIN = 64 * 1024
 const BODY_BASES = 3
+// The newest body of each of the last conversations with a relay: another
+// conversation of the same client begins with the same tool definitions.
+const BODY_SHARED = 6
 const BODY_BASE_TTL_MS = 20 * 60 * 1000
 const BODY_KEYS = 2000
 const nativeBodies = new Map()
+const nativeShared = new Map()
 
 export function nativeBodyKey(endpointId, body) {
   const session = body?.metadata?.user_id
   return typeof session === 'string' && session ? `${endpointId}\0${session}` : null
+}
+
+/**
+ * The request with what stays the same in front. A client's tool definitions
+ * (200 KB for Claude Code) are the same in every turn and in every
+ * conversation, its system text the same in every turn, and the messages only
+ * grow at the end. In the order the fields arrive, the tools follow the
+ * messages and were sent again with every turn. A relay reads the fields by
+ * name, so their order is free.
+ */
+export function nativeBodyText(body) {
+  const { tools, system, messages, ...rest } = body
+  return JSON.stringify({
+    ...(tools !== undefined && { tools }),
+    ...(system !== undefined && { system }),
+    ...rest,
+    ...(messages !== undefined && { messages }),
+  })
 }
 
 export function encodeNativeBody(key, text, now = Date.now()) {
@@ -137,9 +159,12 @@ export function encodeNativeBody(key, text, now = Date.now()) {
         .digest('hex'),
     )
   const record = { sha256: crypto.createHash('sha256').update(bytes).digest('hex'), length: bytes.length, blocks }
+  const endpoint = key.slice(0, key.indexOf('\0'))
+  const candidates = [...(nativeBodies.get(key) || [])]
+  for (const [owner, item] of nativeShared.get(endpoint) || []) if (owner !== key) candidates.push(item)
   let base = null
   let keep = 0
-  for (const candidate of nativeBodies.get(key) || []) {
+  for (const candidate of candidates) {
     if (now - candidate.at >= BODY_BASE_TTL_MS) continue
     let same = 0
     while (same < blocks.length && same < candidate.blocks.length && blocks[same] === candidate.blocks[same]) same++
@@ -164,6 +189,7 @@ export function encodeNativeBody(key, text, now = Date.now()) {
     headers: { 'x-native-relay-body': 'delta' },
     record,
     base: base.handle,
+    baseKey: base.key,
   }
 }
 
@@ -172,19 +198,32 @@ export function rememberNativeBody(key, record, headers, now = Date.now()) {
   const handle = headers?.['x-native-relay-body-stored']
   if (!key || !record || typeof handle !== 'string') return false
   if (!/^[0-9a-f]{64}\/[0-9a-f]{64}$/.test(handle) || !handle.endsWith(`/${record.sha256}`)) return false
+  const item = { ...record, handle, key, at: now }
   const bases = (nativeBodies.get(key) || []).filter(
-    (item) => item.sha256 !== record.sha256 && now - item.at < BODY_BASE_TTL_MS,
+    (old) => old.sha256 !== record.sha256 && now - old.at < BODY_BASE_TTL_MS,
   )
-  bases.unshift({ ...record, handle, at: now })
+  bases.unshift(item)
   nativeBodies.delete(key)
   nativeBodies.set(key, bases.slice(0, BODY_BASES))
   while (nativeBodies.size > BODY_KEYS) nativeBodies.delete(nativeBodies.keys().next().value)
+  // A relay keeps a conversation's three newest bodies, so its newest is the one another conversation may lean on.
+  const endpoint = key.slice(0, key.indexOf('\0'))
+  const shared = nativeShared.get(endpoint) || new Map()
+  shared.delete(key)
+  shared.set(key, item)
+  while (shared.size > BODY_SHARED) shared.delete(shared.keys().next().value)
+  nativeShared.set(endpoint, shared)
   return true
 }
 
 export function forgetNativeBodies(key) {
-  if (key == null) nativeBodies.clear()
-  else nativeBodies.delete(key)
+  if (key == null) {
+    nativeBodies.clear()
+    nativeShared.clear()
+    return
+  }
+  nativeBodies.delete(key)
+  nativeShared.get(key.slice(0, key.indexOf('\0')))?.delete(key)
 }
 
 export async function runApiInference({
@@ -268,7 +307,7 @@ export async function runApiInference({
 
   // Only a native relay keeps bodies; any other endpoint gets the body as it is.
   const bodyKey = cfg.api_passthrough === true && !isOpenAI ? nativeBodyKey(picked.endpoint.id, body) : null
-  const bodyText = bodyKey ? JSON.stringify(body) : null
+  const bodyText = bodyKey ? nativeBodyText(body) : null
   // Shortening is a convenience: whatever goes wrong with it, the body goes whole.
   let wire = null
   try {
@@ -298,6 +337,7 @@ export async function runApiInference({
       // body as the request itself. Nothing was started: send this body whole.
       upstream.resume?.()
       forgetNativeBodies(bodyKey)
+      if (wire.baseKey && wire.baseKey !== bodyKey) forgetNativeBodies(wire.baseKey)
       wire = { text: bodyText, headers: { 'x-native-relay-body': 'full' }, record: wire.record }
       upstream = await send()
     }

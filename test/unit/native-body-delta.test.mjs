@@ -9,13 +9,14 @@ import {
   encodeNativeBody,
   forgetNativeBodies,
   nativeBodyKey,
+  nativeBodyText,
   rememberNativeBody,
   runApiInference,
 } from '../../src/lib/pool/api-protocol.mjs'
 import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
 import { applyClaudeSSELineToMessage, createClaudeMessageAssembler } from '../../src/lib/protocol/convert.mjs'
 
-const BLOCK = 64 * 1024
+const BLOCK = 16 * 1024
 const sha = (value) => crypto.createHash('sha256').update(value).digest('hex')
 const scope = 'c'.repeat(64)
 const stored = (text) => ({ 'x-native-relay-body-stored': `${scope}/${sha(Buffer.from(text))}` })
@@ -69,12 +70,9 @@ test('a body is sent whole until the relay has kept one, then as what differs', 
   rememberNativeBody(key, two.record, stored(second))
   const again = JSON.parse(encodeNativeBody(key, second).text)
   assert.deepEqual([again.keep, again.tail], [Buffer.byteLength(second), ''])
-  // Another conversation, or another relay, starts from nothing.
-  assert.equal(
-    encodeNativeBody(nativeBodyKey('endpoint', { metadata: { user_id: 'session-b' } }), second).base,
-    undefined,
-  )
+  // Another relay starts from nothing; another conversation with the same relay may lean on this one's newest body.
   assert.equal(encodeNativeBody(nativeBodyKey('other', { metadata: { user_id: 'session-a' } }), second).base, undefined)
+  assert.equal(encodeNativeBody(nativeBodyKey('endpoint', { metadata: { user_id: 'session-b' } }), second).baseKey, key)
 })
 
 test('the part kept never ends inside a character', () => {
@@ -122,6 +120,95 @@ test('the longest shared beginning among the bodies kept is used, and old ones a
   rememberNativeBody(key, encodeNativeBody(key, late, now).record, stored(late), now)
   assert.ok(encodeNativeBody(key, `${late}|next`, now + 19 * 60_000).base)
   assert.equal(encodeNativeBody(key, `${late}|next`, now + 21 * 60_000).base, undefined)
+})
+
+test('what stays the same goes in front: tools, system, the rest, and the messages last', () => {
+  const body = {
+    max_tokens: 100,
+    messages: [{ role: 'user', content: 'q' }],
+    metadata: { user_id: 'u' },
+    model: 'm',
+    stream: true,
+    system: [{ type: 'text', text: 's' }],
+    thinking: { type: 'adaptive' },
+    tools: [{ name: 't', input_schema: { type: 'object' } }],
+  }
+  const text = nativeBodyText(body)
+  assert.deepEqual(Object.keys(JSON.parse(text)), [
+    'tools',
+    'system',
+    'max_tokens',
+    'metadata',
+    'model',
+    'stream',
+    'thinking',
+    'messages',
+  ])
+  // Nothing but the order changes.
+  assert.deepEqual(JSON.parse(text), body)
+  assert.equal(nativeBodyText({ model: 'm', messages: [] }), '{"model":"m","messages":[]}')
+  // The same conversation one turn later differs only at its end.
+  const tools = [{ name: 'Bash', description: filler('tool', 12 * BLOCK) }]
+  const turn = (messages) =>
+    nativeBodyText({ max_tokens: 1, messages, metadata: { user_id: 'u' }, model: 'm', system: 's', tools })
+  forgetNativeBodies()
+  const key = 'endpoint\0order'
+  const one = turn([{ role: 'user', content: filler('history', 30 * BLOCK) }])
+  rememberNativeBody(key, encodeNativeBody(key, one).record, stored(one))
+  const two = turn([
+    { role: 'user', content: filler('history', 30 * BLOCK) },
+    { role: 'assistant', content: 'a' },
+    { role: 'user', content: 'b' },
+  ])
+  const wire = encodeNativeBody(key, two)
+  assert.ok(wire.text.length < 2 * BLOCK, String(wire.text.length))
+})
+
+test('a new conversation leans on the tool definitions another one already sent', () => {
+  forgetNativeBodies()
+  const tools = [{ name: 'Bash', description: filler('tool', 12 * BLOCK) }]
+  const body = (session, text) =>
+    nativeBodyText({
+      max_tokens: 1,
+      messages: [{ role: 'user', content: text }],
+      metadata: { user_id: session },
+      model: 'm',
+      system: `system of ${session}`,
+      tools,
+    })
+  const a = nativeBodyKey('endpoint', { metadata: { user_id: 'a' } })
+  const b = nativeBodyKey('endpoint', { metadata: { user_id: 'b' } })
+  const first = body('a', 'hello')
+  rememberNativeBody(a, encodeNativeBody(a, first).record, stored(first))
+  const other = encodeNativeBody(b, body('b', 'another question'))
+  assert.deepEqual(other.headers, { 'x-native-relay-body': 'delta' })
+  assert.equal(other.baseKey, a)
+  const delta = JSON.parse(other.text)
+  assert.ok(delta.keep >= 12 * BLOCK && other.text.length < 2 * BLOCK)
+  assert.equal(
+    rebuild(new Map([[delta.base, Buffer.from(first)]]), other.text).toString(),
+    body('b', 'another question'),
+  )
+  // Another relay has none of it.
+  assert.equal(
+    encodeNativeBody(nativeBodyKey('elsewhere', { metadata: { user_id: 'b' } }), body('b', 'q')).base,
+    undefined,
+  )
+  // Only the newest body of a conversation is offered to others, and of the last six conversations.
+  const second = body('a', 'hello again, later')
+  rememberNativeBody(a, encodeNativeBody(a, second).record, stored(second))
+  assert.equal(JSON.parse(encodeNativeBody(b, body('b', 'q')).text).base, stored(second)['x-native-relay-body-stored'])
+  for (let i = 0; i < 6; i++) {
+    const key = nativeBodyKey('endpoint', { metadata: { user_id: `other-${i}` } })
+    const unrelated = filler(`unrelated-${i}`, 8 * BLOCK)
+    rememberNativeBody(key, encodeNativeBody(key, unrelated).record, stored(unrelated))
+  }
+  assert.equal(encodeNativeBody(b, body('b', 'q')).base, undefined)
+  // Forgetting a conversation withdraws what it offered.
+  rememberNativeBody(a, encodeNativeBody(a, second).record, stored(second))
+  assert.ok(encodeNativeBody(b, body('b', 'q')).base)
+  forgetNativeBodies(a)
+  assert.equal(encodeNativeBody(b, body('b', 'q')).base, undefined)
 })
 
 async function relay(t, behave) {

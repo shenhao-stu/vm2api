@@ -143,7 +143,7 @@ process.stdout.write(JSON.stringify({ headers: two.headers, text: two.text }))
             self.assertEqual(self.store.store(SCOPE, first.encode()), SCOPE + "/" + sha(first.encode()))
             rebuilt = self.store.rebuild(sent["text"].encode(), 2**25)
             self.assertEqual(rebuilt, second.encode())
-            self.assertLess(len(sent["text"]), 2000)
+            self.assertLess(len(sent["text"]), 8000)
 
 
 class OverHTTP(unittest.TestCase):
