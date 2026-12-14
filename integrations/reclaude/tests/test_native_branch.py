@@ -24,7 +24,8 @@ import test_native_paid_sibling as sibling
 import test_tool_call_branches as branches
 from native_bridge_session import ContractError
 from native_channel_store import BRANCH_FAILURES, read_json
-from native_history import HistoryError, native_prefix, transcript_path, write_transcript
+from native_history import HistoryError, answer_message, native_prefix, transcript_path, write_transcript
+from native_channel_store import write_json
 from test_tool_call_branches import PLACEHOLDER, assistant, call, result, text, user
 
 
@@ -177,6 +178,18 @@ class Prefix(unittest.TestCase):
         with self.assertRaisesRegex(HistoryError, 'native_prefix_line_unsupported'):
             self.prefix()
 
+    def test_an_answer_is_found_by_the_calls_it_issued(self):
+        self.assertEqual(answer_message(self.source, {'t1'}), 'msg_now')
+        self.assertEqual(answer_message(self.source, {'t1', 't2'}), 'msg_now')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_answer_missing'):
+            answer_message(self.source, {'t1', 't9'})
+        # Calls of two different answers are no single branch point.
+        later, _ = native_lines(self.old, self.cwd, [], 'msg_later', [call('t3')])
+        self.source.write_text('\n'.join(self.lines + later) + '\n', encoding='utf-8')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_answer_missing'):
+            answer_message(self.source, {'t1', 't3'})
+        self.assertEqual(answer_message(self.source, {'t3'}), 'msg_later')
+
     def test_the_rest_of_the_history_follows_the_copied_lines(self):
         lines, parent = self.prefix()
         shown = assistant([{**call('t1'), 'name': 'mcp__caller__Agent'}])
@@ -276,7 +289,7 @@ class BranchPoints(BranchFixture):
         claim = read_json(path)
         with self.pool.lease('tenant-a', body) as child:
             store = child.channel_store
-            for broken in ({**claim, 'state': 'claimed'},
+            for broken in ({**claim, 'state': 'unknown'},
                            {k: v for k, v in claim.items() if k != 'completed_checkpoint'},
                            {**claim, 'pending_ids': ['a2']},
                            {**claim, 'completed_checkpoint': {**claim['completed_checkpoint'], 'native_id': 'x'}}):
@@ -454,6 +467,127 @@ class BranchTurns(BranchFixture):
         counts = store.branch_state()
         self.assertEqual((counts['started'], counts['failed'], counts['failures_in_a_row']), (1, 1, 1))
         self.assertTrue(any(store.directory.glob('*.no-branch')))
+
+
+class WhileTheParentSpeaks(BranchFixture):
+    """A subagent is started at a call as soon as the call is complete, before the answer ends."""
+
+    def speaking(self, parent, issued, answer):
+        """The parent's turn as it stands mid-answer: dispatched, some calls out, nothing complete."""
+        parent.caller_request_sha = native.signature(native.history_shape(self.body['messages']))
+        parent.history = copy.deepcopy(self.body['messages'])
+        parent.dispatch_process = Mock(poll=lambda: None)
+        (parent.directory / 'dispatch').mkdir(exist_ok=True)
+        parent.authorize_dispatch()
+        grant = read_json(parent.directory / 'dispatch/grant.json')
+        write_json(parent.directory / 'dispatch' / (grant['id'] + '.consumed.json'),
+                   {**grant, 'at_ms': next(branches.CLOCK)}, exclusive=True)
+        parent.dispatch_process = None
+        lines, before = native_lines(parent.native_id, str(parent.directory.resolve()),
+                                     self.body['messages'], 'msg_speaking', answer)
+        path = transcript_path(self.profile, parent.directory, parent.native_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The CLI has written the blocks that are complete, and no more.
+        written = before + max(i for i, b in enumerate(answer) if b.get('id') in issued) + 1
+        path.write_text('\n'.join(lines[:written]) + '\n', encoding='utf-8')
+        parent.streaming_tools = frozenset(issued)
+        return lines[:before]
+
+    def test_a_fork_at_a_call_already_out_starts_at_once_from_the_parents_transcript(self):
+        answer = [self.thinking, call('a1'), call('a2'), call('a3')]
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', self.body) as parent:
+            native_before = self.speaking(parent, {'a1'}, answer)
+            with self.pool.lease('tenant-a', body) as child:
+                self.assertIsNot(child, parent)
+                started = child.native_id
+                self.bill_one_turn(child, body)
+                self.assertEqual((child.cold_reason, child.branch_note), ('branch', None))
+                lines = self.transcript(child, started)
+                self.assertEqual(len(lines), len(native_before) + 1)
+                self.assertEqual(json.loads(lines[-1])['message']['content'],
+                                 [{**call('a1'), 'name': 'mcp__caller__Agent'}])
+                marker = read_json(child.directory / 'native-branch.safe.json')
+                self.assertEqual((marker['channel'], marker['message_id']), (parent.directory.name, 'msg_speaking'))
+            # A call the answer has not finished writing is nobody's to answer yet.
+            with self.assertRaisesRegex(ContractError, '^session_busy$'):
+                with self.pool.lease('tenant-a', self.fork([call('a2')], 'a2')):
+                    self.fail('answered a call that is not out yet')
+            # The same fork again, while its first turn is recorded, is not dispatched twice.
+            with self.assertRaisesRegex(ContractError, '^native_request_in_flight_no_replay$'):
+                with self.pool.lease('tenant-a', body):
+                    self.fail('dispatched one fork twice')
+
+    def test_once_the_answer_has_ended_its_calls_wait_for_the_parents_own_turn(self):
+        answer = [call('a1')]
+        with self.pool.lease('tenant-a', self.body) as parent:
+            self.speaking(parent, {'a1'}, answer)
+            # message_stop was seen: the caller may hold the whole answer and its real result.
+            parent.streaming_tools = frozenset()
+            real = {**self.body, 'messages': self.body['messages'] + [assistant(answer), user([result('a1')])]}
+            with self.assertRaisesRegex(ContractError, '^session_busy$'):
+                with self.pool.lease('tenant-a', real):
+                    self.fail('took the parent\'s continuation away from its channel')
+
+    def test_a_running_turn_of_another_configuration_or_account_is_imported(self):
+        answer = [call('a1'), call('a2')]
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', self.body) as parent:
+            self.speaking(parent, {'a1'}, answer)
+            with self.pool.lease('tenant-a', body) as child:
+                store = child.channel_store
+                point, why = store.branch_point(child, body)
+                self.assertEqual((point.message_id, point.tool_ids, why), (None, frozenset({'a1'}), None))
+                with patch.object(child, 'fixed_signature', 'f' * 64):
+                    self.assertEqual(store.branch_point(child, body), (None, 'configuration'))
+                (parent.directory / 'organization.safe.json').write_text(json.dumps({'organization': 'other'}))
+                self.assertEqual(store.branch_point(child, body), (None, 'organization'))
+
+    def test_the_calls_of_an_answer_are_out_from_their_last_event_until_the_answer_ends(self):
+        seen = []
+        with self.pool.lease('tenant-a', self.body) as session:
+            stdin = Mock()
+
+            def prepare():
+                session.process = Mock(stdin=stdin, poll=lambda: None)
+                session.dispatch_process = Mock(poll=lambda: None)
+                (session.directory / 'dispatch').mkdir(exist_ok=True)
+
+            def provider():
+                grant = {'id': str(uuid.uuid4())}
+                session.last_grant_id = grant['id']
+                session.assistants['msg_calls'] = str(uuid.uuid4())
+                events = [{'type': 'message_start', 'message': {'type': 'message', 'id': 'msg_calls', 'role': 'assistant',
+                           'model': 'opus', 'content': [], 'usage': {'input_tokens': 7, 'output_tokens': 0}}}]
+                for index, tool in enumerate(('a1', 'a2')):
+                    events += [
+                        {'type': 'content_block_start', 'index': index, 'content_block': {
+                            'type': 'tool_use', 'id': tool, 'name': 'mcp__caller__Agent', 'input': {}}},
+                        {'type': 'content_block_delta', 'index': index,
+                         'delta': {'type': 'input_json_delta', 'partial_json': '{"prompt":"x"}'}},
+                        {'type': 'content_block_stop', 'index': index}]
+                events += [{'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}, 'usage': {'output_tokens': 3}},
+                           {'type': 'message_stop'}]
+                for event in events:
+                    session.events.put(event)
+
+            session.prepare = prepare
+            try:
+                with patch.object(session, 'authorize_dispatch', provider), \
+                     patch.object(session, 'channel_store', None):
+                    for event in session.request(self.body):
+                        seen.append((event['type'], event.get('index'), set(session.streaming_tools)))
+            finally:
+                if session.tool_timer:
+                    session.tool_timer.cancel()
+                session.process = session.dispatch_process = None
+        out = {(kind, index): tools for kind, index, tools in seen}
+        self.assertEqual(out[('content_block_delta', 0)], set())
+        self.assertEqual(out[('content_block_stop', 0)], {'a1'})
+        self.assertEqual(out[('content_block_stop', 1)], {'a1', 'a2'})
+        self.assertEqual(out[('message_delta', None)], {'a1', 'a2'})
+        self.assertEqual(out[('message_stop', None)], set())
+        self.assertEqual(session.streaming_tools, frozenset())
 
 
 class BranchRetry(BranchFixture):

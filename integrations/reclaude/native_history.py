@@ -321,6 +321,37 @@ def _readdressed(line, entry, field, old, new):
     raise HistoryError('native_prefix_line_unsupported')
 
 
+def answer_message(source, tool_ids):
+    """The id of the one answer in a native transcript that issued all of `tool_ids`.
+
+    An answer that is still being written has no checkpoint to name it. The
+    CLI writes each block of it as soon as the block is complete, so the calls
+    a caller already holds are in the transcript, each under its answer's id.
+    """
+    source = Path(source)
+    if source.is_symlink() or not source.is_file() or source.stat().st_size > NATIVE_PREFIX_BYTES:
+        raise HistoryError('native_prefix_unavailable')
+    wanted, found = set(tool_ids), {}
+    with source.open(encoding='utf-8', newline='\n') as stream:
+        for raw in stream:
+            if not raw.endswith('\n') or '"tool_use"' not in raw:
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            message = entry.get('message') if isinstance(entry, dict) else None
+            if entry.get('type') != 'assistant' or not isinstance(message, dict):
+                continue
+            for block in message.get('content') if isinstance(message.get('content'), list) else ():
+                if isinstance(block, dict) and block.get('type') == 'tool_use' and block.get('id') in wanted:
+                    found[block['id']] = message.get('id')
+    answers = set(found.values())
+    if set(found) != wanted or len(answers) != 1 or not isinstance(next(iter(answers)), str):
+        raise HistoryError('native_prefix_answer_missing')
+    return answers.pop()
+
+
 def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd):
     """The lines a native transcript holds before one answer, addressed to a new session.
 

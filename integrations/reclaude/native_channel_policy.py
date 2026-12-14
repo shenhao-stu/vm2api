@@ -69,6 +69,10 @@ class Snapshot:
     # same answer is the same turn in whatever shape it is sent.
     taken_results: frozenset[frozenset[tuple[str, str]]] = frozenset()
     branchable_tools: frozenset[str] = frozenset()
+    # Calls issued so far by answers that busy channels are still writing. Results
+    # for them are a branch at such an answer (a subagent started while its parent
+    # is still speaking): the answer's own continuation cannot exist before it ends.
+    streaming_tools: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -124,6 +128,8 @@ def consistent_snapshot(snapshot, native):
                    for given in snapshot.taken_results)
             or type(snapshot.branchable_tools) is not frozenset
             or not snapshot.branchable_tools <= snapshot.issued_tool_ids
+            or type(snapshot.streaming_tools) is not frozenset
+            or any(not isinstance(t, str) or not t for t in snapshot.streaming_tools)
             or type(snapshot.unbilled_retries) is not frozenset
             or any(not digest(request) or type(identity) is not Identity
                    or identity.logical_key != snapshot.logical_key
@@ -260,10 +266,12 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
         except (native.ContractError, KeyError, TypeError, StopIteration):
             return reject('session_busy')
         trimmed = native.signature([({**m, 'content': kept} if m is last else m) for m in messages])
-        awaited = frozenset().union(*(c.pending_ids for c in channels))
         # Results that an idle channel is waiting for are that channel's turn, or a
         # branch at its call. They cannot be the busy channel's, whose own calls
         # nobody is waiting for yet, so subagents forked at one answer run side by side.
+        # Results for calls of an answer still being written are a branch at that
+        # answer and need not wait for it to end (17 to 37 seconds, 34060, 2026-12-13).
+        awaited = frozenset().union(snapshot.streaming_tools, *(c.pending_ids for c in channels))
         owned = bool(results) and results <= awaited
         if ({request_sha, trimmed} & snapshot.inflight_requests
                 or (not owned and any(c.identity == identity for c in concurrent))

@@ -38,10 +38,12 @@ class BranchPoint:
     channel: str
     directory: Path
     native_id: str
-    message_id: str
+    # None while the turn's answer is still being written: its transcript names it by its calls.
+    message_id: str | None
     request: str
     # The answer as it was issued, in the bridge's history shape; None when no witness is kept.
     answer: dict | None
+    tool_ids: frozenset = frozenset()
 
 
 def quiet_seconds(directory, now):
@@ -241,6 +243,8 @@ class ChannelStore:
         # Tool results every claim was given, the calls each completed turn issued
         # with its dispatch time, and the newest claim that recorded no results.
         taken_results, issued_at, unwitnessed = set(), {}, 0
+        # Calls that answers still being written have issued so far.
+        streaming = set()
         for key, raw_identity in document['channels'].items():
             if (len(key) != 64 or any(c not in '0123456789abcdef' for c in key)
                     or raw_identity.get('logical_key') != logical):
@@ -250,6 +254,9 @@ class ChannelStore:
             busy = bool(entry and entry.busy)
             if busy and getattr(entry, 'request', None):
                 inflight_requests.add(entry.request)
+            if busy:
+                streaming.update(t for t in getattr(entry.session, 'streaming_tools', ())
+                                 if isinstance(t, str) and t)
             # A busy channel's own turn is still writing its evidence. It cannot
             # decide another channel's turn; that turn's policy keeps clear of it.
             settled, certain = True, True
@@ -466,7 +473,8 @@ class ChannelStore:
                         # A request that may run again (refused unbilled) has taken nothing.
                         taken_results=frozenset(given for request, given in taken_results if request in consumed),
                         branchable_tools=frozenset(tool for tool, at_ms in issued_at.items()
-                                                   if at_ms > unwitnessed and tool in issued_tools))
+                                                   if at_ms > unwitnessed and tool in issued_tools),
+                        streaming_tools=frozenset(streaming))
 
     def branch_state(self):
         with self.branch_lock:
@@ -520,6 +528,24 @@ class ChannelStore:
             checkpoint = claim.get('completed_checkpoint')
             receipt_path = directory / 'dispatch' / (str(claim.get('grant_id')) + '.consumed.json')
             receipt = read_json(receipt_path) if receipt_path.is_file() else {}
+            try:
+                recorded = read_json(directory / 'organization.safe.json').get('organization')
+            except native.ContractError:
+                recorded = None
+            current = native.account_organization(session.history_profile)
+            if (claim.get('state') == 'claimed' and claim.get('request_sha256') == request
+                    and receipt.get('id') == claim.get('grant_id') and isinstance(claim.get('native_id'), str)):
+                # The turn is running now: a subagent was started at one of its calls while
+                # the rest of the answer is still being written. The answer has no checkpoint
+                # yet; the session reads which answer issued the calls from the transcript.
+                if claim.get('fixed_configuration') != session.fixed_signature:
+                    why = 'configuration'
+                elif not isinstance(current, str) or recorded not in (None, current):
+                    why = 'organization'
+                else:
+                    return BranchPoint(key, directory, claim['native_id'], None, request, None,
+                                       frozenset(answered)), None
+                continue
             if (claim.get('state') != 'complete' or claim.get('request_sha256') != request
                     or not valid_usage(claim.get('terminal_usage'))
                     or receipt.get('id') != claim.get('grant_id')
@@ -534,11 +560,6 @@ class ChannelStore:
             if checkpoint.get('fixed_configuration') != session.fixed_signature:
                 why = 'configuration'
                 continue
-            try:
-                recorded = read_json(directory / 'organization.safe.json').get('organization')
-            except native.ContractError:
-                recorded = None
-            current = native.account_organization(session.history_profile)
             if not isinstance(recorded, str) or recorded != current:
                 # Its thinking is signed for an account this relay no longer has, or cannot name.
                 why = 'organization'
@@ -548,14 +569,14 @@ class ChannelStore:
             except native.ContractError:
                 witness = None
             return BranchPoint(key, directory, claim['native_id'], checkpoint['message_id'], request,
-                               witness['assistant'] if witness else None), None
+                               witness['assistant'] if witness else None, frozenset(answered)), None
         return None, why
 
-    def branch_started(self, session, point, lines):
+    def branch_started(self, session, point, lines, message_id=None):
         """Durable before the CLI starts: what this channel's transcript was copied from."""
         write_json(session.directory / 'native-branch.safe.json', {
             'version': 1, 'channel': point.channel, 'native_id': point.native_id,
-            'request_sha256': point.request, 'message_id': point.message_id, 'lines': lines},
+            'request_sha256': point.request, 'message_id': message_id or point.message_id, 'lines': lines},
             exclusive=True)
         with self.branch_lock:
             self.branch_counts['started'] += 1
@@ -584,6 +605,9 @@ class ChannelStore:
             raise native.ContractError('native_channel_evidence_unknown')
         claim.update(stdout_offset=log.stat().st_size if log.exists() else 0,
                      native_id=session.native_id)
+        # Model, system text and tools of the turn, for a branch that starts while it runs.
+        if isinstance(getattr(session, 'fixed_signature', None), str):
+            claim['fixed_configuration'] = session.fixed_signature
         # What this turn answers each tool call with. Digests only; see Snapshot.taken_results.
         final = next((m for m in reversed(getattr(session, 'history', None) or ())
                       if m.get('role') != 'system'), None)

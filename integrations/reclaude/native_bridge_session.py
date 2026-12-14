@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 import urllib.request
-from native_history import (HistoryError, active_efforts, import_plan, native_prefix, results_first,
+from native_history import (HistoryError, active_efforts, answer_message, import_plan, native_prefix, results_first,
                             trailing_system_text, transcript_path, validate_system_messages,
                             without_foreign_thinking, write_transcript)
 import native_history_boundary as boundary
@@ -860,6 +860,8 @@ class Session:
         self.assistant_ready = threading.Condition()
         self.ended_reader = None
         self.stop_sequence = None
+        # Calls the answer being written has issued so far; empty once it has ended.
+        self.streaming_tools = frozenset()
         self.prepared = False
         self.initialize_id = None
         self.initialize_response = None
@@ -1101,11 +1103,12 @@ class Session:
                 if why not in BRANCH_NOT_APPLICABLE:
                     self.branch_note = why
                 return None
+            source = transcript_path(self.history_profile, point.directory, point.native_id)
             for attempt in range(BRANCH_TRANSCRIPT_READS):
                 try:
+                    answer = point.message_id or answer_message(source, point.tool_ids)
                     lines, parent = native_prefix(
-                        transcript_path(self.history_profile, point.directory, point.native_id),
-                        point.native_id, str(point.directory.resolve()), point.message_id,
+                        source, point.native_id, str(point.directory.resolve()), answer,
                         self.native_id, str(self.directory.resolve()))
                     break
                 except HistoryError as error:
@@ -1114,7 +1117,7 @@ class Session:
                     if str(error) != 'native_prefix_answer_missing' or attempt == BRANCH_TRANSCRIPT_READS - 1:
                         raise
                     time.sleep(0.1)
-            store.branch_started(self, point, len(lines))
+            store.branch_started(self, point, len(lines), answer)
         except (ContractError, HistoryError, OSError, ValueError, KeyError, TypeError) as error:
             self.branch_note = (str(error) if isinstance(error, (ContractError, HistoryError))
                                 else type(error).__name__)
@@ -1656,6 +1659,7 @@ class Session:
         initialization_boundary = None
         self.abort_terminal_reason = None
         self.cold_reason = self.launch_ms = self.branch_note = None
+        self.streaming_tools = frozenset()
         # Set when this turn is the first of a channel started from another's transcript.
         branch, branch_outcome = None, 'failed'
         try:
@@ -1831,6 +1835,14 @@ class Session:
                         if buffer_bytes > STRUCTURED_RESPONSE_LIMIT and event.get("type", "").startswith("content_block_"):
                             continue
                     converted = turn.event(event)
+                    if event.get("type") == "message_stop":
+                        # From here the caller can hold the whole answer and send its real results.
+                        self.streaming_tools = frozenset()
+                    elif (event.get("type") == "content_block_stop" and not structured and stops is None
+                            and turn.message["content"][event["index"]].get("type") == "tool_use"):
+                        # A complete call: the caller may start a subagent at it while the
+                        # answer goes on. Set before the event leaves this relay.
+                        self.streaming_tools |= {turn.message["content"][event["index"]]["id"]}
                     if structured and event.get("type") == "message_delta":
                         terminal_usage = copy.deepcopy(turn.message.get("usage", {}))
                     if structured and event.get("type") != "message_start":
@@ -1954,6 +1966,7 @@ class Session:
             self.close()
             raise ContractError("native_session_" + type(exc).__name__) from None
         finally:
+            self.streaming_tools = frozenset()
             try:
                 if branch is not None and branch_outcome != 'unrelated':
                     self.channel_store.branch_settled(self, branch_outcome == 'ok')
