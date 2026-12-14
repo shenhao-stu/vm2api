@@ -57,6 +57,20 @@ original native conversation at its latest verified assistant checkpoint. These
 controls are never dropped merely to make a configuration comparison pass.
 Equivalent defaults and system text representations reuse the resident process.
 
+### System text and requests without tools
+
+The caller's system text reaches the CLI through `--system-prompt-file`. The
+CLI's options that take several values (`--tools`, `--allowedTools`) end at the
+next option, but one written without any value takes the following arguments
+as its values. A request without tools therefore gets no `--allowedTools` at
+all: written bare, it swallowed `--system-prompt-file` and the path, and the
+CLI sent its own default prompt (harness guidance, a memory directory on the
+relay) instead of the caller's text, for every request without tools from
+2026-10-31 to 2026-12-14. `tests/test_cli_arguments.py` holds the rule for
+every such option. With an empty system file the CLI sends only its one-line
+identity. Its environment, model, date and session notes are added to every
+conversation as before.
+
 ### Native cache TTL
 
 The CLI rebuilds cache breakpoints; their caller positions are not forwarded.
