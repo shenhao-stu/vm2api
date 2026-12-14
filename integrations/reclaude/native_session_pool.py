@@ -98,6 +98,7 @@ class SessionPool:
         under_pressure=lambda: False,
         allow_history_import=False,
         configuration_channels=False,
+        native_branches=True,
     ):
         if type(capacity) is not int or not 1 <= capacity <= 10 or not 0 < idle_seconds <= 86400:
             raise ValueError("invalid_native_pool_limits")
@@ -121,7 +122,7 @@ class SessionPool:
         self.channel_store = None
         if configuration_channels:
             from native_channel_store import ChannelStore
-            self.channel_store = ChannelStore(self.root)
+            self.channel_store = ChannelStore(self.root, native_branches=native_branches)
 
     def expire(self):
         now = self.clock()
@@ -162,8 +163,10 @@ class SessionPool:
         return key, entry
 
     def snapshot(self):
+        branches = self.channel_store.branch_state() if self.channel_store is not None else None
         with self.lock:
-            return {"capacity": self.capacity, "resident": len(self.entries),
+            return {**({"native_branches": branches} if branches else {}),
+                    "capacity": self.capacity, "resident": len(self.entries),
                     "busy": sum(e.busy for e in self.entries.values()),
                     "pending_tools_sessions": sum(
                         bool(getattr(e.session, "pending_ids", set()))

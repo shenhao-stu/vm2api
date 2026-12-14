@@ -1,0 +1,476 @@
+"""A channel that continues a turn this relay ran starts from that turn's own transcript.
+
+A subagent forked at a tool call sends the parent's history, the call and a
+placeholder result. Rebuilt from that history, the new channel's transcript
+differs from the parent's from the first turn on (the CLI's environment, model
+and date notes sit elsewhere, the thinking is gone), so the provider's prompt
+cache is missed for the whole conversation: 37,141 tokens written and none read
+on 34060, 2026-12-14. Copying the parent's transcript up to the answer keeps
+the prefix the provider already holds.
+"""
+import copy
+import json
+import os
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import native_bridge_session as native
+import native_history
+import test_native_configuration_channels as fixtures
+import test_native_paid_sibling as sibling
+import test_tool_call_branches as branches
+from native_bridge_session import ContractError
+from native_channel_store import BRANCH_FAILURES, read_json
+from native_history import HistoryError, native_prefix, transcript_path, write_transcript
+from test_tool_call_branches import PLACEHOLDER, assistant, call, result, text, user
+
+
+def compact(entry):
+    """One line the way the CLI writes it."""
+    return json.dumps(entry, separators=(',', ':'), ensure_ascii=False)
+
+
+def native_lines(session_id, cwd, history, message_id, answer):
+    """A CLI transcript of `history` and then the answer `message_id`, one line per block.
+
+    Returns the lines and how many of them precede the answer.
+    """
+    lines, parent = [], None
+
+    def chained(entry):
+        nonlocal parent
+        entry = {'parentUuid': parent, 'isSidechain': False, **entry, 'uuid': str(uuid.uuid4()),
+                 'cwd': cwd, 'sessionId': session_id, 'version': '2.1.304'}
+        parent = entry['uuid']
+        lines.append(compact(entry))
+        return entry
+
+    for index, message in enumerate(history):
+        content = message['content']
+        blocks = [{'type': 'text', 'text': content}] if isinstance(content, str) else content
+        if message['role'] == 'assistant':
+            chained({'type': 'assistant', 'message': {'id': 'msg_earlier%d' % index, 'role': 'assistant',
+                                                      'content': blocks, 'stop_reason': 'end_turn'}})
+            continue
+        chained({'type': 'user', 'message': {'role': 'user', 'content': blocks}})
+        if index == 0:
+            # What the CLI adds after the first user turn, and never again.
+            chained({'type': 'attachment', 'attachment': {
+                'type': 'environment', 'snapshot': {'workingDirectory': cwd, 'platform': 'linux'}},
+                'rendered': [{'content': 'Working directory: ' + cwd}], 'renderedRole': 'system'})
+            chained({'type': 'attachment', 'attachment': {'type': 'date', 'date': '2026-12-14'},
+                     'rendered': [{'content': 'Today is 2026-12-14'}], 'renderedRole': 'system'})
+            lines.append(compact({'type': 'atis-latch', 'atis': '', 'sessionId': session_id}))
+    # The request record names the session inside its parameters, ahead of the line's own field.
+    lines.append(compact({'type': 'api-request', 'id': str(uuid.uuid4()),
+                          'params': {'metadata': {'sessionId': session_id, 'cwd': cwd}, 'max_tokens': 64},
+                          'requestDigest': 'd' * 64, 'sessionId': session_id}))
+    before = len(lines)
+    for block in answer:
+        chained({'type': 'assistant', 'requestRef': 'r1',
+                 'message': {'id': message_id, 'role': 'assistant', 'stop_reason': 'tool_use',
+                             'content': [{**block, 'name': 'mcp__caller__' + block['name']}
+                                         if block['type'] == 'tool_use' else block]}})
+    lines.append(compact({'type': 'last-prompt', 'leafUuid': parent, 'sessionId': session_id}))
+    return lines, before
+
+
+class Prefix(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.old, self.new = str(uuid.uuid4()), str(uuid.uuid4())
+        self.cwd, self.new_cwd = '/work/sessions/' + 'a' * 64, '/work/sessions/' + 'b' * 64
+        self.history = [user('first'), assistant('earlier answer'), user('do three things')]
+        self.answer = [{'type': 'thinking', 'thinking': 'plan', 'signature': 'sig'}, call('t1'), call('t2')]
+        self.lines, self.before = native_lines(self.old, self.cwd, self.history, 'msg_now', self.answer)
+        self.source = self.root / 'parent.jsonl'
+        self.source.write_text('\n'.join(self.lines) + '\n', encoding='utf-8')
+
+    def prefix(self, message_id='msg_now', **changed):
+        arguments = {'session_id': self.old, 'cwd': self.cwd, 'new_session_id': self.new,
+                     'new_cwd': self.new_cwd, **changed}
+        return native_prefix(self.source, arguments['session_id'], arguments['cwd'], message_id,
+                             arguments['new_session_id'], arguments['new_cwd'])
+
+    def test_the_lines_before_the_answer_are_copied_and_only_their_address_changes(self):
+        lines, parent = self.prefix()
+        self.assertEqual(len(lines), self.before)
+        for copied, original in zip(lines, self.lines):
+            was, now = json.loads(original), json.loads(copied)
+            expected = {**was, 'sessionId': self.new, **({'cwd': self.new_cwd} if 'cwd' in was else {})}
+            self.assertEqual(now, expected)
+            # Nothing else in the line moved: the request records carry digests of their content.
+            self.assertEqual(len(copied) - len(original), len(self.new_cwd) - len(self.cwd) if 'cwd' in was else 0)
+        # The answer followed the last line of the chain: here the turn's own user message.
+        chained = [json.loads(line) for line in lines if 'uuid' in json.loads(line)]
+        self.assertEqual(parent, chained[-1]['uuid'])
+        self.assertEqual(chained[-1]['message']['content'][0]['text'], 'do three things')
+
+    def test_the_same_spelling_deeper_inside_a_line_is_left_alone(self):
+        lines, _ = self.prefix()
+        record = next(json.loads(line) for line in lines if json.loads(line)['type'] == 'api-request')
+        self.assertEqual(record['params']['metadata'], {'sessionId': self.old, 'cwd': self.cwd})
+        self.assertEqual(record['sessionId'], self.new)
+        environment = next(json.loads(line) for line in lines
+                           if json.loads(line).get('attachment', {}).get('type') == 'environment')
+        # What the provider was shown stays what it was shown.
+        self.assertEqual(environment['attachment']['snapshot']['workingDirectory'], self.cwd)
+        self.assertEqual(environment['rendered'], [{'content': 'Working directory: ' + self.cwd}])
+        self.assertEqual(environment['cwd'], self.new_cwd)
+
+    def test_text_that_quotes_the_address_is_not_rewritten(self):
+        quoted = 'see "sessionId":"%s" and "cwd":"%s"' % (self.old, self.cwd)
+        lines, _ = native_lines(self.old, self.cwd, [user(quoted)], 'msg_now', self.answer)
+        self.source.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        copied, _ = self.prefix()
+        self.assertEqual(json.loads(copied[0])['message']['content'][0]['text'], quoted)
+        self.assertEqual(json.loads(copied[0])['sessionId'], self.new)
+
+    def test_lines_this_relay_wrote_itself_are_readdressed_too(self):
+        # An imported channel's first lines are spelled by Python, with spaces after the colons.
+        imported = [json.dumps(json.loads(line)) for line in self.lines]
+        self.source.write_text('\n'.join(imported) + '\n', encoding='utf-8')
+        lines, parent = self.prefix()
+        self.assertEqual(len(lines), self.before)
+        self.assertTrue(all(json.loads(line)['sessionId'] == self.new for line in lines))
+        self.assertIn('"sessionId": "%s"' % self.new, lines[0])
+
+    def test_text_outside_ascii_survives_as_written(self):
+        lines, _ = native_lines(self.old, self.cwd, [user('子代理 — “引号”')], 'msg_now', self.answer)
+        self.source.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        copied, _ = self.prefix()
+        self.assertIn('子代理 — “引号”', copied[0])
+
+    def test_a_transcript_that_cannot_be_copied_exactly_is_refused(self):
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_answer_missing'):
+            self.prefix('msg_unknown')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_line_unsupported'):
+            self.prefix(session_id=str(uuid.uuid4()))
+        with patch.object(native_history, 'NATIVE_PREFIX_BYTES', 100):
+            with self.assertRaisesRegex(HistoryError, 'native_prefix_unavailable'):
+                self.prefix()
+        link = self.root / 'link.jsonl'
+        os.symlink(self.source, link)
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_unavailable'):
+            native_prefix(link, self.old, self.cwd, 'msg_now', self.new, self.new_cwd)
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_unavailable'):
+            native_prefix(self.root / 'absent.jsonl', self.old, self.cwd, 'msg_now', self.new, self.new_cwd)
+
+    def test_an_answer_whose_parent_was_not_copied_is_refused(self):
+        broken = [line for line in self.lines]
+        first = next(i for i, line in enumerate(broken) if json.loads(line).get('message', {}).get('id') == 'msg_now')
+        broken[first] = compact({**json.loads(broken[first]), 'parentUuid': str(uuid.uuid4())})
+        self.source.write_text('\n'.join(broken) + '\n', encoding='utf-8')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_answer_detached'):
+            self.prefix()
+
+    def test_a_line_still_being_written_ends_the_copy(self):
+        self.source.write_text('\n'.join(self.lines[:2]) + '\n' + self.lines[2][:20], encoding='utf-8')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_answer_missing'):
+            self.prefix()
+        self.source.write_text('\n'.join(self.lines[:2]) + '\n{"type":\n', encoding='utf-8')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_line_unsupported'):
+            self.prefix()
+
+    def test_the_rest_of_the_history_follows_the_copied_lines(self):
+        lines, parent = self.prefix()
+        shown = assistant([{**call('t1'), 'name': 'mcp__caller__Agent'}])
+        messages = self.history + [shown]
+        profile, directory = self.root / 'profile', self.root / 'child'
+        directory.mkdir()
+        last = write_transcript(profile, directory, self.new, messages, initial_effort='high',
+                                prefix=(lines, parent, len(self.history)))
+        written = transcript_path(profile, directory, self.new).read_text(encoding='utf-8').splitlines()
+        self.assertEqual(written[:-1], lines)
+        entry = json.loads(written[-1])
+        self.assertEqual((entry['uuid'], entry['parentUuid'], entry['type']), (last, parent, 'assistant'))
+        self.assertEqual(entry['message'], shown)
+        self.assertEqual((entry['sessionId'], entry['perTurnEffort']), (self.new, 'high'))
+
+
+class BranchFixture(unittest.TestCase):
+    tearDown = fixtures.ChannelTests.tearDown
+    new_pool = fixtures.ChannelTests.new_pool
+    dispatched = branches.Branches.dispatched
+    parent_turn = branches.Branches.parent_turn
+    fork = branches.Branches.fork
+    bill_one_turn = sibling.PaidSiblingTests.bill_one_turn
+    thinking = {'type': 'thinking', 'thinking': 'plan', 'signature': 'sig-own'}
+
+    def setUp(self):
+        branches.Branches.setUp(self)
+        self.profile = self.root / 'profile'
+        self.account('org-one')
+
+    def account(self, organization):
+        self.profile.mkdir(exist_ok=True)
+        (self.profile / '.claude.json').write_text(json.dumps(
+            {'oauthAccount': {'organizationUuid': organization}}))
+
+    def transcribed(self, parent, history, answer):
+        """Give a parent turn the transcript its CLI would have written."""
+        state = read_json(parent.directory / 'continuation.json')
+        lines, before = native_lines(state['native_id'], str(parent.directory.resolve()),
+                                     history[:-1], state['message_id'], answer)
+        path = transcript_path(self.profile, parent.directory, state['native_id'])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        return lines[:before]
+
+    def parent(self, calls, before=()):
+        parent, history, answer = self.parent_turn(calls, before=before)
+        return parent, history, answer, self.transcribed(parent, history, answer)
+
+    def transcript(self, session, native_id=None):
+        path = transcript_path(self.profile, session.directory, native_id or session.native_id)
+        return path.read_text(encoding='utf-8').splitlines()
+
+
+class BranchPoints(BranchFixture):
+    def point(self, body):
+        with self.pool.lease('tenant-a', body) as child:
+            return child, child.channel_store.branch_point(child, body)
+
+    def test_a_fork_ends_at_the_parents_paid_tool_turn(self):
+        parent, history, answer, _ = self.parent(['a1', 'a2'], before=[self.thinking])
+        child, (point, why) = self.point(self.fork([call('a1')], 'a1'))
+        self.assertIsNone(why)
+        state = read_json(parent.directory / 'caller-grants' / (point.request + '.json'))['completed_checkpoint']
+        self.assertEqual((point.channel, point.native_id, point.message_id),
+                         (parent.directory.name, state['native_id'], state['message_id']))
+        self.assertEqual(point.request, native.signature(native.history_shape(self.body['messages'])))
+        self.assertEqual(point.answer, native.message_shape(assistant(answer)))
+
+    def test_results_for_calls_of_no_turn_here_have_no_branch_point(self):
+        self.parent(['a1'])
+        elsewhere = {**self.body, 'messages': [user('another conversation'), assistant([call('z9')]),
+                                               user([result('z9')])]}
+        _, (point, why) = self.point(elsewhere)
+        self.assertEqual((point, why), (None, 'no_turn'))
+
+    def test_another_configuration_or_account_has_no_branch_point(self):
+        parent, history, answer, _ = self.parent(['a1', 'a2'])
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', body) as child:
+            store = child.channel_store
+            with patch.object(child, 'fixed_signature', 'f' * 64):
+                self.assertEqual(store.branch_point(child, body), (None, 'configuration'))
+            # The seat's account was replaced: its thinking is signed for the one before.
+            self.account('org-two')
+            self.assertEqual(store.branch_point(child, body), (None, 'organization'))
+            self.account('org-one')
+            self.assertIsNotNone(store.branch_point(child, body)[0])
+            (parent.directory / 'organization.safe.json').unlink()
+            self.assertEqual(store.branch_point(child, body), (None, 'organization'))
+
+    def test_a_turn_without_its_paid_checkpoint_has_no_branch_point(self):
+        parent, history, answer, _ = self.parent(['a1', 'a2'])
+        body = self.fork([call('a1')], 'a1')
+        request = native.signature(native.history_shape(self.body['messages']))
+        path = parent.directory / 'caller-grants' / (request + '.json')
+        claim = read_json(path)
+        with self.pool.lease('tenant-a', body) as child:
+            store = child.channel_store
+            for broken in ({**claim, 'state': 'claimed'},
+                           {k: v for k, v in claim.items() if k != 'completed_checkpoint'},
+                           {**claim, 'pending_ids': ['a2']},
+                           {**claim, 'completed_checkpoint': {**claim['completed_checkpoint'], 'native_id': 'x'}}):
+                path.write_text(json.dumps(broken))
+                self.assertEqual(store.branch_point(child, body), (None, 'turn_unusable'))
+            path.write_text(json.dumps(claim))
+            self.assertIsNotNone(store.branch_point(child, body)[0])
+
+    def test_branching_stops_after_failures_and_can_be_switched_off(self):
+        self.parent(['a1', 'a2'])
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', body) as child:
+            store = child.channel_store
+            self.assertTrue(store.branch_state()['enabled'])
+            store.branch_settled(child, False)
+            # One failed branch is enough for its own conversation.
+            self.assertEqual(store.branch_point(child, body), (None, 'failed_before'))
+            for _ in range(BRANCH_FAILURES - 2):
+                store.branch_settled(child, False)
+            store.branch_settled(child, True)
+            self.assertEqual(store.branch_state()['failures_in_a_row'], 0)
+            for _ in range(BRANCH_FAILURES):
+                store.branch_settled(child, False)
+            self.assertFalse(store.branch_state()['enabled'])
+            self.assertEqual(store.branch_point(child, body), (None, 'paused'))
+            store.native_branches = False
+            self.assertEqual(store.branch_point(child, body), (None, 'off'))
+        self.assertEqual(self.pool.snapshot()['native_branches']['failed'], BRANCH_FAILURES * 2 - 1)
+
+
+class BranchTurns(BranchFixture):
+    def test_a_fork_starts_from_the_parents_transcript_and_dispatches_only_its_own_turn(self):
+        parent, history, answer, native_before = self.parent(['a1', 'a2'], before=[self.thinking])
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', body) as child:
+            started = child.native_id
+            fork_history = self.bill_one_turn(child, body)
+            self.assertEqual((child.cold_reason, child.branch_note), ('branch', None))
+            lines = self.transcript(child, started)
+            self.assertEqual(len(lines), len(native_before) + 1)
+            for copied, original in zip(lines, native_before):
+                was = json.loads(original)
+                self.assertEqual(json.loads(copied), {
+                    **was, 'sessionId': started,
+                    **({'cwd': str(child.directory.resolve())} if 'cwd' in was else {})})
+            shown = json.loads(lines[-1])
+            chain = [json.loads(line) for line in lines[:-1] if 'uuid' in json.loads(line)]
+            self.assertEqual(shown['parentUuid'], chain[-1]['uuid'])
+            # Only the call the fork was shown, under the name the CLI knows it by. The
+            # answer's thinking belongs to the whole answer and is not sent with a part of it.
+            self.assertEqual(shown['message']['content'], [{**call('a1'), 'name': 'mcp__caller__Agent'}])
+            marker = read_json(child.directory / 'native-branch.safe.json')
+            self.assertEqual((marker['channel'], marker['lines']), (parent.directory.name, len(native_before)))
+            self.assertNotIn(PLACEHOLDER, json.dumps(marker))
+            counts = child.channel_store.branch_state()
+            self.assertEqual((counts['started'], counts['completed'], counts['failed']), (1, 1, 0))
+        # The parent still owns both calls and continues natively; the fork goes on in its own channel.
+        real = {**self.body, 'messages': history + [user([result('a1'), result('a2')])]}
+        with self.pool.lease('tenant-a', real) as continued:
+            self.assertIs(continued, parent)
+        with self.pool.lease('tenant-a', {**self.body, 'messages': fork_history + [user('more')]}) as again:
+            self.assertIs(again, child)
+
+    def test_the_parents_real_result_after_a_single_fork_keeps_the_answers_own_thinking(self):
+        parent, history, answer, native_before = self.parent(['a1'], before=[self.thinking])
+        fork = self.fork(answer, 'a1')
+        with self.pool.lease('tenant-a', fork) as taken:
+            self.assertIs(taken, parent)
+            self.dispatched(taken, fork, 'fork done')
+        real = {**self.body, 'messages': history + [user([result('a1')])]}
+        with self.pool.lease('tenant-a', real) as continued:
+            self.assertIsNot(continued, parent)
+            started = continued.native_id
+            self.bill_one_turn(continued, real)
+            self.assertEqual(continued.cold_reason, 'branch')
+            lines = self.transcript(continued, started)
+            self.assertEqual(len(lines), len(native_before) + 1)
+            # The whole answer, as this account issued it: its thinking is its own.
+            self.assertEqual(json.loads(lines[-1])['message']['content'],
+                             [self.thinking, {**call('a1'), 'name': 'mcp__caller__Agent'}])
+
+    def test_thinking_that_is_not_the_issued_answers_is_left_out(self):
+        self.parent(['a1', 'a2'], before=[self.thinking])
+        forged = {'type': 'thinking', 'thinking': 'plan', 'signature': 'sig-other'}
+        body = self.fork([forged, call('a1')], 'a1')
+        with self.pool.lease('tenant-a', body) as child:
+            started = child.native_id
+            self.bill_one_turn(child, body)
+            self.assertEqual(child.cold_reason, 'branch')
+            shown = json.loads(self.transcript(child, started)[-1])['message']['content']
+            self.assertEqual([b['type'] for b in shown], ['tool_use'])
+
+    def test_a_fork_that_arrives_before_the_parent_wrote_its_answer_waits_for_the_line(self):
+        parent, history, answer = self.parent_turn(['a1', 'a2'])
+        state = read_json(parent.directory / 'continuation.json')
+        lines, before = native_lines(state['native_id'], str(parent.directory.resolve()),
+                                     history[:-1], state['message_id'], answer)
+        path = transcript_path(self.profile, parent.directory, state['native_id'])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('\n'.join(lines[:before]) + '\n', encoding='utf-8')
+        waits = []
+
+        def written_meanwhile(seconds):
+            waits.append(seconds)
+            if len(waits) == 2:
+                with path.open('a', encoding='utf-8') as out:
+                    out.write('\n'.join(lines[before:]) + '\n')
+
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', body) as child, patch.object(native.time, 'sleep', written_meanwhile):
+            started = child.native_id
+            self.bill_one_turn(child, body)
+            self.assertEqual((child.cold_reason, waits), ('branch', [0.1, 0.1]))
+            self.assertEqual(len(self.transcript(child, started)), before + 1)
+
+    def test_a_parent_that_never_writes_its_answer_does_not_hold_the_fork_long(self):
+        parent, history, answer = self.parent_turn(['a1', 'a2'])
+        state = read_json(parent.directory / 'continuation.json')
+        lines, before = native_lines(state['native_id'], str(parent.directory.resolve()),
+                                     history[:-1], state['message_id'], answer)
+        path = transcript_path(self.profile, parent.directory, state['native_id'])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('\n'.join(lines[:before]) + '\n', encoding='utf-8')
+        waits = []
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', body) as child, patch.object(native.time, 'sleep', waits.append):
+            self.bill_one_turn(child, body)
+            self.assertEqual((child.cold_reason, child.branch_note), ('import', 'native_prefix_answer_missing'))
+            self.assertEqual(len(waits), native.BRANCH_TRANSCRIPT_READS - 1)
+
+    def test_without_a_usable_transcript_the_fork_is_imported_as_before(self):
+        parent, history, answer = self.parent_turn(['a1', 'a2'])
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', body) as child:
+            started = child.native_id
+            self.bill_one_turn(child, body)
+            self.assertEqual((child.cold_reason, child.branch_note), ('import', 'native_prefix_unavailable'))
+            kinds = [json.loads(line)['type'] for line in self.transcript(child, started)]
+            self.assertEqual(kinds, ['user', 'assistant', 'user', 'assistant'])
+            self.assertFalse((child.directory / 'native-branch.safe.json').exists())
+            self.assertEqual(child.channel_store.branch_state()['started'], 0)
+
+    def test_switched_off_every_fork_is_imported(self):
+        self.pool.close()
+        self.pool = self.new_pool()
+        self.pool.channel_store.native_branches = False
+        self.parent(['a1', 'a2'])
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', body) as child:
+            self.bill_one_turn(child, body)
+            self.assertEqual((child.cold_reason, child.branch_note), ('import', None))
+
+    def test_a_branch_whose_first_turn_fails_is_not_tried_again_in_this_conversation(self):
+        self.parent(['a1', 'a2'])
+        first = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', first) as child:
+            store = child.channel_store
+
+            def no_answer():
+                # The CLI started from the copied transcript and then ended without an answer.
+                child.process = Mock(stdin=Mock(), poll=lambda: None)
+                child.dispatch_process = Mock(poll=lambda: None)
+                (child.directory / 'dispatch').mkdir(exist_ok=True)
+                child.events.put(None)
+
+            child.prepare = no_answer
+            try:
+                with patch.object(child, 'authorize_dispatch', lambda: None), \
+                     patch.object(child, 'close', lambda *a, **k: None):
+                    with self.assertRaisesRegex(ContractError, 'native_stream_incomplete'):
+                        list(child.request(first))
+            finally:
+                child.process = child.dispatch_process = None
+            self.assertEqual(child.cold_reason, 'branch')
+        counts = store.branch_state()
+        self.assertEqual((counts['started'], counts['failed'], counts['failures_in_a_row']), (1, 1, 1))
+        self.assertTrue(any(store.directory.glob('*.no-branch')))
+
+
+class BranchRetry(BranchFixture):
+    def test_a_start_that_never_dispatched_is_imported_when_the_caller_asks_again(self):
+        self.parent(['a1', 'a2'])
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', body) as child:
+            point, why = child.channel_store.branch_point(child, body)
+            child.channel_store.branch_started(child, point, 3)
+            # The CLI never came up; the same request arrives again for this prepared channel.
+            self.assertEqual(child.channel_store.branch_point(child, body), (None, 'tried'))
+            started = child.native_id
+            self.bill_one_turn(child, body)
+            self.assertEqual((child.cold_reason, child.branch_note), ('import', 'tried'))
+            kinds = [json.loads(line)['type'] for line in self.transcript(child, started)]
+            self.assertEqual(kinds, ['user', 'assistant', 'user', 'assistant'])
+
+
+if __name__ == '__main__':
+    unittest.main()

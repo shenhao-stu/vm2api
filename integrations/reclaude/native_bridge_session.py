@@ -22,8 +22,9 @@ import threading
 import time
 import uuid
 import urllib.request
-from native_history import (HistoryError, active_efforts, import_plan, results_first, trailing_system_text,
-                            validate_system_messages, without_foreign_thinking, write_transcript)
+from native_history import (HistoryError, active_efforts, import_plan, native_prefix, results_first,
+                            trailing_system_text, transcript_path, validate_system_messages,
+                            without_foreign_thinking, write_transcript)
 import native_history_boundary as boundary
 
 
@@ -44,6 +45,12 @@ ABORTED_TERMINAL_REASONS = frozenset({
 POLICY_WAIT_SECONDS = 30
 # A launch that only finds out whether launches may resume waits less.
 POLICY_PROBE_SECONDS = 15
+
+
+# Why a new channel has no branch point: it simply is not a branch of a turn this relay ran.
+BRANCH_NOT_APPLICABLE = frozenset({'off', 'unregistered', 'no_answer', 'no_results', 'no_turn'})
+# How often a branch reads its parent's transcript for the answer, a tenth of a second apart.
+BRANCH_TRANSCRIPT_READS = 6
 
 
 class ContractError(ValueError):
@@ -769,6 +776,8 @@ class Session:
         self.budget_options = []
         # Why the last turn needed a CLI launch, and how long the launch took.
         self.cold_reason = self.launch_ms = None
+        # Why a channel that could have started from another channel's transcript did not.
+        self.branch_note = None
         self.usage_observer = None
         self.policy_wait_seconds = POLICY_WAIT_SECONDS
         # The organization that produced this conversation's turns here.
@@ -1072,6 +1081,45 @@ class Session:
         if self.history_profile is None:
             raise ContractError('unsupported_history_tail')
         return initial_request(body, allow_history_import=True)
+
+    def native_branch(self, body, count):
+        """The transcript this new channel starts from, when this relay ran the turn its history ends at.
+
+        A subagent forked at a tool call, or the parent's own results arriving
+        after a fork took the parent's channel, continue a conversation this
+        relay already holds natively. Starting from a copy of that transcript
+        keeps the provider's cached prefix; a transcript rebuilt from the
+        caller's history misses it from the first turn on. Anything unexpected
+        leaves the ordinary import in place: this never refuses a request.
+        """
+        store = self.channel_store
+        if store is None or self.history_profile is None or not hasattr(store, 'branch_point'):
+            return None
+        try:
+            point, why = store.branch_point(self, body)
+            if point is None:
+                if why not in BRANCH_NOT_APPLICABLE:
+                    self.branch_note = why
+                return None
+            for attempt in range(BRANCH_TRANSCRIPT_READS):
+                try:
+                    lines, parent = native_prefix(
+                        transcript_path(self.history_profile, point.directory, point.native_id),
+                        point.native_id, str(point.directory.resolve()), point.message_id,
+                        self.native_id, str(self.directory.resolve()))
+                    break
+                except HistoryError as error:
+                    # The parent's CLI is still running and writes its transcript a moment
+                    # after it reports an answer; a fork can arrive in between.
+                    if str(error) != 'native_prefix_answer_missing' or attempt == BRANCH_TRANSCRIPT_READS - 1:
+                        raise
+                    time.sleep(0.1)
+            store.branch_started(self, point, len(lines))
+        except (ContractError, HistoryError, OSError, ValueError, KeyError, TypeError) as error:
+            self.branch_note = (str(error) if isinstance(error, (ContractError, HistoryError))
+                                else type(error).__name__)
+            return None
+        return point, (lines, parent, count)
 
     def history_prefix(self, messages):
         try:
@@ -1607,7 +1655,9 @@ class Session:
         mutation_started = False
         initialization_boundary = None
         self.abort_terminal_reason = None
-        self.cold_reason = self.launch_ms = None
+        self.cold_reason = self.launch_ms = self.branch_note = None
+        # Set when this turn is the first of a channel started from another's transcript.
+        branch, branch_outcome = None, 'failed'
         try:
             if self.failed:
                 raise ContractError("session_failed_no_replay")
@@ -1639,8 +1689,14 @@ class Session:
                     # are as foreign to the provider as another relay's.
                     own = set() if self.organization_changed() else {
                         signature(m) for m in history_shape(self.history) if m['role'] == 'assistant'}
+                    if advanced is None:
+                        branch = self.native_branch(body, len(imported) - 1)
+                    if branch is not None and branch[0].answer is not None:
+                        # The answer the branch point issued is this account's own.
+                        own.add(signature(branch[0].answer))
                     imported = without_foreign_thinking(imported, own, signature)
-                    # A new caller-owned transcript; no other native session is read.
+                    # A new caller-owned transcript. Another native session is read only
+                    # as a branch point: the paid turn this very history ends at.
                     self.close()
                     self.process = self.reader = self.dispatch_process = None
                     self.dispatch_address = None
@@ -1651,7 +1707,10 @@ class Session:
                         self.history_profile, self.directory, self.native_id,
                         [{**m, 'content': dispatch_blocks(m['content'])} for m in imported],
                         initial_effort=effective_effort(body, leading_only=True),
+                        **({'prefix': branch[1]} if branch is not None else {}),
                     )
+                    if branch is not None:
+                        self.cold_reason = "branch"
                 (self.directory / 'context.pending.json').write_text(
                     json.dumps(trailing_system_text(history_shape(body['messages'])))
                 )
@@ -1794,6 +1853,7 @@ class Session:
                             if self.channel_store is not None:
                                 self.channel_store.refuse(self, request_signature,
                                                           copy.deepcopy(turn.message.get('usage', {})))
+                            branch_outcome = 'ok'
                             yield from converted_events
                             return
                         self.history.append(
@@ -1844,6 +1904,7 @@ class Session:
                                 if self.channel_store is not None:
                                     self.channel_store.complete_without_resume(
                                         self, request_signature, copy.deepcopy(turn.message.get("usage", {})))
+                                branch_outcome = 'ok'
                                 yield from converted_events
                                 return
                         self.checkpoint(
@@ -1853,6 +1914,7 @@ class Session:
                         if self.channel_store is not None:
                             self.channel_store.complete(self, request_signature,
                                                         copy.deepcopy(turn.message.get("usage", {})))
+                        branch_outcome = 'ok'
                     yield from converted_events
                     if event.get("type") == "message_stop":
                         return
@@ -1864,6 +1926,9 @@ class Session:
                     yield {"type": "message_delta", "delta": {}, "usage": terminal_usage}
                 raise
         except ContractError as exc:
+            if isinstance(exc, NativeRateLimit):
+                # The account's window, not the way this channel started.
+                branch_outcome = 'unrelated'
             if self.preserve_initialization_boundary(exc, initialization_boundary):
                 raise RequestRejected(str(exc)) from None
             if not mutation_started:
@@ -1878,6 +1943,9 @@ class Session:
             self.close()
             raise ContractError("native_timed_out_no_replay")
         except GeneratorExit:
+            if branch_outcome != 'ok':
+                # The caller went away mid-turn; that says nothing about the branch.
+                branch_outcome = 'unrelated'
             self.failed = True
             self.close()
             raise
@@ -1886,7 +1954,11 @@ class Session:
             self.close()
             raise ContractError("native_session_" + type(exc).__name__) from None
         finally:
-            self.lock.release()
+            try:
+                if branch is not None and branch_outcome != 'unrelated':
+                    self.channel_store.branch_settled(self, branch_outcome == 'ok')
+            finally:
+                self.lock.release()
 
     def structured_events(self, turn, events, buffer_bytes):
         """Expose only a native-validated structured result, not its private tool."""

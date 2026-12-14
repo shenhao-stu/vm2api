@@ -1,10 +1,11 @@
 """Durable configuration channels within one authenticated logical session."""
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import fcntl
 import hashlib
 import json
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -25,6 +26,22 @@ ABANDON_AFTER_SECONDS = 600
 # An identical request whose turn the provider's gateway refused unbilled may be
 # dispatched again this many times within one conversation.
 UNBILLED_REDISPATCHES = 2
+
+# After this many branches in a row failed at their first turn, new channels are
+# imported from the caller's history again until the worker restarts.
+BRANCH_FAILURES = 3
+
+
+@dataclass(frozen=True)
+class BranchPoint:
+    """A paid tool turn of this conversation that a new channel's history ends at."""
+    channel: str
+    directory: Path
+    native_id: str
+    message_id: str
+    request: str
+    # The answer as it was issued, in the bridge's history shape; None when no witness is kept.
+    answer: dict | None
 
 
 def quiet_seconds(directory, now):
@@ -119,8 +136,11 @@ def read_json(path):
 
 
 class ChannelStore:
-    def __init__(self, root):
+    def __init__(self, root, native_branches=True):
         self.root = Path(root)
+        self.native_branches = native_branches
+        self.branch_lock = threading.Lock()
+        self.branch_counts = {'started': 0, 'completed': 0, 'failed': 0, 'failures_in_a_row': 0}
         self.directory = self.root / '.configuration-channels'
         durable_directory(self.directory)
         self.lease = (self.directory / 'pool.lock').open('a')
@@ -447,6 +467,112 @@ class ChannelStore:
                         taken_results=frozenset(given for request, given in taken_results if request in consumed),
                         branchable_tools=frozenset(tool for tool, at_ms in issued_at.items()
                                                    if at_ms > unwitnessed and tool in issued_tools))
+
+    def branch_state(self):
+        with self.branch_lock:
+            return {'enabled': self.native_branches
+                    and self.branch_counts['failures_in_a_row'] < BRANCH_FAILURES, **self.branch_counts}
+
+    def branch_point(self, session, body):
+        """The turn a new channel's history ends at, when this relay ran it and can start there.
+
+        The caller's history is everything a tool turn of this conversation was
+        asked, then that turn's answer as the caller composed it (the whole
+        answer, or the one call a subagent was forked at), then results for
+        calls of that answer. The turn must be paid and complete, on a channel
+        of the same model, system text and tools, and produced by the account
+        this relay still has; its transcript then holds the caller's history
+        up to the answer exactly as the provider last saw it.
+
+        Returns (point, None) or (None, why not). Nothing is written.
+        """
+        if not self.native_branches:
+            return None, 'off'
+        if self.branch_state()['failures_in_a_row'] >= BRANCH_FAILURES:
+            return None, 'paused'
+        if (session.directory / 'native-branch.safe.json').exists():
+            # One attempt per channel: a start that failed before any dispatch is not repeated.
+            return None, 'tried'
+        membership = session.directory / '.configuration-channel.json'
+        logical = read_json(membership).get('logical') if membership.exists() else None
+        document = self.document(logical) if isinstance(logical, str) else None
+        if document is None:
+            return None, 'unregistered'
+        if (self.directory / (logical + '.no-branch')).exists():
+            return None, 'failed_before'
+        messages = native.history_shape(body['messages'])
+        position = max((i for i, m in enumerate(messages) if m['role'] == 'assistant'), default=None)
+        if position is None:
+            return None, 'no_answer'
+        answered = {b['tool_use_id'] for m in messages[position + 1:] if m['role'] == 'user'
+                    for b in m['content'] if b['type'] == 'tool_result'}
+        if not answered:
+            return None, 'no_results'
+        request = native.signature(messages[:position])
+        why = 'no_turn'
+        for key in document['channels']:
+            directory = self.root / key
+            path = directory / 'caller-grants' / (request + '.json')
+            if (key == session.directory.name or len(key) != 64 or set(key) - set('0123456789abcdef')
+                    or path.is_symlink() or not path.is_file()):
+                continue
+            claim = read_json(path)
+            checkpoint = claim.get('completed_checkpoint')
+            receipt_path = directory / 'dispatch' / (str(claim.get('grant_id')) + '.consumed.json')
+            receipt = read_json(receipt_path) if receipt_path.is_file() else {}
+            if (claim.get('state') != 'complete' or claim.get('request_sha256') != request
+                    or not valid_usage(claim.get('terminal_usage'))
+                    or receipt.get('id') != claim.get('grant_id')
+                    or not isinstance(claim.get('pending_ids'), list)
+                    or not answered <= set(claim['pending_ids'])
+                    or not isinstance(checkpoint, dict)
+                    or checkpoint.get('request_sha256') != request
+                    or checkpoint.get('native_id') != claim.get('native_id')
+                    or not isinstance(checkpoint.get('message_id'), str) or not checkpoint['message_id']):
+                why = 'turn_unusable'
+                continue
+            if checkpoint.get('fixed_configuration') != session.fixed_signature:
+                why = 'configuration'
+                continue
+            try:
+                recorded = read_json(directory / 'organization.safe.json').get('organization')
+            except native.ContractError:
+                recorded = None
+            current = native.account_organization(session.history_profile)
+            if not isinstance(recorded, str) or recorded != current:
+                # Its thinking is signed for an account this relay no longer has, or cannot name.
+                why = 'organization'
+                continue
+            try:
+                witness = native.checkpoint_pending(directory, checkpoint)
+            except native.ContractError:
+                witness = None
+            return BranchPoint(key, directory, claim['native_id'], checkpoint['message_id'], request,
+                               witness['assistant'] if witness else None), None
+        return None, why
+
+    def branch_started(self, session, point, lines):
+        """Durable before the CLI starts: what this channel's transcript was copied from."""
+        write_json(session.directory / 'native-branch.safe.json', {
+            'version': 1, 'channel': point.channel, 'native_id': point.native_id,
+            'request_sha256': point.request, 'message_id': point.message_id, 'lines': lines},
+            exclusive=True)
+        with self.branch_lock:
+            self.branch_counts['started'] += 1
+
+    def branch_settled(self, session, ok):
+        """The first turn of a branched channel ended. A failure stops branching for this conversation."""
+        with self.branch_lock:
+            self.branch_counts['completed' if ok else 'failed'] += 1
+            self.branch_counts['failures_in_a_row'] = 0 if ok else self.branch_counts['failures_in_a_row'] + 1
+        if ok:
+            return
+        try:
+            logical = read_json(session.directory / '.configuration-channel.json').get('logical')
+            if isinstance(logical, str) and len(logical) == 64:
+                (self.directory / (logical + '.no-branch')).touch(mode=0o600)
+        except (OSError, native.ContractError):
+            pass
 
     def bind(self, session, request_sha, grant_id):
         directory = session.directory / 'caller-grants'

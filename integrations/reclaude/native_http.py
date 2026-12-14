@@ -58,6 +58,7 @@ class NativeServer(RelayServer):
         memory_current_file=Path("/sys/fs/cgroup/memory.current"),
         allow_history_import=False,
         configuration_channels=False,
+        native_branches=True,
         require_principal=False,
         resident_capacity=None,
         usage_sync_seconds=0,
@@ -91,6 +92,7 @@ class NativeServer(RelayServer):
             under_pressure=lambda: memory_pressure(memory_current_file, memory_high_bytes),
             allow_history_import=allow_history_import,
             configuration_channels=configuration_channels,
+            native_branches=native_branches,
         )
         self.memory_high_bytes = memory_high_bytes
         self.maintenance_error = None
@@ -791,7 +793,7 @@ class NativeHandler(RelayHandler):
                         (session.directory / "dispatch").glob("*.consumed.json")
                     )
                     record["attempts"] = len(consumed - before)
-                    for field in ("cold_reason", "launch_ms", "stop_sequence"):
+                    for field in ("cold_reason", "launch_ms", "stop_sequence", "branch_note"):
                         value = getattr(session, field, None)
                         if value is not None:
                             record[field] = value
@@ -843,6 +845,9 @@ def main():
     p.add_argument("--memory-high-bytes", type=int, default=0)
     p.add_argument("--memory-current-file", type=Path, default=Path("/sys/fs/cgroup/memory.current"))
     p.add_argument("--configuration-channels", action="store_true")
+    # A subagent's channel starts from the transcript of the turn it was forked at.
+    # With this flag it is rebuilt from the caller's history, as before 2026-12-14.
+    p.add_argument("--no-native-branches", action="store_true")
     # After this many seconds without a reading the relay reads /usage through a CLI
     # of its own; turns count as readings. 0 reads only on request.
     p.add_argument("--usage-sync-seconds", type=int, default=1800)
@@ -924,6 +929,7 @@ def main():
         memory_current_file=args.memory_current_file,
         allow_history_import=args.allow_history_import,
         configuration_channels=args.configuration_channels,
+        native_branches=not args.no_native_branches,
         usage_sync_seconds=max(0, args.usage_sync_seconds),
         read_usage=None if args.no_usage_sync else read_usage,
     )

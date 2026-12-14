@@ -281,19 +281,115 @@ def without_foreign_thinking(messages, own, digest):
     return result
 
 
-def write_transcript(profile, directory, native_id, messages, initial_effort=None):
-    """Use CLI 2.1.304's native JSONL resume format, with our own UUIDs and cwd."""
+# A transcript larger than this is imported from the caller's history instead.
+NATIVE_PREFIX_BYTES = 64 * 1024 * 1024
+
+
+def transcript_path(profile, directory, native_id):
+    """Where the CLI keeps the transcript of a session started in `directory`."""
     directory = Path(directory).resolve()
     project_key = re.sub(r'[^a-zA-Z0-9]', '-', str(directory))
     if len(project_key) > 200:
         raise HistoryError('native_history_project_path_too_long')
     uuid.UUID(native_id)
-    target = Path(profile).resolve() / 'projects' / project_key
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = target / (native_id + '.jsonl')
-    parent = None
-    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as out:
-        for message, effort in zip(messages, active_efforts(messages, initial_effort)):
+    return Path(profile).resolve() / 'projects' / project_key / (native_id + '.jsonl')
+
+
+def _readdressed(line, entry, field, old, new):
+    """`line` with one top-level string field changed, and nothing else.
+
+    The CLI's lines are copied as written: its request records carry digests of
+    their own content. The field is replaced in the text, and the result must
+    parse to exactly the entry with that field changed, so a value of the same
+    spelling deeper inside a line is never touched.
+    """
+    expected = {**entry, field: new}
+    for old_spelling, new_spelling in {(json.dumps(old, ensure_ascii=ascii), json.dumps(new, ensure_ascii=ascii))
+                                       for ascii in (False, True)}:
+        for separator in (':', ': '):
+            token = json.dumps(field) + separator + old_spelling
+            start = line.find(token)
+            while start != -1:
+                candidate = (line[:start] + json.dumps(field) + separator + new_spelling
+                             + line[start + len(token):])
+                try:
+                    if json.loads(candidate) == expected:
+                        return candidate
+                except ValueError:
+                    pass
+                start = line.find(token, start + 1)
+    raise HistoryError('native_prefix_line_unsupported')
+
+
+def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd):
+    """The lines a native transcript holds before one answer, addressed to a new session.
+
+    A channel that starts where another channel of the same conversation has
+    been cannot get that context from the caller's history alone: the CLI puts
+    its own environment, model and date notes after the first user turn, keeps
+    the thinking it received, and records each request so that it can send the
+    same prefix again. A transcript rebuilt from the caller's history differs
+    from the first turn on, and the provider's prompt cache is missed for the
+    whole conversation (37,141 tokens written, none read, 34060, 2026-12-14).
+
+    Returns the lines and the UUID the answer `message_id` followed. Only the
+    session id and working directory at the top of each line are changed.
+    """
+    source = Path(source)
+    if source.is_symlink() or not source.is_file() or source.stat().st_size > NATIVE_PREFIX_BYTES:
+        raise HistoryError('native_prefix_unavailable')
+    uuid.UUID(session_id)
+    uuid.UUID(new_session_id)
+    lines, seen = [], set()
+    with source.open(encoding='utf-8', newline='\n') as stream:
+        for raw in stream:
+            if not raw.endswith('\n'):
+                break
+            line = raw[:-1]
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                raise HistoryError('native_prefix_line_unsupported') from None
+            if not isinstance(entry, dict):
+                raise HistoryError('native_prefix_line_unsupported')
+            message = entry.get('message')
+            if (entry.get('type') == 'assistant' and isinstance(message, dict)
+                    and message.get('id') == message_id):
+                parent = entry.get('parentUuid')
+                if not isinstance(parent, str) or parent not in seen:
+                    raise HistoryError('native_prefix_answer_detached')
+                return lines, parent
+            if 'sessionId' in entry:
+                if entry['sessionId'] != session_id:
+                    raise HistoryError('native_prefix_line_unsupported')
+                line = _readdressed(line, entry, 'sessionId', session_id, new_session_id)
+                entry = {**entry, 'sessionId': new_session_id}
+            if entry.get('cwd') == cwd:
+                line = _readdressed(line, entry, 'cwd', cwd, new_cwd)
+            if isinstance(entry.get('uuid'), str):
+                seen.add(entry['uuid'])
+            lines.append(line)
+    raise HistoryError('native_prefix_answer_missing')
+
+
+def write_transcript(profile, directory, native_id, messages, initial_effort=None, prefix=None):
+    """Use CLI 2.1.304's native JSONL resume format, with our own UUIDs and cwd.
+
+    `prefix` is (lines, parent UUID, count) from native_prefix(): the first
+    `count` messages are already in those lines, as the CLI itself wrote them,
+    and only the rest are written from the caller's history.
+    """
+    directory = Path(directory).resolve()
+    path = transcript_path(profile, directory, native_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lines, parent, count = prefix or ((), None, 0)
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w',
+                   encoding='utf-8', newline='\n') as out:
+        for line in lines:
+            out.write(line + '\n')
+        for index, (message, effort) in enumerate(zip(messages, active_efforts(messages, initial_effort))):
+            if index < count:
+                continue
             if message['role'] == 'system':
                 text = '\n'.join(b['text'] for b in message['content'])
                 if not text:
