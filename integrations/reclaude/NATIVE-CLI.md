@@ -71,6 +71,33 @@ every such option. With an empty system file the CLI sends only its one-line
 identity. Its environment, model, date and session notes are added to every
 conversation as before.
 
+### What the CLI says about the relay stays in the request
+
+CLI 2.1.304 adds two statements of its own to a conversation: a reminder that
+"The user's email address is ..." (the address of the account it is signed in
+to) and an `# Environment` message (its working directory, git state, platform,
+shell and OS version). On a relay both describe the relay, not the caller, and
+the caller's model sees them beside whatever the caller's own client stated.
+
+Neither can be turned off in the CLI. The address comes from
+`oauthAccount.emailAddress` in the CLI's configuration; ReClaude's launcher
+writes it back about two seconds after every launch, and the CLI builds the
+reminder at its first turn, so clearing it there races with every other channel
+of the seat. The environment message has no switch short of `CLAUDE_CODE_SIMPLE`,
+which also disables OAuth and hooks.
+
+Do not remove them in transit either. On 2026-12-14 a dispatch proxy that
+deleted both statements from each request (nothing else changed, byte for byte)
+was released on seat 34059. Four requests went out that way and were answered
+normally; two minutes after the release ReClaude answered the daemon's account
+sync with `401 device_revoked` and the seat was unbound. The same seat had had
+its `emailAddress` cleared for a few seconds twice, half an hour earlier, while
+the mechanism above was being measured. Which of the two the provider acted on
+is not known; the other three seats, which saw neither, were unaffected. Treat
+any edit of what the CLI sends, and any edit of the account in the CLI's
+configuration, as something that can cost the seat. The code is kept on the
+local branch `archive/context-scrub-20261214` for reference only.
+
 ### Native cache TTL
 
 The CLI rebuilds cache breakpoints; their caller positions are not forwarded.
