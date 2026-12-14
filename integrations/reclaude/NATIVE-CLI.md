@@ -98,6 +98,85 @@ any edit of what the CLI sends, and any edit of the account in the CLI's
 configuration, as something that can cost the seat. The code is kept on the
 local branch `archive/context-scrub-20261214` for reference only.
 
+### Web search
+
+Claude Code's WebSearch is a tool the client runs. When the model calls it, the
+client sends a request of its own: the system text "You run a web search for
+another Claude model, ...", one user message "Perform a web search for the
+query: ...", and the provider's search tool as the only tool
+(`{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}`). The
+relay gives its CLI the caller's tools over MCP and none of the CLI's own, so
+this request had no tool the CLI could run and was refused with
+`missing_tool_schema`: WebSearch did not work through the relay.
+
+The relay's CLI has the same WebSearch tool, and a search is run by it
+(`native_web_search.py`). One CLI is started for the search with
+`--tools WebSearch --allowedTools WebSearch --max-turns 1`, the caller's system
+text and the caller's message. Two requests reach the provider, both written by
+the CLI and neither edited: the turn in which the model calls the tool, and the
+request the tool itself sends, which is the same request a signed-in Claude
+Code sends for a search. With `--max-turns 1` the CLI stops by itself once the
+tool has run, so there is no third request and nothing to interrupt.
+
+Each of the two requests has its own dispatch grant. The second is written when
+the first response begins (`message_start`), which is before the tool can run,
+and is marked `any_model`: the tool chooses its model, and the proxy's receipt
+names the model that was sent. On the seats the tool sends its search with
+`claude-haiku-5-5` whatever the conversation's model is (2026-12-14, CLI
+2.1.304: receipts `claude-opus-5-5` then `claude-haiku-5-5`, 2.7 s apart); with
+an API key and no account the same CLI uses the conversation's model. The proxy
+and the worker modules must be deployed together; an older proxy refuses a
+search whose tool picks another model.
+
+The caller is answered in the provider's shape for a search, from what the
+CLI's tool reports (`tool_use_result` of its `user` line): a `server_tool_use`
+and a `web_search_tool_result` block per search, with the title and URL of each
+hit, and the tool's summary as text. `encrypted_content` is empty and there are
+no citations, because the provider gives neither to a CLI's tool; Claude Code
+reads neither. The events are sent together when the search is done, since the
+tool's own stream is not visible. Usage is the CLI's own count over both
+requests (`modelUsage` of its `result` line, summed over models), with
+`server_tool_use.web_search_requests`. A request whose usage the CLI did not
+report is failed, never estimated. The caller is told these tokens under the
+model it asked for, as it would be had its own request run there; on a seat
+nearly all of them were counted by the small model (a search of 9 hits:
+conversation model 2 in and 79 out, small model 13,772 in and 790 out).
+
+Two real searches on one seat took 14 and 19 seconds, of which 3 were the
+CLI's launch.
+
+A search runs outside the conversation's channels, in `state/searches/<id>/`.
+It has no history to continue, and a channel directory with a second grant that
+no claim names makes the whole conversation `native_session_evidence_unknown`.
+A search therefore has no claim either: the same search sent again is a new
+search. `search.safe.json` in its directory keeps the grants, the usage and
+counts, no content.
+
+Refused before anything is started, with a 400: a request with other tools
+beside the search (`unsupported_search_with_other_tools`; a conversation that
+both searches and calls tools would have to carry the search blocks in its
+history), `max_uses` below the tool's own 8 or a `user_location`
+(`unsupported_search_tool`), both domain lists at once
+(`unsupported_search_domains`), and a prompt with history or anything but text
+(`unsupported_search_prompt`). `allowed_domains` or `blocked_domains` are told
+to the model in one sentence after the prompt, in the words of the tool's own
+parameters; if the tool was then called without them, the request fails
+(`native_search_domains_not_applied_no_replay`) rather than answer from places
+the caller excluded.
+
+A search that fails after its turn was sent answers `400 native_search_failed`
+with `details.retry = "same_request"`. It is not
+`native_request_consumed_no_replay`: there is no conversation to protect, and
+the caller's model may search again. It is not a 5xx or 429 either, which
+would have a pool run it on another account.
+
+`--search-capacity` (default 2) bounds the searches running at once; a search
+beyond it waits like any turn the relay has no room for, and when memory is
+short one idle conversation CLI is stopped first. `--no-web-search` restores the
+refusal. In the audit a search has `cold_reason: "search"`, `attempts: 2` and
+`search: {calls, failed_calls, searches, hits, models}`; `/healthz` shows
+`searches: {capacity, running}`.
+
 ### Native cache TTL
 
 The CLI rebuilds cache breakpoints; their caller positions are not forwarded.
@@ -424,6 +503,40 @@ observation with `observed_at_ms`, successful official `quota`/`devices` respons
 an active matching binding and at least 0.60 remaining quota. It expires after
 120 seconds and is not polled by the backend. Do not use paid requests as health
 checks. A CLI budget is an additional guard, not an exact purchase-price quote.
+
+### How long a conversation is kept
+
+For every conversation a relay keeps one directory per channel (checkpoint,
+grants and receipts, the CLI's output), the registry of the conversation's
+channels, and the CLI's own transcripts under the account profile
+(`projects/<working directory>/`). Until 2026-12-14 nothing removed them.
+
+`--session-retention-days` (default 7; 0 keeps everything) removes a
+conversation once every one of its channels has been quiet for that long and
+none has a CLI (`native_retention.py`). A conversation goes whole or not at
+all:
+
+- its channel directories are moved to `sessions/.retired/` under the pool's
+  lock, after looking at them once more there, so no request can be given one;
+- the registry and its `.no-branch` marker are removed last;
+- the moved directories and their transcripts are then deleted. What a stopped
+  relay left in `.retired/` is finished at the next pass.
+
+Searches are removed alone, as are transcripts whose directory is already gone
+and `.prepare-channel-*` directories left by a relay that stopped while
+preparing a channel. A registry or marker that cannot be read keeps its whole
+conversation. A link is neither followed nor removed.
+
+A caller who returns after the period is served as a conversation the relay
+has not seen, from the history in the request. An exact repeat of a request
+older than the period is no longer refused as a repeat.
+
+The first pass runs ten minutes after the relay starts, then once an hour; a
+backlog is removed twenty conversations at a pass, thirty seconds apart. Each
+pass that removed something is an audit record (`operation: "retention"`, with
+counts). Nothing is removed while a release holds the relay
+(`management-paused`): the release compares grants and receipts before and
+after its restart.
 
 ## Regression checks
 
