@@ -93,6 +93,15 @@ classifier and the second on its main loop. A rejected parameter the relay does
 not know is named in the audit row (`unknown_parameters`) only when it has the
 shape of an API field name; values are never recorded.
 
+A subagent's channel, and any other channel that continues a tool turn this
+relay ran, starts from that turn's own transcript so that the provider's cached
+prefix is read (`cold_reason: "branch"`); see "Channels that branch off a turn
+start from its transcript" in [NATIVE-CLI.md](NATIVE-CLI.md). A row with
+`branch_note` is such a channel that was imported from the caller's history
+instead, and why. The worker's health snapshot reports
+`pool.native_branches` (`enabled`, `started`, `completed`, `failed`,
+`failures_in_a_row`); `--no-native-branches` turns the behaviour off.
+
 For a live deployment that cannot reload the main gateway, publish the console
 static build in a separate asset namespace and add exact Nginx console-index
 locations plus the management route. Run `nginx -t` and gracefully reload only

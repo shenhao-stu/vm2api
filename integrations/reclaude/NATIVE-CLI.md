@@ -520,6 +520,53 @@ those sessions keep the earlier refusal. Results that an idle channel waits for
 do not wait behind a busy channel of the same configuration: forks of one answer
 run side by side.
 
+### Channels that branch off a turn start from its transcript
+
+A channel created for a turn that continues one this relay ran (a subagent
+forked at a tool call, or the parent's real results after a fork took the
+parent's channel) is not rebuilt from the caller's history. A rebuilt transcript
+has the CLI's environment, model and date notes after the last turn instead of
+the first, carries no thinking, and lacks the CLI's own request records, so the
+provider's cached prefix is missed for the whole conversation. Three forks of a
+26k-token parent each wrote 26k tokens and read none (34059, 2026-12-14).
+
+The new channel copies the lines the parent's transcript holds before the
+answer, changing only the session id and working directory at the top of each
+line; every changed line must parse to the original with exactly those fields
+replaced. The answer, as the caller composed it, and the new user turn come
+from the caller's history as before. The answer's thinking is kept only when
+the caller sent the whole answer this account issued.
+
+It applies when all of these hold, and otherwise the channel is imported as
+before (`cold_reason: "import"`, with `branch_note` naming what did not hold):
+
+- the caller's history up to the answer is exactly the request a paid tool turn
+  of this conversation was asked (the claim of that request is found by its
+  digest), and the results are for calls of that turn;
+- the turn ran with the same model, system text and tools;
+- the account that produced it is the one this relay still has;
+- the transcript is a regular file of at most 64 MiB in which the answer, or the
+  point where a running turn's answer will begin, is found.
+
+A turn that is still running is a branch point too. The CLI writes an answer's
+lines when the answer has ended, so until then its transcript ends at the
+turn's input and the record of the request sent for it, and the whole file is
+copied. The calls its answer has issued so far are known from their last stream
+event until the answer ends; results for them are admitted beside the busy
+channel instead of waiting for it (a subagent's first answer after 4.9 s
+instead of 15.5 s, 34059). Results for a call that is not complete yet, and
+results arriving once the answer has ended, wait as before: the latter may be
+the parent's own next turn.
+
+The first turn of a branched channel reports `cold_reason: "branch"`. If it
+fails, branching is off for that conversation (`<session>.no-branch` beside the
+channel registry); after three failures in a row it is off for the worker until
+restart (`pool.native_branches.enabled` in the health snapshot, with counts). A
+start that never dispatched is imported when the caller asks again. Start the
+worker with `--no-native-branches` to import every such channel. The rule about
+which results may run is unchanged: this only decides what a new channel's
+transcript is made of.
+
 ### Durable session failure boundaries
 
 A completed native terminal and an HTTP delivery failure are different states.
