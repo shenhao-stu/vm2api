@@ -754,6 +754,34 @@ def account_organization(profile):
         return None
 
 
+POLICY_FILES = ("policy-limits.json", "remote-settings.json")
+
+
+def holds_organization_policy(profile):
+    """Whether the profile holds organization policy for the account logged in now.
+
+    The provider replaces the account behind a seat and keeps its device and
+    profile. Seat 34050 went from a Team organization to a personal Max account
+    with the Team's policy files still in the profile (2026-12-15): the CLI does
+    not read them for a personal account, and does not remove them. Beside each
+    file the CLI records the organization it was issued to. A file issued to
+    another organization is what the previous account left behind. One whose
+    organization cannot be read counts as this account's.
+    """
+    for name in POLICY_FILES:
+        if not (profile / name).exists():
+            continue
+        try:
+            issued_to = json.loads((profile / (name + ".signature-iat.json")).read_bytes())["aud"]
+            issued_to = hashlib.sha256(issued_to.lower().encode()).hexdigest()[:16] if issued_to else None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return True
+        current = account_organization(profile)
+        if issued_to is None or current is None or issued_to == current:
+            return True
+    return False
+
+
 def confirmed_personal_max(profile, initialized):
     """Personal plans do not receive the Team/Enterprise server-settings marker."""
     response = initialized.get("response") or {}
@@ -764,7 +792,7 @@ def confirmed_personal_max(profile, initialized):
     try:
         if (profile.parents[2] / "current").read_text().strip() != profile.parent.name:
             return False
-        if any((profile / name).exists() for name in ("policy-limits.json", "remote-settings.json")):
+        if holds_organization_policy(profile):
             return False
         oauth = json.loads((profile / ".credentials.json").read_text())["claudeAiOauth"]
         return (oauth.get("subscriptionType") in {"max", "ultra"}
