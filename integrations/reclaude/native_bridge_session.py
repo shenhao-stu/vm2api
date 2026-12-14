@@ -50,7 +50,7 @@ POLICY_PROBE_SECONDS = 15
 # Why a new channel has no branch point: it simply is not a branch of a turn this relay ran.
 BRANCH_NOT_APPLICABLE = frozenset({'off', 'unregistered', 'no_answer', 'no_results', 'no_turn'})
 # How often a branch reads its parent's transcript for the answer, a tenth of a second apart.
-BRANCH_TRANSCRIPT_READS = 6
+BRANCH_TRANSCRIPT_READS = 10
 
 
 class ContractError(ValueError):
@@ -1106,14 +1106,22 @@ class Session:
             source = transcript_path(self.history_profile, point.directory, point.native_id)
             for attempt in range(BRANCH_TRANSCRIPT_READS):
                 try:
-                    answer = point.message_id or answer_message(source, point.tool_ids)
+                    answer = point.message_id
+                    if answer is None:
+                        # The turn is running. Its answer is in the transcript only once it
+                        # has ended; until then the transcript ends where the answer begins.
+                        try:
+                            answer = answer_message(source, point.tool_ids)
+                        except HistoryError as error:
+                            if str(error) != 'native_prefix_answer_missing':
+                                raise
                     lines, parent = native_prefix(
                         source, point.native_id, str(point.directory.resolve()), answer,
-                        self.native_id, str(self.directory.resolve()))
+                        self.native_id, str(self.directory.resolve()), running=answer is None)
                     break
                 except HistoryError as error:
-                    # The parent's CLI is still running and writes its transcript a moment
-                    # after it reports an answer; a fork can arrive in between.
+                    # The CLI writes an answer's lines a moment after it reports the answer's
+                    # end; a request can arrive in between, or while they are being written.
                     if str(error) != 'native_prefix_answer_missing' or attempt == BRANCH_TRANSCRIPT_READS - 1:
                         raise
                     time.sleep(0.1)

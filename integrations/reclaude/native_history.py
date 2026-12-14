@@ -352,7 +352,7 @@ def answer_message(source, tool_ids):
     return answers.pop()
 
 
-def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd):
+def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd, running=False):
     """The lines a native transcript holds before one answer, addressed to a new session.
 
     A channel that starts where another channel of the same conversation has
@@ -365,6 +365,12 @@ def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd):
 
     Returns the lines and the UUID the answer `message_id` followed. Only the
     session id and working directory at the top of each line are changed.
+
+    The CLI writes an answer's lines when the answer has ended, all at once
+    (measured on 34059, 2026-12-14: 0.25 s after the last stream event). While a
+    turn is `running`, its transcript therefore ends exactly where its answer
+    will begin: at the turn's input and the record of the request sent for it.
+    Then the whole file is the prefix, and `message_id` may be None.
     """
     source = Path(source)
     if source.is_symlink() or not source.is_file() or source.stat().st_size > NATIVE_PREFIX_BYTES:
@@ -372,6 +378,8 @@ def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd):
     uuid.UUID(session_id)
     uuid.UUID(new_session_id)
     lines, seen = [], set()
+    # The last line of the conversation itself, and whether a request was recorded after it.
+    leaf, requested = None, False
     with source.open(encoding='utf-8', newline='\n') as stream:
         for raw in stream:
             if not raw.endswith('\n'):
@@ -384,7 +392,7 @@ def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd):
             if not isinstance(entry, dict):
                 raise HistoryError('native_prefix_line_unsupported')
             message = entry.get('message')
-            if (entry.get('type') == 'assistant' and isinstance(message, dict)
+            if (message_id is not None and entry.get('type') == 'assistant' and isinstance(message, dict)
                     and message.get('id') == message_id):
                 parent = entry.get('parentUuid')
                 if not isinstance(parent, str) or parent not in seen:
@@ -399,7 +407,12 @@ def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd):
                 line = _readdressed(line, entry, 'cwd', cwd, new_cwd)
             if isinstance(entry.get('uuid'), str):
                 seen.add(entry['uuid'])
+                leaf, requested = entry, False
+            elif entry.get('type') == 'api-request':
+                requested = True
             lines.append(line)
+    if running and leaf is not None and leaf.get('type') in ('user', 'attachment') and requested:
+        return lines, leaf['uuid']
     raise HistoryError('native_prefix_answer_missing')
 
 

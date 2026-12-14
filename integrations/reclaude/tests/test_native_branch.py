@@ -190,6 +190,35 @@ class Prefix(unittest.TestCase):
             answer_message(self.source, {'t1', 't3'})
         self.assertEqual(answer_message(self.source, {'t3'}), 'msg_later')
 
+    def test_while_a_turn_runs_its_whole_transcript_is_what_precedes_the_answer(self):
+        # The CLI writes an answer's lines only when the answer has ended.
+        self.source.write_text('\n'.join(self.lines[:self.before]) + '\n', encoding='utf-8')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_answer_missing'):
+            self.prefix(None)
+        lines, parent = native_prefix(self.source, self.old, self.cwd, None, self.new, self.new_cwd, running=True)
+        self.assertEqual(len(lines), self.before)
+        chained = [json.loads(line) for line in lines if 'uuid' in json.loads(line)]
+        self.assertEqual((parent, chained[-1]['type']), (chained[-1]['uuid'], 'user'))
+        # With the answer written, the same call must be told which answer to stop at.
+        self.source.write_text('\n'.join(self.lines) + '\n', encoding='utf-8')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_answer_missing'):
+            native_prefix(self.source, self.old, self.cwd, None, self.new, self.new_cwd, running=True)
+        self.assertEqual(len(native_prefix(self.source, self.old, self.cwd, 'msg_now', self.new,
+                                           self.new_cwd, running=True)[0]), self.before)
+
+    def test_a_transcript_that_does_not_end_at_a_sent_request_is_no_running_turn(self):
+        request = next(i for i, line in enumerate(self.lines) if json.loads(line)['type'] == 'api-request')
+        # The turn's input is written but no request for it is recorded yet.
+        self.source.write_text('\n'.join(self.lines[:request]) + '\n', encoding='utf-8')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_answer_missing'):
+            native_prefix(self.source, self.old, self.cwd, None, self.new, self.new_cwd, running=True)
+        # The conversation ends at an answer: nothing is running.
+        ended = [line for line in self.lines[:self.before] if json.loads(line).get('type') != 'user'
+                 or json.loads(line)['message']['content'][0].get('text') != 'do three things']
+        self.source.write_text('\n'.join(ended) + '\n', encoding='utf-8')
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_answer_missing'):
+            native_prefix(self.source, self.old, self.cwd, None, self.new, self.new_cwd, running=True)
+
     def test_the_rest_of_the_history_follows_the_copied_lines(self):
         lines, parent = self.prefix()
         shown = assistant([{**call('t1'), 'name': 'mcp__caller__Agent'}])
@@ -472,7 +501,7 @@ class BranchTurns(BranchFixture):
 class WhileTheParentSpeaks(BranchFixture):
     """A subagent is started at a call as soon as the call is complete, before the answer ends."""
 
-    def speaking(self, parent, issued, answer):
+    def speaking(self, parent, issued, answer, written=False):
         """The parent's turn as it stands mid-answer: dispatched, some calls out, nothing complete."""
         parent.caller_request_sha = native.signature(native.history_shape(self.body['messages']))
         parent.history = copy.deepcopy(self.body['messages'])
@@ -487,9 +516,8 @@ class WhileTheParentSpeaks(BranchFixture):
                                      self.body['messages'], 'msg_speaking', answer)
         path = transcript_path(self.profile, parent.directory, parent.native_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        # The CLI has written the blocks that are complete, and no more.
-        written = before + max(i for i, b in enumerate(answer) if b.get('id') in issued) + 1
-        path.write_text('\n'.join(lines[:written]) + '\n', encoding='utf-8')
+        # The CLI writes the answer's lines when the answer has ended, all at once.
+        path.write_text('\n'.join(lines if written else lines[:before]) + '\n', encoding='utf-8')
         parent.streaming_tools = frozenset(issued)
         return lines[:before]
 
@@ -508,7 +536,7 @@ class WhileTheParentSpeaks(BranchFixture):
                 self.assertEqual(json.loads(lines[-1])['message']['content'],
                                  [{**call('a1'), 'name': 'mcp__caller__Agent'}])
                 marker = read_json(child.directory / 'native-branch.safe.json')
-                self.assertEqual((marker['channel'], marker['message_id']), (parent.directory.name, 'msg_speaking'))
+                self.assertEqual((marker['channel'], marker['message_id']), (parent.directory.name, None))
             # A call the answer has not finished writing is nobody's to answer yet.
             with self.assertRaisesRegex(ContractError, '^session_busy$'):
                 with self.pool.lease('tenant-a', self.fork([call('a2')], 'a2')):
@@ -517,6 +545,31 @@ class WhileTheParentSpeaks(BranchFixture):
             with self.assertRaisesRegex(ContractError, '^native_request_in_flight_no_replay$'):
                 with self.pool.lease('tenant-a', body):
                     self.fail('dispatched one fork twice')
+
+    def test_a_fork_that_is_read_just_after_the_answer_was_written_stops_before_the_answer(self):
+        answer = [self.thinking, call('a1'), call('a2')]
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', self.body) as parent:
+            native_before = self.speaking(parent, {'a1', 'a2'}, answer, written=True)
+            with self.pool.lease('tenant-a', body) as child:
+                started = child.native_id
+                self.bill_one_turn(child, body)
+                self.assertEqual(child.cold_reason, 'branch')
+                self.assertEqual(len(self.transcript(child, started)), len(native_before) + 1)
+                self.assertEqual(read_json(child.directory / 'native-branch.safe.json')['message_id'], 'msg_speaking')
+
+    def test_a_running_turn_whose_transcript_ends_elsewhere_is_imported(self):
+        answer = [call('a1'), call('a2')]
+        body = self.fork([call('a1')], 'a1')
+        with self.pool.lease('tenant-a', self.body) as parent:
+            self.speaking(parent, {'a1'}, answer)
+            path = transcript_path(self.profile, parent.directory, parent.native_id)
+            lines = path.read_text(encoding='utf-8').splitlines()
+            # No request is recorded after the turn's input.
+            path.write_text('\n'.join(l for l in lines if json.loads(l)['type'] != 'api-request') + '\n', encoding='utf-8')
+            with self.pool.lease('tenant-a', body) as child, patch.object(native.time, 'sleep', lambda s: None):
+                self.bill_one_turn(child, body)
+                self.assertEqual((child.cold_reason, child.branch_note), ('import', 'native_prefix_answer_missing'))
 
     def test_once_the_answer_has_ended_its_calls_wait_for_the_parents_own_turn(self):
         answer = [call('a1')]
