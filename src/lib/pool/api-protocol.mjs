@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import { officialMessagesBody } from '../protocol/anthropic-messages.mjs'
 import { prepareClassifierBody } from '../protocol/request-purpose.mjs'
 import { isUnbilledModelQuotaRefusal, safeNativeRelayError } from '../protocol/native-relay-error.mjs'
@@ -99,6 +100,93 @@ function coolApiKey(scheduler, store, key, header) {
   scheduler.reload(store.listRaw())
 }
 
+/**
+ * A native relay keeps the bodies a gateway sends it for a short while, and
+ * says under which handle (x-native-relay-body-stored). The next body of the
+ * conversation begins with the same bytes, so it is sent as that handle, how
+ * many of its first bytes to keep, and the rest. The relay rebuilds the body,
+ * compares its SHA-256 with the one computed here over the whole body, and
+ * answers 409 when it cannot; the body is then sent whole. A relay that does
+ * not know this header never returns a handle, and always gets whole bodies.
+ *
+ * The link to a relay carries one to two megabytes a second: a 10 MB body took
+ * 6 seconds at the median before the relay could start on the turn.
+ */
+const BODY_BLOCK = 64 * 1024
+// A smaller body crosses in a fraction of a second; it is neither kept nor shortened.
+const BODY_MIN = 256 * 1024
+const BODY_BASES = 3
+const BODY_BASE_TTL_MS = 20 * 60 * 1000
+const BODY_KEYS = 2000
+const nativeBodies = new Map()
+
+export function nativeBodyKey(endpointId, body) {
+  const session = body?.metadata?.user_id
+  return typeof session === 'string' && session ? `${endpointId}\0${session}` : null
+}
+
+export function encodeNativeBody(key, text, now = Date.now()) {
+  const bytes = Buffer.from(text, 'utf8')
+  if (!key || bytes.length < BODY_MIN) return { text, headers: {}, record: null }
+  const blocks = []
+  for (let at = 0; at < bytes.length; at += BODY_BLOCK)
+    blocks.push(
+      crypto
+        .createHash('sha256')
+        .update(bytes.subarray(at, at + BODY_BLOCK))
+        .digest('hex'),
+    )
+  const record = { sha256: crypto.createHash('sha256').update(bytes).digest('hex'), length: bytes.length, blocks }
+  let base = null
+  let keep = 0
+  for (const candidate of nativeBodies.get(key) || []) {
+    if (now - candidate.at >= BODY_BASE_TTL_MS) continue
+    let same = 0
+    while (same < blocks.length && same < candidate.blocks.length && blocks[same] === candidate.blocks[same]) same++
+    // Equal hashes are equal bytes of equal length, so a shorter last block only matches a body that ends there too.
+    const shared = Math.min(same * BODY_BLOCK, candidate.length, bytes.length)
+    if (shared > keep) {
+      keep = shared
+      base = candidate
+    }
+  }
+  // Never between the bytes of one character: the rest travels as text.
+  while (keep > 0 && keep < bytes.length && (bytes[keep] & 0xc0) === 0x80) keep--
+  if (!base || keep < 2 * BODY_BLOCK) return { text, headers: { 'x-native-relay-body': 'full' }, record }
+  return {
+    text: JSON.stringify({
+      base: base.handle,
+      keep,
+      sha256: record.sha256,
+      length: bytes.length,
+      tail: bytes.subarray(keep).toString('utf8'),
+    }),
+    headers: { 'x-native-relay-body': 'delta' },
+    record,
+    base: base.handle,
+  }
+}
+
+/** The relay kept this body: it may be the base of the next one. */
+export function rememberNativeBody(key, record, headers, now = Date.now()) {
+  const handle = headers?.['x-native-relay-body-stored']
+  if (!key || !record || typeof handle !== 'string') return false
+  if (!/^[0-9a-f]{64}\/[0-9a-f]{64}$/.test(handle) || !handle.endsWith(`/${record.sha256}`)) return false
+  const bases = (nativeBodies.get(key) || []).filter(
+    (item) => item.sha256 !== record.sha256 && now - item.at < BODY_BASE_TTL_MS,
+  )
+  bases.unshift({ ...record, handle, at: now })
+  nativeBodies.delete(key)
+  nativeBodies.set(key, bases.slice(0, BODY_BASES))
+  while (nativeBodies.size > BODY_KEYS) nativeBodies.delete(nativeBodies.keys().next().value)
+  return true
+}
+
+export function forgetNativeBodies(key) {
+  if (key == null) nativeBodies.clear()
+  else nativeBodies.delete(key)
+}
+
 export async function runApiInference({
   req,
   res,
@@ -178,19 +266,46 @@ export async function runApiInference({
     }),
   }
 
-  let upstream
+  // Only a native relay keeps bodies; any other endpoint gets the body as it is.
+  const bodyKey = cfg.api_passthrough === true && !isOpenAI ? nativeBodyKey(picked.endpoint.id, body) : null
+  const bodyText = bodyKey ? JSON.stringify(body) : null
+  // Shortening is a convenience: whatever goes wrong with it, the body goes whole.
+  let wire = null
   try {
-    upstream = await forwardApi({
+    wire = bodyKey ? encodeNativeBody(bodyKey, bodyText) : null
+  } catch {
+    wire = null
+  }
+  const send = () =>
+    forwardApi({
       cfg,
       url: isOpenAI ? responsesUrl(preset.base_url) : messagesUrl(preset.base_url),
-      headers,
-      body,
+      headers: wire ? { ...headers, ...wire.headers } : headers,
+      body: wire ? wire.text : body,
       proxyUrl: picked.key.proxy_url,
       // A native backend finishes its accepted turn after caller disconnect.
       // Keep that response until final usage or the existing upstream deadline.
       signal: drainOnCancel ? undefined : signal,
       timeoutMs,
     })
+  let upstream
+  try {
+    upstream = await send()
+    if (wire?.base && Number(upstream.statusCode) >= 400 && !upstream.headers?.['x-native-relay-body-stored']) {
+      // A relay that took the body in says so with the handle it kept it under,
+      // before it starts anything. Without one the relay no longer has the base
+      // (409), rebuilt a different body, or is a version that read the shortened
+      // body as the request itself. Nothing was started: send this body whole.
+      upstream.resume?.()
+      forgetNativeBodies(bodyKey)
+      wire = { text: bodyText, headers: { 'x-native-relay-body': 'full' }, record: wire.record }
+      upstream = await send()
+    }
+    try {
+      if (wire) rememberNativeBody(bodyKey, wire.record, upstream.headers)
+    } catch {
+      forgetNativeBodies(bodyKey)
+    }
   } catch (error) {
     return settle({
       ok: false,

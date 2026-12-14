@@ -474,6 +474,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         return bool(supplied) and all(len(x) <= 512 and hmac.compare_digest(x.encode(), self.server.relay_key.encode()) for x in supplied)
 
     def read_message(self):
+        body = self.read_body()
+        return body, validate_body(body, self.server.limits)
+
+    def read_body(self):
         if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
             raise Rejection(400, "content_length_required")
         if self.headers.get_content_type() != "application/json" or self.headers.get("Content-Encoding"):
@@ -487,7 +491,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if len(body) != length:
             raise Rejection(400, "incomplete_request_body")
-        return body, validate_body(body, self.server.limits)
+        return body
 
     def do_POST(self):
         parsed = urlsplit(self.path)

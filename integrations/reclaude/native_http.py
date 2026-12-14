@@ -18,7 +18,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from adapter import Limits, Rejection, RelayHandler, RelayServer, load_relay_key, request_trace
+from adapter import Limits, Rejection, RelayHandler, RelayServer, load_relay_key, request_trace, validate_body
 from native_bridge_session import ContractError, NativeProviderError, NativeRateLimit, RequestRejected, Session, Turn
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, memory_pressure, session_key
@@ -29,6 +29,7 @@ from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
 from native_terminal_error import unbilled_gateway_failure
 from native_quota_rejection import refused_before_reset
 from native_performance import PerformanceWindow
+from native_body_delta import HEADER as BODY_HEADER, STORED as BODY_STORED, BodyStore
 from native_retention import Retention
 from native_usage import UsageStore, UsageSync, probe as usage_probe
 from native_web_search import Searches, SearchSession, server_tool
@@ -69,6 +70,7 @@ class NativeServer(RelayServer):
         search_capacity=2,
         retention_seconds=0,
         profile=None,
+        body_delta=True,
     ):
         if type(memory_high_bytes) is not int or memory_high_bytes < 0:
             raise ValueError("invalid_memory_high_bytes")
@@ -109,6 +111,8 @@ class NativeServer(RelayServer):
         self.retention = None if not retention_seconds else Retention(
             self.pool, root / "searches", profile, retention_seconds,
             searching=lambda: self.searches.directories() if self.searches else ())
+        # Bodies a gateway asked to have kept, so that its next body can arrive as what differs.
+        self.bodies = BodyStore(root / "bodies") if body_delta else None
         self.memory_high_bytes = memory_high_bytes
         self.maintenance_error = None
         self.tenant = hashlib.sha256(key.encode()).hexdigest()
@@ -167,6 +171,8 @@ class NativeServer(RelayServer):
                         "attempts": 0, "retired": reclaimed, "error": error,
                         "status": 503 if error else 200})
         self.maintenance_error = error
+        if self.bodies is not None:
+            self.bodies.sweep()
         # Not while a release holds this relay: it compares the grants and receipts
         # before and after its restart, and they must be the same files.
         held = self.retention is None or self.management_pause.exists()
@@ -317,6 +323,30 @@ class NativeHandler(RelayHandler):
         if self.server.searches is not None and server_tool(body) is not None:
             return self.server.searches.lease(body)
         return self.server.pool.lease(tenant, body)
+
+    def read_message(self):
+        """The request, which a gateway may send as what differs from a body kept here."""
+        started = time.monotonic()
+        sent = self.read_body()
+        # How long the body took to arrive: the link, not this relay's work.
+        self.body_read_ms = round((time.monotonic() - started) * 1000)
+        mode = self.headers.get(BODY_HEADER)
+        bodies = self.server.bodies
+        if mode is None or bodies is None:
+            return sent, validate_body(sent, self.server.limits)
+        if mode not in ("full", "delta"):
+            raise Rejection(400, "invalid_body_mode")
+        raw = bodies.rebuild(sent, self.server.limits.body_bytes) if mode == "delta" else sent
+        body = validate_body(raw, self.server.limits)
+        self.body_sent_bytes = len(sent)
+        self.keep_body = True
+        return raw, body
+
+    def end_headers(self):
+        stored = getattr(self, "stored_body", None)
+        if stored:
+            self.send_header(BODY_STORED, stored)
+        super().end_headers()
 
     def authenticated_tenant(self):
         tenant = self.server.tenant
@@ -483,6 +513,8 @@ class NativeHandler(RelayHandler):
 
     def do_POST(self):
         self.request_body_read = False
+        self.body_read_ms = self.body_sent_bytes = self.stored_body = None
+        self.keep_body = False
         parsed = urlsplit(self.path)
         prewarm = parsed.path == "/v1/messages/prepare" and self.server.allow_prewarm
         if parsed.path != "/v1/messages" and not prewarm:
@@ -559,6 +591,11 @@ class NativeHandler(RelayHandler):
                     "request_sha256": hashlib.sha256(raw).hexdigest(),
                 }
             )
+            if self.keep_body:
+                self.stored_body = self.server.bodies.store(
+                    record["session_pool_key"], raw, record["request_sha256"])
+                if self.body_sent_bytes != len(raw):
+                    record["body_sent_bytes"] = self.body_sent_bytes
             failed = self.server.relay.failed_health_checks()
             if "native_device_revoked" in failed:
                 self.server.latch()
@@ -838,6 +875,8 @@ class NativeHandler(RelayHandler):
                 if self.server.relay.authorization_revoked():
                     self.server.latch()
                 record["duration_ms"] = round((time.monotonic() - started) * 1000)
+                if self.body_read_ms is not None:
+                    record["body_read_ms"] = self.body_read_ms
                 record["authentication_latched"] = self.server.latched
                 self.server.audit(record)
             finally:
@@ -894,6 +933,9 @@ def main():
     # What the relay keeps of a conversation is removed once nobody has continued it
     # for this many days: channel directories, registry and the CLI's transcripts. 0 keeps all.
     p.add_argument("--session-retention-days", type=float, default=7.0)
+    # A gateway may send a body as what differs from one this relay kept for it.
+    # With --no-body-delta nothing is kept and every body arrives whole.
+    p.add_argument("--no-body-delta", action="store_true")
     args = p.parse_args()
     if args.session_retention_days and not 1 <= args.session_retention_days <= 3650:
         p.error("session retention is a number of days from 1 to 3650, or 0 to keep everything")
@@ -996,6 +1038,7 @@ def main():
         search_capacity=args.search_capacity,
         retention_seconds=int(args.session_retention_days * 86400),
         profile=args.home / ".rec/claude/accounts" / str(args.binding) / "config",
+        body_delta=not args.no_body_delta,
     )
     observers["usage"] = server.usage.observe_turn
 
