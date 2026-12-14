@@ -30,6 +30,7 @@ from native_terminal_error import unbilled_gateway_failure
 from native_quota_rejection import refused_before_reset
 from native_performance import PerformanceWindow
 from native_usage import UsageStore, UsageSync, probe as usage_probe
+from native_web_search import Searches, SearchSession, server_tool
 
 # Refusals that start nothing and clear once another turn on this relay ends.
 ADMISSION_WAIT_CODES = frozenset({"session_busy", "native_session_capacity", "native_memory_pressure"})
@@ -63,6 +64,8 @@ class NativeServer(RelayServer):
         resident_capacity=None,
         usage_sync_seconds=0,
         read_usage=None,
+        search_factory=None,
+        search_capacity=2,
     ):
         if type(memory_high_bytes) is not int or memory_high_bytes < 0:
             raise ValueError("invalid_memory_high_bytes")
@@ -94,6 +97,11 @@ class NativeServer(RelayServer):
             configuration_channels=configuration_channels,
             native_branches=native_branches,
         )
+        # A caller's web search runs in a CLI of its own, beside the conversations'.
+        self.searches = None if search_factory is None else Searches(
+            root / "searches", search_factory, search_capacity,
+            under_pressure=lambda: memory_pressure(memory_current_file, memory_high_bytes),
+            make_room=self.pool.release_idle)
         self.memory_high_bytes = memory_high_bytes
         self.maintenance_error = None
         self.tenant = hashlib.sha256(key.encode()).hexdigest()
@@ -158,6 +166,8 @@ class NativeServer(RelayServer):
         if self.usage_sync is not None:
             self.usage_sync.stopped.set()
         self.reaper.join(timeout=1)
+        if self.searches is not None:
+            self.searches.close()
         self.pool.close()
         super().server_close()
 
@@ -168,7 +178,7 @@ def collect(observation, event):
     elif event["type"] == "content_block_start":
         block = event["content_block"]
         observation.message["content"].append(json.loads(json.dumps(block)))
-        if block["type"] == "tool_use":
+        if block["type"] in ("tool_use", "server_tool_use"):
             observation.inputs[event["index"]] = ""
     else:
         observation.event(event)
@@ -289,6 +299,8 @@ def failure_status(error, code, expired=False):
 
 class NativeHandler(RelayHandler):
     def lease_session(self, tenant, body):
+        if self.server.searches is not None and server_tool(body) is not None:
+            return self.server.searches.lease(body)
         return self.server.pool.lease(tenant, body)
 
     def authenticated_tenant(self):
@@ -329,6 +341,7 @@ class NativeHandler(RelayHandler):
             "ok": not failed and not paused, "failed": failed,
             "management_paused": paused, "active_requests": active,
             "pool": self.server.pool.snapshot(),
+            **({"searches": self.server.searches.snapshot()} if self.server.searches else {}),
             "execution_slots": self.server.limits.concurrency,
             "models": list(self.server.limits.models),
             "memory_high_bytes": self.server.memory_high_bytes,
@@ -750,6 +763,13 @@ class NativeHandler(RelayHandler):
                     error_details = {**exc.details, "unbilled": True, "reset_seconds": reset_seconds}
                     record["upstream_error"] = error_details
                     record["quota_failover"] = True
+                elif getattr(session, "native_tools", ()):
+                    # A search has no conversation to protect: nothing was answered,
+                    # and the caller's model may simply search again. Still a 400,
+                    # so that a pool does not run it on another account by itself.
+                    status, code = 400, "native_search_failed"
+                    error_details = {**(error_details or {}), "retry": "same_request"}
+                    record["retry_same_request"] = True
                 else:
                     status, code = 400, "native_request_consumed_no_replay"
                     record['no_replay'] = True
@@ -793,7 +813,7 @@ class NativeHandler(RelayHandler):
                         (session.directory / "dispatch").glob("*.consumed.json")
                     )
                     record["attempts"] = len(consumed - before)
-                    for field in ("cold_reason", "launch_ms", "stop_sequence", "branch_note"):
+                    for field in ("cold_reason", "launch_ms", "stop_sequence", "branch_note", "search"):
                         value = getattr(session, field, None)
                         if value is not None:
                             record[field] = value
@@ -852,6 +872,10 @@ def main():
     # of its own; turns count as readings. 0 reads only on request.
     p.add_argument("--usage-sync-seconds", type=int, default=1800)
     p.add_argument("--no-usage-sync", action="store_true")
+    # A caller's web search is run by a CLI of its own with the CLI's WebSearch tool.
+    # With --no-web-search such a request is refused, as before 2026-12-14.
+    p.add_argument("--no-web-search", action="store_true")
+    p.add_argument("--search-capacity", type=int, choices=range(1, 9), default=2)
     args = p.parse_args()
     if args.configuration_channels and args.session_budget_usd is not None:
         p.error("configuration channels require an account budget, not a per-CLI session budget")
@@ -896,6 +920,22 @@ def main():
                              if args.allow_history_import else None),
         )
 
+    def search_factory(directory, body):
+        session = SearchSession(
+            directory,
+            [args.reclaude, "--org", str(args.org), "cli"],
+            env,
+            body,
+            timeout=limits.request_seconds,
+            require_policy=True,
+            personal_max_profile=(args.home / ".rec/claude/accounts" / str(args.binding) / "config"
+                                  if args.recognize_personal_max else None),
+            dispatch_proxy=args.dispatch_proxy,
+            session_budget_usd=args.session_budget_usd,
+        )
+        session.usage_observer = observers.get("usage")
+        return session
+
     def proof():
         if args.proof_file is None:
             return True
@@ -932,6 +972,8 @@ def main():
         native_branches=not args.no_native_branches,
         usage_sync_seconds=max(0, args.usage_sync_seconds),
         read_usage=None if args.no_usage_sync else read_usage,
+        search_factory=None if args.no_web_search else search_factory,
+        search_capacity=args.search_capacity,
     )
     observers["usage"] = server.usage.observe_turn
 

@@ -220,6 +220,46 @@ func TestInvalidGrantNeverConsumes(t *testing.T) {
 	}
 }
 
+func TestGrantForAnyModelIsStillOneDispatchOfThisSession(t *testing.T) {
+	g := Gate{Directory: t.TempDir(), Session: testSession}
+	write := func(id string, session string, expires int64) {
+		body, _ := json.Marshal(map[string]any{"id": id, "session_id": session, "model": "main", "expires_at_ms": expires, "any_model": true})
+		if err := os.WriteFile(filepath.Join(g.Directory, "grant.json"), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	soon := time.Now().Add(time.Minute).UnixMilli()
+	write(grantID, "other", soon)
+	if g.consume(modelBody(testSession, "helper")) == nil {
+		t.Fatal("another session's grant accepted")
+	}
+	write(grantID, testSession, 1)
+	if g.consume(modelBody(testSession, "helper")) == nil {
+		t.Fatal("expired grant accepted")
+	}
+	write(grantID, testSession, soon)
+	if g.consume(modelBody("other", "helper")) == nil {
+		t.Fatal("foreign session accepted")
+	}
+	if g.consume(modelBody(testSession, "")) == nil {
+		t.Fatal("request without a model accepted")
+	}
+	if _, err := os.Stat(filepath.Join(g.Directory, grantID+".consumed.json")); !os.IsNotExist(err) {
+		t.Fatal("refused call consumed the grant")
+	}
+	if err := g.consume(modelBody(testSession, "helper")); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := os.ReadFile(filepath.Join(g.Directory, grantID+".consumed.json"))
+	var record map[string]any
+	if err != nil || json.Unmarshal(receipt, &record) != nil || record["model"] != "helper" {
+		t.Fatalf("receipt does not name the model sent: %s", receipt)
+	}
+	if g.consume(modelBody(testSession, "helper")) == nil || g.consume(modelBody(testSession, "main")) == nil {
+		t.Fatal("grant dispatched twice")
+	}
+}
+
 func fixtureCA(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

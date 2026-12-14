@@ -593,7 +593,7 @@ def dispatch_blocks(content):
     return result
 
 
-def allowed_tools(tools):
+def allowed_tools(tools, native=()):
     """The CLI's permission for the caller's tools; no argument at all when there are none.
 
     `--allowedTools` takes one or more values. Given none, the CLI takes the
@@ -601,8 +601,11 @@ def allowed_tools(tools):
     path. The caller's system text was then never read, and the CLI sent its
     own default prompt (harness guidance and a memory directory on this relay)
     for every request without tools, since 2026-10-31.
+
+    `native` names tools of the CLI itself that this launch runs.
     """
-    return ["--allowedTools", *("mcp__caller__" + tool["name"] for tool in tools)] if tools else []
+    names = [*("mcp__caller__" + tool["name"] for tool in tools), *native]
+    return ["--allowedTools", *names] if names else []
 
 
 def initial_request(body, allow_history_import=False):
@@ -649,6 +652,9 @@ class Turn:
                 if block["name"] not in self.names:
                     raise ContractError("native_requested_an_unregistered_tool")
                 block["name"] = self.names[block["name"]]
+                self.inputs[event["index"]] = ""
+            elif block["type"] == "server_tool_use":
+                # A tool the provider ran itself; its input arrives the same way.
                 self.inputs[event["index"]] = ""
             self.message["content"].append(copy.deepcopy(block))
         elif kind == "content_block_delta":
@@ -768,6 +774,9 @@ def confirmed_personal_max(profile, initialized):
 
 
 class Session:
+    # Tools of the CLI itself that this session runs. None: the caller runs its own tools.
+    native_tools = ()
+
     def __init__(
         self,
         directory,
@@ -1357,8 +1366,8 @@ class Session:
             "--mcp-config",
             json.dumps(config),
             "--tools",
-            "",
-            *allowed_tools(self.tools),
+            ",".join(self.native_tools),
+            *allowed_tools(self.tools, self.native_tools),
             "--system-prompt-file",
             str(self.directory / "system.txt"),
             "--system-prompt-snapshot",
@@ -1464,7 +1473,12 @@ class Session:
         self.dispatch_address = "http://" + ready["listen"]
         (directory / "ready.safe.json").write_text(json.dumps(ready))
 
-    def authorize_dispatch(self):
+    def authorize_dispatch(self, any_model=False):
+        """Permit the CLI one model request.
+
+        `any_model` is for a request the CLI makes on its own account, with a
+        model it chooses (its web search); the receipt records which it was.
+        """
         if not self.dispatch_proxy:
             return
         if self.dispatch_process.poll() is not None:
@@ -1480,6 +1494,8 @@ class Session:
             "model": self.model,
             "expires_at_ms": int(time.time() * 1000) + 90000,
         }
+        if any_model:
+            grant["any_model"] = True
         with os.fdopen(
             os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
         ) as f:
@@ -1526,6 +1542,7 @@ class Session:
                     log.write(line)
                     log.flush()
                     event = json.loads(line)
+                    self.native_event(event)
                     if event.get("type") == "control_response":
                         response = event.get("response", {})
                         if response.get("request_id") == self.initialize_id:
@@ -1587,6 +1604,9 @@ class Session:
             with self.assistant_ready:
                 self.ended_reader = threading.current_thread()
                 self.assistant_ready.notify_all()
+
+    def native_event(self, event):
+        """Every line the CLI prints, before this session acts on it. Runs on the reader."""
 
     def initialization_boundary(self):
         if not self.dispatch_proxy or self.failed:

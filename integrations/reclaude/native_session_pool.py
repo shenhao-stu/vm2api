@@ -162,6 +162,18 @@ class SessionPool:
         entry.busy = True
         return key, entry
 
+    def release_idle(self):
+        """Stop the longest-idle CLI to make room for a process outside the pool.
+
+        False when no CLI is idle. Its conversation continues from its checkpoint.
+        """
+        with self.lock:
+            selected = self.reserve_idle()
+        if selected is None:
+            return False
+        self.retire(*selected)
+        return True
+
     def snapshot(self):
         branches = self.channel_store.branch_state() if self.channel_store is not None else None
         with self.lock:

@@ -71,12 +71,18 @@ func (g *Gate) consumeGrant(body []byte) (string, error) {
 		Session string `json:"session_id"`
 	}
 	var grant Grant
+	// A grant for a request the CLI makes on its own account, such as its web
+	// search, whose model the CLI chooses. The receipt records the model sent.
+	var scope struct {
+		AnyModel bool `json:"any_model"`
+	}
 	if json.Unmarshal(body, &request) != nil || json.Unmarshal([]byte(request.Metadata.UserID), &identity) != nil || identity.Session != g.Session {
 		return "", errors.New("native_session_mismatch")
 	}
 	data, err := os.ReadFile(filepath.Join(g.Directory, "grant.json"))
-	if err != nil || json.Unmarshal(data, &grant) != nil || !uuidPattern.MatchString(grant.ID) ||
-		grant.Session != g.Session || grant.Model != request.Model || grant.Expires < time.Now().UnixMilli() || grant.Expires > time.Now().Add(2*time.Minute).UnixMilli() {
+	if err != nil || json.Unmarshal(data, &grant) != nil || json.Unmarshal(data, &scope) != nil || !uuidPattern.MatchString(grant.ID) ||
+		grant.Session != g.Session || (grant.Model != request.Model && !scope.AnyModel) || request.Model == "" ||
+		grant.Expires < time.Now().UnixMilli() || grant.Expires > time.Now().Add(2*time.Minute).UnixMilli() {
 		return "", errors.New("native_dispatch_not_authorized")
 	}
 	file, err := os.OpenFile(filepath.Join(g.Directory, grant.ID+".consumed.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
