@@ -29,6 +29,7 @@ from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
 from native_terminal_error import unbilled_gateway_failure
 from native_quota_rejection import refused_before_reset
 from native_performance import PerformanceWindow
+from native_retention import Retention
 from native_usage import UsageStore, UsageSync, probe as usage_probe
 from native_web_search import Searches, SearchSession, server_tool
 
@@ -66,6 +67,8 @@ class NativeServer(RelayServer):
         read_usage=None,
         search_factory=None,
         search_capacity=2,
+        retention_seconds=0,
+        profile=None,
     ):
         if type(memory_high_bytes) is not int or memory_high_bytes < 0:
             raise ValueError("invalid_memory_high_bytes")
@@ -102,6 +105,10 @@ class NativeServer(RelayServer):
             root / "searches", search_factory, search_capacity,
             under_pressure=lambda: memory_pressure(memory_current_file, memory_high_bytes),
             make_room=self.pool.release_idle)
+        # What is kept of a conversation nobody continued for this long is removed. 0 keeps all.
+        self.retention = None if not retention_seconds else Retention(
+            self.pool, root / "searches", profile, retention_seconds,
+            searching=lambda: self.searches.directories() if self.searches else ())
         self.memory_high_bytes = memory_high_bytes
         self.maintenance_error = None
         self.tenant = hashlib.sha256(key.encode()).hexdigest()
@@ -160,6 +167,14 @@ class NativeServer(RelayServer):
                         "attempts": 0, "retired": reclaimed, "error": error,
                         "status": 503 if error else 200})
         self.maintenance_error = error
+        # Not while a release holds this relay: it compares the grants and receipts
+        # before and after its restart, and they must be the same files.
+        held = self.retention is None or self.management_pause.exists()
+        removed = None if held else self.retention.maintain()
+        if removed and (removed.get("error") or any(
+                removed[k] for k in ("conversations", "channels", "searches", "staging", "transcripts"))):
+            self.audit({"at": time.time(), "operation": "retention", "attempts": 0,
+                        "status": 500 if removed.get("error") else 200, **removed})
 
     def server_close(self):
         self.stop_reaper.set()
@@ -876,7 +891,12 @@ def main():
     # With --no-web-search such a request is refused, as before 2026-12-14.
     p.add_argument("--no-web-search", action="store_true")
     p.add_argument("--search-capacity", type=int, choices=range(1, 9), default=2)
+    # What the relay keeps of a conversation is removed once nobody has continued it
+    # for this many days: channel directories, registry and the CLI's transcripts. 0 keeps all.
+    p.add_argument("--session-retention-days", type=float, default=7.0)
     args = p.parse_args()
+    if args.session_retention_days and not 1 <= args.session_retention_days <= 3650:
+        p.error("session retention is a number of days from 1 to 3650, or 0 to keep everything")
     if args.configuration_channels and args.session_budget_usd is not None:
         p.error("configuration channels require an account budget, not a per-CLI session budget")
     limits = Limits(models=tuple(args.model), concurrency=args.concurrency,
@@ -974,6 +994,8 @@ def main():
         read_usage=None if args.no_usage_sync else read_usage,
         search_factory=None if args.no_web_search else search_factory,
         search_capacity=args.search_capacity,
+        retention_seconds=int(args.session_retention_days * 86400),
+        profile=args.home / ".rec/claude/accounts" / str(args.binding) / "config",
     )
     observers["usage"] = server.usage.observe_turn
 
