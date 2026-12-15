@@ -73,6 +73,7 @@ class NativeServer(RelayServer):
         retention_seconds=0,
         profile=None,
         body_delta=True,
+        keep_alive_seconds=0,
     ):
         if type(memory_high_bytes) is not int or memory_high_bytes < 0:
             raise ValueError("invalid_memory_high_bytes")
@@ -96,6 +97,15 @@ class NativeServer(RelayServer):
             allowed_bind_hosts=(private_host,) if private_host else (),
         )
         self.RequestHandlerClass = NativeHandler
+        # How long a connection waits for its next request after a streamed answer; 0 closes it.
+        # A gateway reaches this relay through a forwarded port, where every new connection
+        # costs a round trip of the link before the request can leave (2026-12-15: about half
+        # a second per request). The wait must outlast the gateway's own idle time for a
+        # connection, so that it is always the gateway that gives an idle one up.
+        self.keep_alive_seconds = keep_alive_seconds
+        if keep_alive_seconds:
+            # Waiting connections hold a place each, beside the ones that are answering.
+            self.connections = threading.BoundedSemaphore(2 * limits.concurrency + 8)
         self.pool = SessionPool(
             root / "sessions",
             factory,
@@ -356,6 +366,25 @@ def failure_status(error, code, expired=False):
 
 
 class NativeHandler(RelayHandler):
+    chunked = False
+    requests_served = 0
+
+    def handle_one_request(self):
+        if self.requests_served:
+            # A kept connection waits for its next request; reading one has the usual limit again.
+            self.connection.settimeout(self.server.keep_alive_seconds)
+        self.chunked = False
+        super().handle_one_request()
+
+    def parse_request(self):
+        self.connection.settimeout(self.server.limits.receive_seconds)
+        return super().parse_request()
+
+    def write_event(self, encoded):
+        """One piece of a streamed answer, framed when the connection is kept."""
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(encoded), encoded) if self.chunked else encoded)
+        self.wfile.flush()
+
     def lease_session(self, tenant, body):
         if self.server.searches is not None and server_tool(body) is not None:
             return self.server.searches.lease(body)
@@ -579,6 +608,10 @@ class NativeHandler(RelayHandler):
             if not self.server.inference.acquire(False):
                 return self.send_error_json(429, "relay_concurrency_limit")
             self.server.active_requests += 1
+        # An HTTP/1.1 caller that did not ask to close can be answered on a kept connection.
+        # An HTTP/1.0 caller cannot read a chunked answer, whatever it asks for.
+        keepable = (bool(self.server.keep_alive_seconds) and not self.close_connection
+                    and self.request_version == "HTTP/1.1")
         self.close_connection = True
         record = {
             "at": time.time(),
@@ -721,11 +754,17 @@ class NativeHandler(RelayHandler):
             if body.get("stream"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Connection", "close")
+                if keepable:
+                    # The answer ends with its last chunk, which is written after this turn's
+                    # accounting and the release of its lease, as closing the connection was.
+                    self.send_header("Transfer-Encoding", "chunked")
+                else:
+                    self.send_header("Connection", "close")
                 self.send_header("X-Accel-Buffering", "no")
                 committed = True
                 try:
                     self.end_headers()
+                    self.chunked = keepable
                 except OSError:
                     disconnected = True
 
@@ -755,8 +794,7 @@ class NativeHandler(RelayHandler):
                     raise Rejection(502, "upstream_response_too_large")
                 if body.get("stream") and not disconnected:
                     try:
-                        self.wfile.write(encoded)
-                        self.wfile.flush()
+                        self.write_event(encoded)
                     except OSError:
                         disconnected = True
                 if observation.message:
@@ -889,7 +927,7 @@ class NativeHandler(RelayHandler):
                     record["status"] = 499
             elif not disconnected and not record["complete"]:
                 try:
-                    self.wfile.write(
+                    self.write_event(
                         (
                             "event: error\ndata: "
                             + json.dumps(
@@ -902,7 +940,6 @@ class NativeHandler(RelayHandler):
                             + "\n\n"
                         ).encode()
                     )
-                    self.wfile.flush()
                 except OSError:
                     pass
         finally:
@@ -926,6 +963,9 @@ class NativeHandler(RelayHandler):
                 if self.server.relay.authorization_revoked():
                     self.server.latch()
                 record["duration_ms"] = round((time.monotonic() - started) * 1000)
+                if self.requests_served:
+                    # How many answers this connection carried before this request.
+                    record["connection_reuse"] = self.requests_served
                 if self.body_read_ms is not None:
                     record["body_read_ms"] = self.body_read_ms
                 record["authentication_latched"] = self.server.latched
@@ -942,6 +982,16 @@ class NativeHandler(RelayHandler):
                         self.server.inference.release()
                     with self.server.counter_lock:
                         self.server.active_requests -= 1
+                    if self.chunked and record.get("status") == 200 and record["complete"]:
+                        # A whole answer on a kept connection: end it, and wait for the next
+                        # request. Anything else ends as a cut stream on a closed connection.
+                        try:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                            self.close_connection = False
+                            self.requests_served += 1
+                        except OSError:
+                            pass
 
 
 def main():
@@ -990,7 +1040,12 @@ def main():
     # A gateway may send a body as what differs from one this relay kept for it.
     # With --no-body-delta nothing is kept and every body arrives whole.
     p.add_argument("--no-body-delta", action="store_true")
+    # A streamed answer leaves its connection open this long for the gateway's next request.
+    # Longer than a gateway keeps an idle connection itself (90 seconds); 0 closes every one.
+    p.add_argument("--keep-alive-seconds", type=int, default=150)
     args = p.parse_args()
+    if args.keep_alive_seconds and not 120 <= args.keep_alive_seconds <= 900:
+        p.error("keep-alive is a number of seconds from 120 to 900, or 0 to close every connection")
     if args.session_retention_days and not 1 <= args.session_retention_days <= 3650:
         p.error("session retention is a number of days from 1 to 3650, or 0 to keep everything")
     if args.configuration_channels and args.session_budget_usd is not None:
@@ -1095,6 +1150,7 @@ def main():
         retention_seconds=int(args.session_retention_days * 86400),
         profile=args.home / ".rec/claude/accounts" / str(args.binding) / "config",
         body_delta=not args.no_body_delta,
+        keep_alive_seconds=args.keep_alive_seconds,
     )
     observers["usage"] = server.usage.observe_turn
 
