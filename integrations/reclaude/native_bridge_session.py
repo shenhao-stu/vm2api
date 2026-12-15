@@ -668,17 +668,52 @@ def visible_output(content):
     )
 
 
-class Turn:
-    """Collect genuine native API events, changing only registered MCP tool names."""
+def unregistered_tool_name(name, registered):
+    """The caller's name for a call to a tool the caller did not register, or None.
 
-    def __init__(self, tools, structured=False):
+    The provider does not hold a model to the tools of a request: its answer may
+    call any name, and the API delivers that call as the model wrote it. A Claude
+    Code caller names tools it has not loaded yet in its prompt, and the model
+    sometimes calls one of them directly (`TaskStop`, `SendMessage`; 2026-12-15).
+    The caller answers such a call itself, with the tool or with an error the
+    model then reads.
+
+    Here the model sees the caller's tools under this relay's MCP namespace, so
+    it writes `mcp__caller__TaskStop`. The namespace is this relay's and is taken
+    off, as it is for a registered tool. A call that garbles the namespace itself
+    (`mcp__caller:Bash`) can only mean the caller's tool of that name, and is
+    that tool's call only when the caller registered it. Any other name without
+    the namespace is delivered as written. A name the API would not take back in
+    the caller's history has no faithful form and is not delivered.
+    """
+    prefix = "mcp__caller"
+    if name.startswith(prefix + "__"):
+        bare = name[len(prefix) + 2:]
+    elif name.startswith(prefix):
+        garbled = re.fullmatch(r"[^A-Za-z0-9]{1,3}(.+)", name[len(prefix):])
+        bare = garbled.group(1) if garbled and garbled.group(1) in registered else None
+    else:
+        bare = name
+    return bare if bare and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", bare) else None
+
+
+class Turn:
+    """Collect genuine native API events, changing only this relay's MCP namespace on tool names."""
+
+    def __init__(self, tools, structured=False, deliver_unregistered=False):
         self.structured_indices = set()
         self.structured = structured
+        # Whether the turn after a call to an unregistered tool can continue from
+        # the caller's history; where it cannot, such a call ends the turn in an error.
+        self.deliver_unregistered = deliver_unregistered
+        self.registered = frozenset(tools)
         self.names = {"mcp__caller__" + name: name for name in tools}
         if structured:
             self.names["StructuredOutput"] = "StructuredOutput"
         self.message = None
         self.inputs = {}
+        # The answer calls a tool this CLI does not have. Only the caller can answer it.
+        self.unregistered = False
 
     def event(self, source):
         event = copy.deepcopy(source)
@@ -690,9 +725,16 @@ class Turn:
             if block["type"] == "tool_use":
                 if self.structured and block["name"] == "StructuredOutput":
                     self.structured_indices.add(event["index"])
-                if block["name"] not in self.names:
-                    raise ContractError("native_requested_an_unregistered_tool")
-                block["name"] = self.names[block["name"]]
+                if block["name"] in self.names:
+                    block["name"] = self.names[block["name"]]
+                else:
+                    # A structured answer is one private call and nothing else.
+                    name = (unregistered_tool_name(block["name"], self.registered)
+                            if self.deliver_unregistered and not self.structured else None)
+                    if name is None:
+                        raise ContractError("native_requested_an_unregistered_tool")
+                    block["name"] = name
+                    self.unregistered = True
                 self.inputs[event["index"]] = ""
             elif block["type"] == "server_tool_use":
                 # A tool the provider ran itself; its input arrives the same way.
@@ -1920,7 +1962,9 @@ class Session:
                     self.process.stdin.flush()
                 self.pending_ids = set()
             structured = output_format(body) is not None
-            turn = Turn([t["name"] for t in self.tools], structured=structured)
+            turn = Turn([t["name"] for t in self.tools], structured=structured,
+                        deliver_unregistered=(self.channel_store is not None
+                                              and self.history_profile is not None))
             stops = StopSequences(stop_sequences(body)) if stop_sequences(body) else None
             buffered, buffer_bytes = [], 0
             terminal_usage = None
@@ -1948,6 +1992,7 @@ class Session:
                         # From here the caller can hold the whole answer and send its real results.
                         self.streaming_tools = frozenset()
                     elif (event.get("type") == "content_block_stop" and not structured and stops is None
+                            and not turn.unregistered
                             and turn.message["content"][event["index"]].get("type") == "tool_use"):
                         # A complete call: the caller may start a subagent at it while the
                         # answer goes on. Set before the event leaves this relay.
@@ -1983,7 +2028,16 @@ class Session:
                         # An answer cut at a stop sequence ends there: what the model
                         # wrote after it, tool calls included, was never delivered.
                         cut = stops is not None and stops.matched is not None
-                        self.pending_ids = set() if cut else {
+                        # An answer that calls a tool the caller did not register is the
+                        # caller's to answer, for every call in it. The CLI answers that
+                        # call itself ("No such tool available") and asks the provider
+                        # again, so this process can wait for none of the results: the
+                        # answer is delivered, and the next turn continues from the
+                        # caller's history in a channel of its own. Ending the turn in
+                        # an error instead left the caller a request it could neither
+                        # repeat nor continue (three turns, two seats, 2026-12-15).
+                        foreign = turn.unregistered and not cut
+                        self.pending_ids = set() if cut or foreign else {
                             b["id"]
                             for b in turn.message["content"]
                             if b.get("type") == "tool_use"
@@ -1995,8 +2049,8 @@ class Session:
                             self.tool_timer.daemon = True
                             self.tool_timer.start()
                         else:
-                            unresumable = cut or (self.channel_store is not None
-                                                and not turn.message["content"])
+                            unresumable = cut or foreign or (self.channel_store is not None
+                                                             and not turn.message["content"])
                             if not unresumable and self.dispatch_proxy and (
                                 turn.message["stop_reason"] != "end_turn"
                                 or not visible_output(turn.message["content"])

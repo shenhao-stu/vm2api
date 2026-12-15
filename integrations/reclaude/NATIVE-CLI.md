@@ -747,6 +747,35 @@ sends an empty answer back as the text `(no content)`; the import leaves that
 message out, as it does an answer that shows only thinking, because the CLI
 drops both when it loads a transcript.
 
+### Calls to a tool the caller did not register
+
+The API does not hold a model to the tools of a request: an answer may call any
+name, and the API delivers the call as the model wrote it. A Claude Code caller
+lists tools it has not loaded yet by name in its prompt, and the model sometimes
+calls one directly; the caller then runs the tool or answers with an error the
+model reads. The CLI of this relay has only the caller's registered tools, under
+the `mcp__caller__` namespace. It would answer any other call itself ("No such
+tool available") and ask the provider again, which the one-dispatch guard
+refuses.
+
+Such an answer is delivered whole, like any answer that ends in tool calls. The
+call is shown under the caller's name: the namespace is taken off
+(`mcp__caller__TaskStop` is `TaskStop`); a call that garbles the namespace
+itself (`mcp__caller:Bash`) is the caller's tool of that name when the caller
+registered it; a name without the namespace is left as written. The CLI and its
+proxy are then stopped and the channel is retired as for an answer without a
+resume point, so every result of that answer, for registered tools as well,
+comes back through the caller's history into a new channel. The request stays
+consumed and its repeat is answered from the reply cache.
+
+A name that the API would not accept in the caller's history (other characters,
+more than 64) has no form the caller could send back. That turn, a structured
+answer that calls anything but its one private tool, and a relay that may not
+import history still end with `native_requested_an_unregistered_tool`. Until
+2026-12-15 every call to an unregistered tool ended that way, after the provider
+had answered: the caller's own retries of the request were refused as repeats,
+and the conversation went on only once its user typed something new.
+
 ### Tool calls answered by more than one turn
 
 A subagent forked at a tool call sends the parent's history, the call (alone, or
