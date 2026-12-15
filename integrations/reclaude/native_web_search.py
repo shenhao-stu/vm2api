@@ -31,7 +31,7 @@ import re
 import threading
 import uuid
 
-from native_bridge_session import (ContractError, NativeProviderError, NativeRateLimit,
+from native_bridge_session import (ContractError, NativeProviderError, NativeRateLimit, ProviderRefusal,
                                    RequestRejected, Session, fresh_prompt, native_options,
                                    output_format, stop_sequences)
 
@@ -228,7 +228,7 @@ class SearchSession(Session):
         self.close()
         if isinstance(item, NativeRateLimit) and self.guard_denied_retry(item):
             return ContractError("native_dispatch_retry_denied_no_replay")
-        if isinstance(item, (NativeRateLimit, NativeProviderError)):
+        if isinstance(item, (NativeRateLimit, NativeProviderError, ProviderRefusal)):
             return item
         if isinstance(item, ContractError) and str(item) == "native_api_error":
             return ContractError("native_upstream_error_no_replay")

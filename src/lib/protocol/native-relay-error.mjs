@@ -2,19 +2,35 @@
 export function safeNativeRelayError(status, error, model) {
   const code = error?.code
   const consumed = status === 400 && code === 'native_request_consumed_no_replay'
-  if (!consumed && !(status === 429 && code === 'native_rate_limit')) return null
+  // The provider refused the conversation outright. The caller in front of the
+  // pool reads `session_closed` and stops the conversation on every account.
+  const closed = status === 400 && code === 'upstream_refused_session_closed'
+  if (!consumed && !closed && !(status === 429 && code === 'native_rate_limit')) return null
 
   const details = consumed ? { no_replay: true } : {}
   const quota = error?.details
   let message = code
   if (
-    consumed &&
+    (consumed || closed) &&
     typeof error?.message === 'string' &&
     error.message.startsWith(`${code}：`) &&
     error.message.length <= 240 &&
     !/[\u0000-\u001f\u007f]/.test(error.message)
   ) {
     message = error.message
+  }
+  if (closed) {
+    const reason = quota?.upstream_type
+    return {
+      type: 'api_error',
+      code,
+      message,
+      details: {
+        session_closed: true,
+        upstream_status: 403,
+        upstream_type: typeof reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : 'forbidden',
+      },
+    }
   }
   if (
     quota?.upstream_type === 'rate_limit_error' &&

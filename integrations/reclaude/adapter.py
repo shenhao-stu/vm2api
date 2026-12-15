@@ -90,6 +90,9 @@ GUIDANCE = {
         "同一条请求正在执行，不会重复发送。请等待它完成，不要重试。",
     "native_search_failed":
         "这次网页搜索没有完成，没有返回结果。可以直接再搜索一次。",
+    "upstream_refused_session_closed":
+        "官方明确拒绝了这个会话的请求，没有生成内容。该会话已停用，不会改由其他账号执行。"
+        "请开启新会话（Claude Code 用 /new 或 /clear）。",
 }
 NO_REPLAY_GUIDANCE = "此会话无法安全续接，已发出的请求不会重发。请停止重试，用 /new 开启新会话，仅提交尚未执行的任务。"
 

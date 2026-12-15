@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 
 from adapter import Limits, Rejection, RelayHandler, RelayServer, load_relay_key, request_trace, validate_body
 from native_bridge_session import ContractError, NativeProviderError, NativeRateLimit, RequestRejected, Session, Turn
+from native_bridge_session import ProviderRefusal
+from native_closed_sessions import CODE as SESSION_CLOSED, ClosedSessions
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
 from native_health import NativeHealth, validate_official
@@ -142,6 +144,7 @@ class NativeServer(RelayServer):
         self.active_requests = 0
         self.management_pause = root / "management-paused"
         self.replies = ReplyCache(root / "replies")
+        self.closed = ClosedSessions(root / "closed-sessions.json")
         self.launches = LaunchBackoff()
         self.performance = PerformanceWindow()
         self.performance.seed(root / "audit.jsonl")
@@ -345,6 +348,27 @@ class QuotaClosed(Rejection):
                         "reset_seconds": max(1, int(reset_at - now))}
 
 
+class SessionClosed(Rejection):
+    """The provider refused this conversation on this seat earlier: nothing is launched for it.
+
+    A 400, like the refusal itself, so that no pool moves the conversation to
+    another account on its own.
+    """
+
+    def __init__(self, details):
+        super().__init__(400, SESSION_CLOSED)
+        self.details = details
+
+
+def provider_refusal(error):
+    """The provider's reason when this failure is its outright refusal of the turn, else None."""
+    if isinstance(error, ProviderRefusal):
+        return error.details["upstream_type"]
+    if isinstance(error, NativeProviderError) and error.details.get("upstream_status") == 403:
+        return "forbidden"
+    return None
+
+
 def failure_status(error, code, expired=False):
     """Conversation evidence failures must not invite another account to retry."""
     if isinstance(error, Rejection):
@@ -356,6 +380,7 @@ def failure_status(error, code, expired=False):
         'native_session_recovery_unavailable', 'native_session_history_not_imported',
         'native_session_evidence_unknown', 'native_channel_evidence_unknown',
         'native_pending_tools_no_branch', 'native_channel_ambiguous', 'native_channel_collision',
+        SESSION_CLOSED,
     }):
         return 400
     if expired:
@@ -672,6 +697,11 @@ class NativeHandler(RelayHandler):
                     record["session_pool_key"], raw, record["request_sha256"])
                 if self.body_sent_bytes != len(raw):
                     record["body_sent_bytes"] = self.body_sent_bytes
+            closed = self.server.closed.get(record["session_pool_key"])
+            if closed is not None:
+                # Asked before readiness: an unready seat answers 503, and a pool
+                # takes a 503 as leave to run the conversation on another account.
+                raise SessionClosed(closed)
             offered = with_inline_tools(body)
             if offered is not body:
                 # Tools the caller offers or withdraws inside the conversation.
@@ -849,7 +879,8 @@ class NativeHandler(RelayHandler):
                     and self.serve_replay(body, record, code, started)):
                 return
             error_details = (dict(exc.details)
-                             if isinstance(exc, (NativeRateLimit, NativeProviderError, QuotaClosed)) else None)
+                             if isinstance(exc, (NativeRateLimit, NativeProviderError, QuotaClosed,
+                                                 ProviderRefusal, SessionClosed)) else None)
             if error_details:
                 record["upstream_error"] = error_details
             if code == "unsupported_thinking_configuration" and isinstance(body, dict):
@@ -878,7 +909,19 @@ class NativeHandler(RelayHandler):
             if code == "native_request_consumed_no_replay":
                 error_details = {"no_replay": True}
                 record["no_replay"] = True
-            if not committed and consumed:
+            refused = None if committed else provider_refusal(exc)
+            if isinstance(exc, SessionClosed):
+                record["session_closed"] = True
+            if refused is not None:
+                # The provider declined this conversation outright: nothing ran and
+                # nothing was counted. Say exactly that, and close the conversation
+                # here. A 400, so that no pool runs it on another account by itself;
+                # the caller in front reads `session_closed` and stops it everywhere.
+                status, code = 400, SESSION_CLOSED
+                error_details = self.server.closed.close(record.get("session_pool_key"), refused)
+                record["upstream_error"] = error_details
+                record["session_closed"] = True
+            elif not committed and consumed:
                 # A 5xx can make an upstream pool redispatch this paid turn.
                 # An inadmissible turn must not be retried by a pool or SDK.
                 upstream_status = consumed_gateway_status(consumed)

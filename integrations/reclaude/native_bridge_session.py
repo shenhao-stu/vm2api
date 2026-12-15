@@ -26,6 +26,7 @@ from native_history import (HistoryError, active_efforts, answer_message, import
                             trailing_system_text, transcript_path, validate_system_messages,
                             without_foreign_thinking, write_transcript)
 import native_history_boundary as boundary
+from native_closed_sessions import CODE as SESSION_CLOSED, details as closed_details, refusal_confirmed, refusal_reason
 
 
 STRUCTURED_RESPONSE_LIMIT = 16 * 1024 * 1024
@@ -78,6 +79,14 @@ class NativeProviderError(ContractError):
     def __init__(self, status):
         super().__init__('native_provider_error_no_replay')
         self.details = {'upstream_type': 'api_error', 'upstream_status': status, 'no_replay': True}
+
+
+class ProviderRefusal(ContractError):
+    """The provider answered this turn with a 403. Nothing ran; the conversation is closed."""
+
+    def __init__(self, reason):
+        super().__init__(SESSION_CLOSED)
+        self.details = closed_details(reason)
 
 
 class NativeRateLimit(ContractError):
@@ -1726,6 +1735,7 @@ class Session:
         rate_limit_info = None
         rate_limit_error = None
         api_error = None
+        refusal = None
         try:
             with self.process.stdout as stream, (
                 self.directory / "stdout.private.jsonl"
@@ -1761,6 +1771,7 @@ class Session:
                             # The CLI reports this before the real usage delta and
                             # result. Drain that terminal instead of killing it early.
                             api_error = error
+                            refusal = refusal_reason(event)
                     elif event.get("type") == "assistant" and event.get("uuid"):
                         with self.assistant_ready:
                             self.last_native_message_id = event["message"]["id"]
@@ -1778,8 +1789,10 @@ class Session:
                             self.events.put(rate_limit_error)
                             rate_limit_error = None
                         elif api_error is not None:
-                            self.events.put(api_error)
-                            api_error = None
+                            # A 403 that the result repeats is the provider refusing outright.
+                            self.events.put(ProviderRefusal(refusal)
+                                            if refusal and refusal_confirmed(event) else api_error)
+                            api_error = refusal = None
                         elif event.get("is_error"):
                             self.events.put(ContractError("native_cli_error"))
                         # Keep native stream input open for the next genuine user turn.
@@ -2056,7 +2069,7 @@ class Session:
                         self.close()
                         if isinstance(event, NativeRateLimit) and self.guard_denied_retry(event):
                             raise ContractError('native_dispatch_retry_denied_no_replay')
-                        if isinstance(event, (NativeRateLimit, NativeProviderError)):
+                        if isinstance(event, (NativeRateLimit, NativeProviderError, ProviderRefusal)):
                             raise event
                         if isinstance(event, ContractError) and str(event) == 'native_api_error':
                             raise ContractError('native_upstream_error_no_replay')

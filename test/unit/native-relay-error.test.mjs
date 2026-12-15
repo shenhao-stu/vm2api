@@ -152,3 +152,50 @@ test('a quota refusal without the full unbilled contract keeps its old shape', (
   assert.equal(consumed.details.no_replay, true)
   assert.equal(consumed.details.unbilled, undefined)
 })
+
+test('a conversation the provider refused outright passes with fixed details only', () => {
+  const msg =
+    'upstream_refused_session_closed：官方明确拒绝了这个会话的请求，没有生成内容。该会话已停用，不会改由其他账号执行。请开启新会话（Claude Code 用 /new 或 /clear）。'
+  const out = safeNativeRelayError(
+    400,
+    {
+      code: 'upstream_refused_session_closed',
+      message: msg,
+      details: {
+        session_closed: true,
+        upstream_status: 403,
+        upstream_type: 'verification_required',
+        portal: 'https://example.invalid/verify?org=must-not-leak',
+      },
+    },
+    'claude-opus-5-5',
+  )
+  assert.deepEqual(out, {
+    type: 'api_error',
+    code: 'upstream_refused_session_closed',
+    message: msg,
+    details: { session_closed: true, upstream_status: 403, upstream_type: 'verification_required' },
+  })
+})
+
+test('a closed conversation keeps its marker when the worker sent no usable reason or message', () => {
+  for (const details of [undefined, {}, { upstream_type: 'Not A Code' }, { upstream_type: 7, session_closed: false }]) {
+    const out = safeNativeRelayError(
+      400,
+      { code: 'upstream_refused_session_closed', message: 'provider text that must not pass', details },
+      'claude-opus-5-5',
+    )
+    assert.deepEqual(out, {
+      type: 'api_error',
+      code: 'upstream_refused_session_closed',
+      message: 'upstream_refused_session_closed',
+      details: { session_closed: true, upstream_status: 403, upstream_type: 'forbidden' },
+    })
+  }
+})
+
+test('the closed-conversation code is a 400 only', () => {
+  for (const status of [403, 429, 500, 502, 503]) {
+    assert.equal(safeNativeRelayError(status, { code: 'upstream_refused_session_closed' }, 'claude-opus-5-5'), null)
+  }
+})
