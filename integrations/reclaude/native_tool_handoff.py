@@ -34,6 +34,25 @@ def given_results(message, signature):
         for block in message['content'] if block['type'] == 'tool_result')
 
 
+def accompanying_words(messages, signature):
+    """What the caller says along with a turn's tool results, as one digest.
+
+    The turn's other blocks that carry something, and the system text after it.
+    A client that sends a turn again without having composed anything sends
+    these the same; one that interrupts an answer and types on, or is given new
+    context, does not. `messages` is in the bridge's normalized shape and may
+    start anywhere before the turn.
+    """
+    index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]['role'] != 'system'), None)
+    if index is None:
+        return signature([[], []])
+    said = [block for block in messages[index]['content']
+            if block['type'] != 'tool_result' and (block['type'] != 'text' or block['text'].strip())]
+    context = [block['text'] for message in messages[index + 1:] for block in message['content']
+               if block['type'] == 'text' and block['text'].strip()]
+    return signature([said, context])
+
+
 def prove_handoff(channel, messages, request_sha):
     """Called after whole caller tool-graph validation, within the trusted scope."""
     if (channel.status != 'awaiting_tools' or not channel.paid_input

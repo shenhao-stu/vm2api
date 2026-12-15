@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import hashlib
 
 from native_paid_sibling import CompletedBoundary, PaidSibling, proven_user_extension
-from native_tool_handoff import ToolHandoff, given_results, prove_handoff
+from native_tool_handoff import ToolHandoff, accompanying_words, given_results, prove_handoff
 
 # A turn the provider refused is a completed turn: its answer was delivered, it stays
 # consumed, and the caller may go on with another turn (an edited message, or the next
@@ -79,6 +79,12 @@ class Snapshot:
     # (a subagent forked at the call, then the parent's own continuation); the
     # same answer is the same turn in whatever shape it is sent.
     taken_results: frozenset[frozenset[tuple[str, str]]] = frozenset()
+    # What the caller said along with such results (its other blocks in that turn
+    # and the system text after it), per claim that recorded it, and the results
+    # of claims from before it was recorded. A caller that interrupts an answer
+    # and types on sends the same results with new words: a turn it composed.
+    taken_turns: frozenset[tuple[frozenset[tuple[str, str]], str]] = frozenset()
+    taken_unworded: frozenset[frozenset[tuple[str, str]]] = frozenset()
     branchable_tools: frozenset[str] = frozenset()
     # Calls issued so far by answers that busy channels are still writing. Results
     # for them are a branch at such an answer (a subagent started while its parent
@@ -137,6 +143,10 @@ def consistent_snapshot(snapshot, native):
                    or any(type(pair) is not tuple or len(pair) != 2 or not isinstance(pair[0], str)
                           or not pair[0] or not digest(pair[1]) for pair in given)
                    for given in snapshot.taken_results)
+            or type(snapshot.taken_turns) is not frozenset or type(snapshot.taken_unworded) is not frozenset
+            or any(type(turn) is not tuple or len(turn) != 2 or turn[0] not in snapshot.taken_results
+                   or not digest(turn[1]) for turn in snapshot.taken_turns)
+            or not snapshot.taken_unworded <= snapshot.taken_results
             or type(snapshot.branchable_tools) is not frozenset
             or not snapshot.branchable_tools <= snapshot.issued_tool_ids
             or type(snapshot.streaming_tools) is not frozenset
@@ -333,19 +343,33 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
             return reject('request_already_consumed', 'empty_text_normalized_claim')
     given = given_results(final_user, native.signature)
 
+    def taken():
+        """Whether a claimed turn gave these very results and said the very same with them.
+
+        The same results alone are the same turn for a claim that recorded no
+        words, as they were before words were recorded.
+        """
+        if given not in snapshot.taken_results:
+            return False
+        said = {words for results, words in snapshot.taken_turns if results == given}
+        return (given in snapshot.taken_unworded or not said
+                or accompanying_words(messages, native.signature) in said)
+
     def other_results():
         """A turn that answers issued tool calls differently from every turn already claimed.
 
         The calls' own channel cannot take it: another turn has their results, or
         this one continues from a selection of the calls. A subagent forked at a
         call gives it a placeholder and its own task, and the parent later gives
-        the same call its real result; both are turns the caller composed. The
-        same results in another shape are the turn that already ran, and stay
-        refused. The turn runs in a channel of its own, from the caller's history.
+        the same call its real result; both are turns the caller composed. So is
+        one that gives the same results and says something else with them. The
+        same results with the same words in another shape are the turn that
+        already ran, and stay refused. The turn runs in a channel of its own,
+        from the caller's history.
         """
         if not (allow_history_import and final_results
                 and final_results <= snapshot.branchable_tools
-                and given not in snapshot.taken_results):
+                and not taken()):
             return None
         key = native.signature(['native-other-tool-results-v1', scope, request_sha])
         # A channel prepared for this very request that never dispatched is used again.
@@ -494,7 +518,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
         handoff = prove_handoff(selected, messages, request_sha) if allow_history_import else None
         if not handoff:
             return other_results() or reject(str(error), 'pending_tool_boundary_unverified')
-        if given in snapshot.taken_results:
+        if taken():
             return reject('request_already_consumed', 'tool_results_already_taken')
         if snapshot.memory_pressure:
             return reject('native_memory_pressure')
@@ -508,7 +532,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
     if (not tail or tail[0]['role'] != 'user' or len(ids) != len(set(ids))
             or set(ids) != selected.pending_ids):
         return reject('native_session_incomplete_no_replay')
-    if given in snapshot.taken_results:
+    if taken():
         # These very results already ran as a branch, in another shape of this history.
         return reject('request_already_consumed', 'tool_results_already_taken')
     if snapshot.memory_pressure:

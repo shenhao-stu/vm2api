@@ -14,7 +14,7 @@ from native_history_boundary import BoundaryError, control_record, pending_recor
 from native_paid_sibling import CompletedBoundary, PaidSibling
 from native_channel_policy import Channel, Identity, Snapshot, request_identity
 from native_quota_rejection import rejected_request, retired_request
-from native_tool_handoff import ToolHandoff, given_results
+from native_tool_handoff import ToolHandoff, accompanying_words, given_results
 from native_terminal_error import terminal_failure, unbilled_gateway_failure
 
 
@@ -243,6 +243,8 @@ class ChannelStore:
         # Tool results every claim was given, the calls each completed turn issued
         # with its dispatch time, and the newest claim that recorded no results.
         taken_results, issued_at, unwitnessed = set(), {}, 0
+        # The same results with what each such claim recorded the caller said along with them.
+        taken_words = set()
         # Calls that answers still being written have issued so far.
         streaming = set()
         for key, raw_identity in document['channels'].items():
@@ -337,8 +339,13 @@ class ChannelStore:
                            or len(digest) != 64 or set(digest) - set('0123456789abcdef')
                            for tool, digest in given.items()):
                         raise native.ContractError('native_channel_evidence_unknown')
+                    words = claim.get('tool_turn_words')
+                    if words is not None and (not isinstance(words, str) or len(words) != 64
+                                              or set(words) - set('0123456789abcdef')):
+                        raise native.ContractError('native_channel_evidence_unknown')
                     if given:
                         taken_results.add((request, frozenset(given.items())))
+                        taken_words.add((request, frozenset(given.items()), words))
                 else:
                     # A claim from before results were recorded: nothing it may have
                     # been given is known, so no later call can be told apart from it.
@@ -472,6 +479,10 @@ class ChannelStore:
                         unbilled_retries=frozenset(pair for pair in unbilled_retries if pair[0] not in consumed),
                         # A request that may run again (refused unbilled) has taken nothing.
                         taken_results=frozenset(given for request, given in taken_results if request in consumed),
+                        taken_turns=frozenset((given, words) for request, given, words in taken_words
+                                              if request in consumed and words),
+                        taken_unworded=frozenset(given for request, given, words in taken_words
+                                                 if request in consumed and not words),
                         branchable_tools=frozenset(tool for tool, at_ms in issued_at.items()
                                                    if at_ms > unwitnessed and tool in issued_tools),
                         streaming_tools=frozenset(streaming))
@@ -613,6 +624,12 @@ class ChannelStore:
                       if m.get('role') != 'system'), None)
         claim['tool_results'] = (dict(sorted(given_results(native.message_shape(final), native.signature)))
                                  if final is not None and final.get('role') == 'user' else {})
+        if claim['tool_results']:
+            # What the caller said along with them; see Snapshot.taken_turns.
+            history = session.history
+            start = max(i for i, m in enumerate(history) if m is final)
+            claim['tool_turn_words'] = accompanying_words(
+                [native.message_shape(m) for m in history[start:]], native.signature)
         adoption = session.directory / 'history-adoptions' / (request_sha + '.json')
         if adoption.exists():
             value = read_json(adoption)

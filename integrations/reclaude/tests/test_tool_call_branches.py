@@ -118,8 +118,12 @@ class Branches(unittest.TestCase):
                 self.dispatched(child, body, 'fork ' + own + ' done')
             # The very same request is the turn that already ran.
             self.refused(body, 'request_already_consumed')
-            # So is the same placeholder under other words: results alone decide.
-            self.refused(self.fork([call(own)], own, 'another wording: '), 'history_prefix_mismatch')
+            # The same placeholder with another task is another turn the caller composed.
+            reworded = self.fork([call(own)], own, 'another wording: ')
+            with self.pool.lease('tenant-a', reworded) as other:
+                self.assertNotIn(other.directory, {parent.directory, channels[own]})
+                self.dispatched(other, reworded, 'reworded fork ' + own + ' done')
+            self.refused(reworded, 'request_already_consumed')
         self.assertEqual(len(set(channels.values()) | {parent.directory}), 3)
         # The parent's calls were never taken from it.
         real = {**self.body, 'messages': history + [user([result(c) for c in ('a1', 'a2', 'a3')])]}
@@ -207,12 +211,19 @@ class Branches(unittest.TestCase):
         with self.pool.lease('tenant-a', real) as continued:
             self.assertIs(continued, parent)
             self.dispatched(continued, real, 'parent done')
-        # Had a branch already run exactly these two results, the channel would refuse them.
-        again = self.parent_turn_in_new_session(['b1'])
+        # Had a branch already run exactly this result with these words, the channel would refuse them.
+        again, plain = self.parent_turn_in_new_session(['b1'])
         self.refused(again, 'request_already_consumed')
+        # The result alone says something else than the branch did: the channel's own turn.
+        with self.pool.lease('tenant-a', plain) as continued:
+            self.dispatched(continued, plain, 'parent done')
+        self.refused(plain, 'request_already_consumed')
 
     def parent_turn_in_new_session(self, calls):
-        """One call; a branch runs its real result first; returns the channel's own identical continuation."""
+        """One call; a branch runs its real result with a note first.
+
+        Returns the channel's own continuation with the same note, and without it.
+        """
         body = {**self.body, 'metadata': {'user_id': str(uuid.uuid4())}}
         answer = [text('one call'), call(calls[0])]
         with self.pool.lease('tenant-a', body) as parent:
@@ -223,7 +234,8 @@ class Branches(unittest.TestCase):
             assistant([call(calls[0])]), user([result(calls[0]), text('and a note')])]}
         with self.pool.lease('tenant-a', branch) as session:
             self.dispatched(session, branch, 'ran once')
-        return {**body, 'messages': history + [user([result(calls[0])])]}
+        return ({**body, 'messages': history + [user([result(calls[0]), text('and a note')])]},
+                {**body, 'messages': history + [user([result(calls[0])])]})
 
     def test_results_given_before_they_were_recorded_keep_the_old_refusal(self):
         parent, history, answer = self.parent_turn(['a1'], before=[text('one subagent')])

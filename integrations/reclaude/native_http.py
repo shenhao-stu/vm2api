@@ -215,6 +215,33 @@ def collect(observation, event):
         observation.event(event)
 
 
+def final_turn_shape(body):
+    """The kinds and sizes of a request's last turn; never what it says.
+
+    For a request refused as already consumed: whether the caller added text to
+    results it had sent before, or was given new system text, shows in the
+    blocks' kinds and lengths.
+    """
+    def kind(block):
+        name = block.get("type") if isinstance(block, dict) else None
+        name = name if isinstance(name, str) and re.fullmatch(r"[a-z_]{1,24}", name) else "other"
+        text = block.get("text") if name == "text" else None
+        return name + ":" + str(len(text)) if isinstance(text, str) else name
+
+    def blocks(message):
+        content = message.get("content")
+        return [kind(b) for b in content[:16]] if isinstance(content, list) else (
+            ["text:" + str(len(content))] if isinstance(content, str) else ["other"])
+
+    messages = [m for m in body.get("messages", []) if isinstance(m, dict)] if isinstance(
+        body.get("messages"), list) else []
+    last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") != "system"), None)
+    if last is None:
+        return None
+    return {"role": str(messages[last].get("role"))[:9], "blocks": blocks(messages[last]),
+            "system_after": [blocks(m) for m in messages[last + 1:][:4]]}
+
+
 def safe_thinking_summary(thinking):
     """Bounded diagnostic enums only; never retain arbitrary caller values or keys."""
     if not isinstance(thinking, dict):
@@ -789,6 +816,8 @@ class NativeHandler(RelayHandler):
                 record["upstream_error"] = error_details
             if code == "unsupported_thinking_configuration" and isinstance(body, dict):
                 record["thinking"] = safe_thinking_summary(body.get("thinking"))
+            if code == "request_already_consumed" and isinstance(body, dict):
+                record["final_turn"] = final_turn_shape(body)
             if code == "unsupported_request_parameter" and isinstance(body, dict):
                 # Field names only, never values. A name this relay does not know is
                 # kept when it has the shape of an API field name, so that a client's
