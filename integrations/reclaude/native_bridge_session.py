@@ -550,6 +550,26 @@ def initial_system(body):
     return "\n".join(block["text"] for block in systems)
 
 
+def stored_system(directory):
+    """The system prompt a session directory was started with, as the caller sent it.
+
+    Read as text, a CRLF comes back as LF, and a prompt written on Windows never
+    equals itself: the first turn of every such conversation was refused as
+    session_configuration_changed (2026-12-14 and 15).
+    """
+    with (directory / "system.txt").open(newline="") as stream:
+        return stream.read()
+
+
+def system_signatures(text):
+    """The digests a prepared checkpoint may hold for this system prompt.
+
+    Checkpoints written before 2026-12-15 hold the digest of the prompt as it was
+    read back then, with CRLF and CR as LF.
+    """
+    return {signature(text), signature(text.replace("\r\n", "\n").replace("\r", "\n"))}
+
+
 def tool_schema(tools):
     if not isinstance(tools, list):
         raise ContractError("invalid_tools")
@@ -943,7 +963,7 @@ class Session:
         if state["status"] == "prepared":
             if (
                 not matching
-                or state.get("system_sha256") != signature(initial_system(body))
+                or state.get("system_sha256") not in system_signatures(initial_system(body))
                 or list((self.directory / "dispatch").glob("*.consumed.json"))
             ):
                 raise ContractError("native_session_incomplete_no_replay")
@@ -1005,7 +1025,7 @@ class Session:
             state.update({
                 "configuration": self.body_signature,
                 "fixed_configuration": self.fixed_signature,
-                "system_sha256": signature((self.directory / "system.txt").read_text()),
+                "system_sha256": signature(stored_system(self.directory)),
             })
         elif status in {"idle", "awaiting_tools"}:
             assistant_uuid = self.resume_point(message_id)
@@ -1090,7 +1110,8 @@ class Session:
 
     def write_system(self, body):
         temp = self.directory / "system.tmp"
-        temp.write_text(initial_system(body))
+        with temp.open("w", newline="") as stream:
+            stream.write(initial_system(body))
         os.replace(temp, self.directory / "system.txt")
 
     def validate_configuration(self, body):
@@ -1098,7 +1119,7 @@ class Session:
         fixed = {**fixed_configuration(body), "tools": self.tools}
         if signature(fixed) != self.fixed_signature or (
             not self.history
-            and initial_system(body) != (self.directory / "system.txt").read_text()
+            and initial_system(body) != stored_system(self.directory)
         ):
             raise RequestRejected("session_configuration_changed")
         return signature(configuration(body)) != self.body_signature
