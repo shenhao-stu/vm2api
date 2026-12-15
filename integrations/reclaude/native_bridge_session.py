@@ -201,26 +201,47 @@ def native_cache_ttl(body):
     return next(iter(ttls), '1h')
 
 
+# The request fields this relay can carry out through the native CLI.
+REQUEST_FIELDS = frozenset({
+    "model",
+    "messages",
+    "system",
+    "tools",
+    "metadata",
+    "max_tokens",
+    "stream",
+    "thinking",
+    "output_config",
+    "context_management",
+    "tool_choice",
+    "temperature",
+    "cache_control",
+    "stop_sequences",
+    "fallbacks",
+})
+
+
+def unknown_field_message(body):
+    """The refusal of request fields this relay cannot carry out, in the API's words.
+
+    Claude Code's auto mode sends `safeguards` to have the server check actions,
+    and gives that up for its own check as soon as a refusal names the field.
+    This relay answered with a code that named nothing, and the client sent the
+    whole request three times more before it left the field out: 22
+    conversations in two days, half of them more than 22 seconds late
+    (2026-12-15). Only a name with the shape of an API field name is repeated
+    to the caller.
+    """
+    if not isinstance(body, dict):
+        return None
+    names = sorted(key for key in body if isinstance(key, str) and key not in REQUEST_FIELDS
+                   and re.fullmatch(r"[a-z][a-z0-9_]{0,39}", key))[:8]
+    return "; ".join(name + ": Extra inputs are not permitted" for name in names) or None
+
+
 def native_options(body):
     """Accept only the tested native CLI contract; never silently ignore controls."""
-    fields = {
-        "model",
-        "messages",
-        "system",
-        "tools",
-        "metadata",
-        "max_tokens",
-        "stream",
-        "thinking",
-        "output_config",
-        "context_management",
-        "tool_choice",
-        "temperature",
-        "cache_control",
-        "stop_sequences",
-        "fallbacks",
-    }
-    if not isinstance(body, dict) or set(body) - fields:
+    if not isinstance(body, dict) or set(body) - REQUEST_FIELDS:
         raise ContractError("unsupported_request_parameter")
     # The caller allows the provider to answer with another model when the
     # requested one cannot (claude-cli 2.1.345 sends this on its main loop).

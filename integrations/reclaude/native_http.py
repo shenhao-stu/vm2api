@@ -23,7 +23,7 @@ from native_bridge_session import ContractError, NativeProviderError, NativeRate
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, memory_pressure, session_key
 from native_health import NativeHealth, validate_official
-from native_bridge_session import history_shape, signature
+from native_bridge_session import history_shape, signature, unknown_field_message
 from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
 from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
 from native_terminal_error import unbilled_gateway_failure
@@ -833,7 +833,8 @@ class NativeHandler(RelayHandler):
             record.update({"error": code, "status": 499 if disconnected else status})
             if not committed:
                 try:
-                    self.send_error_json(status, code, error_details)
+                    self.send_error_json(status, code, error_details, message=(
+                        unknown_field_message(body) if code == "unsupported_request_parameter" else None))
                 except OSError:
                     record["status"] = 499
             elif not disconnected and not record["complete"]:

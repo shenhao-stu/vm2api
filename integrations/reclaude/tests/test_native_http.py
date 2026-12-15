@@ -407,6 +407,39 @@ class NativeHTTPTests(unittest.TestCase):
         self.assertNotIn('private name', json.dumps(row))
         self.assertFalse(self.created)
 
+    def test_a_refused_field_is_named_to_the_caller_in_the_apis_words(self):
+        # Claude Code leaves `safeguards` out as soon as a refusal names it. Told only
+        # the code, it sent the request three times more (2026-12-15).
+        status, raw = self.request(self.body(safeguards=[{
+            'type': 'dangerous_tool_use', 'classifier_context': {'PRIVATE_KEY': 'PRIVATE_VALUE'}}]))
+        error = json.loads(raw)['error']
+        self.assertEqual(status, 400)
+        self.assertEqual(error['code'], 'unsupported_request_parameter')
+        self.assertEqual(error['message'], 'safeguards: Extra inputs are not permitted')
+        self.assertNotIn(b'PRIVATE', raw)
+        self.assertEqual(self.audit()[0]['unknown_parameters'], ['safeguards'])
+        self.assertEqual(self.audit()[0]['attempts'], 0)
+        self.assertFalse(self.created)
+
+    def test_every_refused_field_is_named_and_no_other_name_is_repeated(self):
+        status, raw = self.request(self.body(
+            service_tier='PRIVATE_VALUE', safeguards=[], PRIVATE_NAME=1, **{'private name': 2, 'x' * 41: 3}))
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw)['error']['message'],
+                         'safeguards: Extra inputs are not permitted; service_tier: Extra inputs are not permitted')
+        self.assertNotIn(b'PRIVATE', raw)
+        self.assertNotIn(b'private name', raw)
+        self.assertNotIn(b'xxxx', raw)
+
+    def test_a_refusal_with_no_field_to_name_keeps_its_code_as_the_message(self):
+        for changes in ({'PRIVATE_NAME': 1}, {'temperature': 0.5}, {'model': 'unknown'}):
+            status, raw = self.request(self.body(**changes))
+            error = json.loads(raw)['error']
+            self.assertEqual(status, 400, changes)
+            self.assertEqual(error['message'], error['code'], changes)
+            self.assertNotIn(b'PRIVATE', raw)
+        self.assertFalse(self.created)
+
     def test_unsupported_thinking_audit_contains_only_safe_shape_enums(self):
         secret_values = ['PRIVATE_MODE', 'PRIVATE_DISPLAY', 'PRIVATE_KEY',
                          'PRIVATE_VALUE', 'PRIVATE_BUDGET', 'PRIVATE_BODY']

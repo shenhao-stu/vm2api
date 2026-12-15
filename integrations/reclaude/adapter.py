@@ -618,7 +618,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             finally:
                 self.server.inference.release()
 
-    def send_error_json(self, status, code, details=None):
+    def send_error_json(self, status, code, details=None, message=None):
         if (code == "native_request_consumed_no_replay" and isinstance(details, dict)
                 and details.get("upstream_type") == "rate_limit_error"):
             guidance = (
@@ -627,7 +627,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             )
         else:
             guidance = GUIDANCE.get(code) or (NO_REPLAY_GUIDANCE if code.endswith("_no_replay") else None)
-        error = {"type": "api_error", "code": code, "message": code + "：" + guidance if guidance else code}
+        error = {"type": "api_error", "code": code,
+                 "message": message or (code + "：" + guidance if guidance else code)}
         if details:
             error["details"] = details
         self.send_json(status, {"type": "error", "error": error})
