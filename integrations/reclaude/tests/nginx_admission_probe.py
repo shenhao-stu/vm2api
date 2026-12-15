@@ -16,6 +16,7 @@ CONFIG = pathlib.Path(__file__).resolve().parents[1] / 'nginx'
 MAP = (CONFIG / 'admission-http.conf').read_text()
 LOCATION = (CONFIG / 'admission-location.conf').read_text()
 CAPACITY = (CONFIG / 'capacity-server.conf').read_text()
+RATE = (CONFIG / 'rate-location.conf').read_text()
 
 def run_probe():
     checks = {}
@@ -74,6 +75,11 @@ http {{
         }}
 """
         cfg += f"""
+        location = /reclaude/v1/native-rate/v1/messages {{
+            {LOCATION}
+            {RATE}
+            proxy_pass http://127.0.0.1:{server.server_port};
+        }}
         {CAPACITY}
         location ^~ /reclaude/ {{ return 404; }}
         location /v1/ {{
@@ -155,46 +161,76 @@ http {{
                         break
                 except OSError:
                     time.sleep(0.03)
+            def all_admitted(*lengths, **more):
+                return all(admitted(start(length, **more)[1]) for length in lengths)
+
+            # Two of the largest class, whatever address the caller claims.
             a, response = start(8596819)
-            checks['8_20_mib_admitted'] = admitted(response)
+            checks['8_mb_admitted'] = admitted(response)
             a.sendall(b'x')
-            _, response = start(8596853, extra='X-Real-IP: 1.1.1.1\r\n')
-            checks['second_large_admitted'] = admitted(response)
-            _, response = start(8596853, extra='X-Real-IP: 2.2.2.2\r\n')
-            checks['third_large_rejected_despite_spoof'] = rejected(response)
+            _, response = start(8000000, extra='X-Real-IP: 1.1.1.1\r\n')
+            checks['second_of_8_mb_admitted'] = admitted(response)
+            _, response = start(10000000, extra='X-Real-IP: 2.2.2.2\r\n')
+            checks['third_of_8_mb_rejected_despite_spoof'] = rejected(response)
             assert response.split('\r\n\r\n', 1)[1].startswith('{'), repr(response)
             body = json.loads(response.split('\r\n\r\n', 1)[1])
             checks['structured_capacity_429'] = body['error']['code'] == 'native_ingress_busy' and '\r\nRetry-After: 1\r\n' in response
-            checks['eight_small_with_two_large'] = all(admitted(start(999999)[1]) for _ in range(8))
+            # A body counts in every smaller class too: those two leave room for two of 4 MB, ...
+            checks['two_of_4_mb_beside_them'] = all_admitted(4000000, 7999999)
+            checks['fifth_of_4_mb_rejected'] = rejected(start(4000000)[1])
+            # ... four more of 2 MB, ...
+            checks['four_of_2_mb_beside_them'] = all_admitted(2000000, 3999999, 2500000, 3000000)
+            checks['ninth_of_2_mb_rejected'] = rejected(start(2000000)[1])
+            # ... twelve more of 1 MB, ...
+            checks['twelve_of_1_mb_beside_them'] = all_admitted(1000000, 1999999, *[1500000] * 10)
+            checks['twenty_first_of_1_mb_rejected'] = rejected(start(1000000)[1])
+            # ... and four small ones, which fill the Relay: twenty-four from one address.
+            checks['four_small_fill_the_relay'] = all_admitted(999999, 2, 2, 2)
             _, response = start(2, extra='X-Real-IP: 2.2.2.2\r\n')
-            checks['eleventh_rejected'] = rejected(response)
+            checks['twenty_fifth_rejected'] = rejected(response)
             _, response = start(2, '/reclaude/v1/messages?different')
             checks['query_does_not_split_budget'] = rejected(response)
             _, response = start(2, '/reclaude/v1/%6dessages')
             checks['encoded_uri_does_not_split_budget'] = rejected(response)
             _, response = start(8596819, '/reclaude/v1/native-3805/v1/messages')
             checks['other_relay_independent_budget'] = admitted(response)
+            # A full Relay takes nothing from the per-address budget of the other routes.
             _, response = start(128 * 1024 * 1024, '/v1/messages')
-            checks['pro_limit_unchanged_in_fixture'] = admitted(response)
+            checks['other_routes_keep_their_own_budget'] = admitted(response)
             checks['rejected_not_forwarded'] = not calls
             release()
-            _, response = start(None)
-            checks['unknown_length_budgeted'] = admitted(response)
-            _, response = start(1000000)
-            checks['unknown_and_one_large_admitted'] = admitted(response)
-            checks['unknown_consumes_one_large_seat'] = rejected(start(1000000)[1])
+            checks['unknown_length_admitted'] = admitted(start(None)[1])
+            checks['unknown_and_one_of_8_mb_admitted'] = admitted(start(8000000)[1])
+            checks['unknown_counts_as_the_largest'] = rejected(start(8000000)[1])
+            checks['smaller_classes_still_open'] = admitted(start(7999999)[1])
             release()
-            _, response = start(1000000, method='GET')
-            checks['large_get_counted'] = admitted(response)
-            _, response = start(1000000)
-            checks['one_other_large_admitted'] = admitted(response)
-            checks['large_get_cannot_bypass'] = rejected(start(1000000)[1])
+            checks['get_with_body_counted'] = admitted(start(8000000, method='GET')[1])
+            checks['one_other_of_8_mb_admitted'] = admitted(start(8000000)[1])
+            checks['get_cannot_bypass'] = rejected(start(8000000)[1])
             release()
-            _, response = start(16 * 1024 * 1024)
-            checks['16_mib_admitted'] = admitted(response)
+            # Where one class ends and the next begins.
+            checks['just_under_8_mb_is_of_4_mb'] = all_admitted(*[7999999] * 4) and rejected(start(7999999)[1])
+            release()
+            checks['just_under_4_mb_is_of_2_mb'] = all_admitted(*[3999999] * 8) and rejected(start(3999999)[1])
+            release()
+            checks['just_under_2_mb_is_of_1_mb'] = all_admitted(*[1999999] * 20) and rejected(start(1999999)[1])
+            release()
+            checks['just_under_1_mb_is_small'] = all_admitted(*[999999] * 24) and rejected(start(999999)[1])
+            release()
+            checks['eight_digits_are_the_largest'] = all_admitted(10000000, 16 * 1024 * 1024) and rejected(start(12345678)[1])
+            release()
             _, response = start(16 * 1024 * 1024 + 1)
             checks['16_mib_plus_byte_413'] = response.startswith('HTTP/1.1 413 ')
             release()
+            # A Relay's own request rate: a burst passes, what follows at once does not, another Relay is untouched.
+            burst = [complete('/reclaude/v1/native-rate/v1/messages') for _ in range(75)]
+            passed = sum(status == 200 for status, _, _ in burst)
+            limited = [(status, headers, body) for status, headers, body in burst if status != 200]
+            checks['burst_of_fifty_passes'] = 51 <= passed <= 62
+            checks['beyond_the_burst_is_a_structured_429'] = bool(limited) and all(
+                status == 429 and headers.get('Retry-After') == '1' and json.loads(body)['error']['code'] == 'native_ingress_busy'
+                for status, headers, body in limited)
+            checks['rate_is_each_relays_own'] = complete('/reclaude/v1/messages')[0] == 200
             status, headers, body = complete('/reclaude/v1/messages?quota')
             checks['upstream_quota_unchanged'] = status == 429 and headers.get('Retry-After') == '3600' and (body == b'upstream quota')
             checks['unknown_relay_path_404'] = complete('/reclaude/v1/messages/')[0] == 404
