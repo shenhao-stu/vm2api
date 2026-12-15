@@ -11,6 +11,13 @@ import hashlib
 from native_paid_sibling import CompletedBoundary, PaidSibling, proven_user_extension
 from native_tool_handoff import ToolHandoff, given_results, prove_handoff
 
+# A turn the provider refused is a completed turn: its answer was delivered, it stays
+# consumed, and the caller may go on with another turn (an edited message, or the next
+# one), which runs in a channel of its own from the caller's history. A session whose
+# turns keep being refused is held from this many on: a caller caught in a loop would
+# otherwise have each attempt judged by the provider.
+REFUSALS_HELD = 3
+
 # The most CLIs one relay may keep. Each is a process of a quarter of a gigabyte:
 # what a relay is given is set where it is started, against the memory it has.
 POOL_CAPACITY_MAX = 64
@@ -249,7 +256,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
     if (any(c.identity.logical_key != scope for c in channels)
             or len({c.key for c in channels}) != len(channels)):
         return reject("session_scope_mismatch")
-    if any(c.status == 'policy_refused' for c in channels):
+    if sum(c.status == 'policy_refused' for c in channels) >= REFUSALS_HELD:
         return reject('upstream_policy_refused_no_replay')
     concurrent = ()
     if snapshot.inflight:
@@ -301,7 +308,8 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
            for c in channels):
         return reject("session_busy")
     retired = tuple(c.key for c in channels
-                    if c.status in {'quota_rejected', 'terminal_error'} or c.key in abandoned)
+                    if c.status in {'quota_rejected', 'terminal_error', 'policy_refused'}
+                    or c.key in abandoned)
     channels = tuple(c for c in channels if c.key not in retired)
     if any(c.status == "failed" for c in channels):
         return reject("native_session_failed_no_replay")

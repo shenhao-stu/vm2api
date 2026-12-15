@@ -1,9 +1,10 @@
-"""A provider refusal is a terminal response, never a resumable assistant turn."""
+"""A provider refusal is a completed turn: delivered once, never dispatched again, and not the end of its session."""
 import unittest
 from unittest.mock import Mock
 
 import test_native_configuration_channels as fixtures
-from native_bridge_session import ContractError
+from native_bridge_session import ContractError, history_shape, signature
+from native_channel_policy import REFUSALS_HELD
 from native_channel_store import read_json, write_json
 
 
@@ -12,15 +13,12 @@ class RefusalTerminalTests(unittest.TestCase):
     tearDown = fixtures.ChannelTests.tearDown
     new_pool = fixtures.ChannelTests.new_pool
 
-    def test_schema_request_preserves_refusal_instead_of_demanding_schema_output(self):
-        self.body['output_config'] = {'format': {'type': 'json_schema', 'schema': {'type': 'object'}}}
-        self.test_empty_refusal_keeps_usage_and_isolates_scope_without_resume_uuid()
-
-    def test_empty_refusal_keeps_usage_and_isolates_scope_without_resume_uuid(self):
-        with self.pool.lease('tenant-a', self.body) as session:
+    def refuse(self, body, tenant='tenant-a'):
+        """Run `body` as a turn the provider refuses; returns its channel's directory."""
+        with self.pool.lease(tenant, body) as session:
             session.prepare = lambda: None
             session.dispatch_process = Mock(poll=lambda: None)
-            (session.directory / 'dispatch').mkdir()
+            (session.directory / 'dispatch').mkdir(exist_ok=True)
             def dispatch(blocks):
                 session.authorize_dispatch()
                 grant = read_json(session.directory / 'dispatch/grant.json')
@@ -36,23 +34,103 @@ class RefusalTerminalTests(unittest.TestCase):
                 {'type': 'message_stop'},
             ]:
                 session.events.put(event)
-            got = list(session.request(self.body))
+            got = list(session.request(body))
             self.assertEqual(got[-1]['type'], 'message_stop')
             self.assertEqual(got[-2]['delta']['stop_reason'], 'refusal')
-            claim = read_json(next((session.directory / 'caller-grants').glob('*.json')))
-            self.assertEqual(claim['state'], 'policy_refused')
-            self.assertEqual(claim['terminal_usage']['cache_creation_input_tokens'], 1302)
+            claims = [read_json(path) for path in (session.directory / 'caller-grants').glob('*.json')]
+            refused = [claim for claim in claims if claim['state'] == 'policy_refused']
+            self.assertEqual(len(refused), 1)
+            self.assertEqual(refused[0]['terminal_usage']['cache_creation_input_tokens'], 1302)
             self.assertIsNone(session.resume_uuid)
             self.assertTrue(session.failed)
-            original = session.directory
-        self.pool.close(); self.pool = self.new_pool()
-        for body in (self.body, {**self.body, 'model': 'sonnet'},
-                     {**self.body, 'messages': [{'role': 'user', 'content': 'Continue'}]}):
-            with self.assertRaisesRegex(ContractError, '^upstream_policy_refused_no_replay$'):
-                with self.pool.lease('tenant-a', body): self.fail('refused scope resumed')
+            return session.directory
+
+    def restart(self):
+        self.pool.close()
+        self.pool = self.new_pool()
+
+    def dispatched(self, directory):
+        return len(list((directory / 'dispatch').glob('*.consumed.json')))
+
+    def asked(self, text):
+        return {**self.body, 'messages': [{'role': 'user', 'content': text}]}
+
+    def test_schema_request_preserves_refusal_instead_of_demanding_schema_output(self):
+        self.body['output_config'] = {'format': {'type': 'json_schema', 'schema': {'type': 'object'}}}
+        self.test_a_refused_turn_keeps_its_usage_and_is_never_dispatched_again()
+
+    def test_a_refused_turn_keeps_its_usage_and_is_never_dispatched_again(self):
+        original = self.refuse(self.body)
+        self.restart()
+        # The same history again, also under another model, is the turn that already ran.
+        for body in (self.body, {**self.body, 'model': 'sonnet'}):
+            with self.assertRaisesRegex(ContractError, '^request_already_consumed$'):
+                with self.pool.lease('tenant-a', body): self.fail('a refused request was leased again')
+        self.assertEqual(self.dispatched(original), 1)
         with self.pool.lease('another-tenant', self.body) as other:
             self.assertNotEqual(other.directory, original)
-        self.assertEqual(len(list((original / 'dispatch').glob('*.consumed.json'))), 1)
+
+    def test_the_caller_goes_on_after_a_refusal_in_a_channel_of_its_own(self):
+        original = self.refuse(self.body)
+        self.restart()
+        refused_text = self.body['messages'][0]['content']
+        # An edited message in place of the refused one, and the next message sent after it.
+        for body in (self.asked('Continue'),
+                     {**self.body, 'messages': [{'role': 'user', 'content': [
+                         {'type': 'text', 'text': refused_text}, {'type': 'text', 'text': 'In other words'}]}]}):
+            with self.pool.lease('tenant-a', body) as session:
+                self.assertNotEqual(session.directory, original)
+                self.assertFalse(session.failed)
+                self.assertFalse((session.directory / 'caller-grants').exists()
+                                 and list((session.directory / 'caller-grants').glob('*.json')))
+        self.assertEqual(self.dispatched(original), 1)
+
+    def test_a_refusal_in_the_middle_of_a_conversation_leaves_the_conversation_usable(self):
+        with self.pool.lease('tenant-a', self.body) as session:
+            history = fixtures.ChannelTests.completed(self, session, self.body)
+            first = session.directory
+        refused = {**self.body, 'messages': history + [{'role': 'user', 'content': 'second question'}]}
+        with self.pool.lease('tenant-a', refused) as session:
+            self.assertEqual(session.directory, first)
+            # What the session does at a refusal terminal, as fixtures' completed() does for an answer.
+            session.caller_request_sha = signature(history_shape(refused['messages']))
+            session.dispatch_process = Mock(poll=lambda: None)
+            session.authorize_dispatch()
+            grant = read_json(session.directory / 'dispatch/grant.json')
+            write_json(session.directory / 'dispatch' / (grant['id'] + '.consumed.json'), grant, exclusive=True)
+            session.dispatch_process = None
+            session.failed = True
+            session.close()
+            session.channel_store.refuse(session, session.caller_request_sha,
+                                         {'input_tokens': 32, 'output_tokens': 0})
+        self.restart()
+        # The caller edits the refused message: its earlier turns come along as its own history.
+        edited = {**self.body, 'messages': history + [{'role': 'user', 'content': 'second question, reworded'}]}
+        with self.pool.lease('tenant-a', edited) as session:
+            self.assertNotEqual(session.directory, first)
+            self.assertFalse(session.failed)
+        for body in (refused, self.body):
+            with self.assertRaisesRegex(ContractError, '^request_already_consumed$'):
+                with self.pool.lease('tenant-a', body): self.fail('a request that already ran was leased again')
+        self.assertEqual(self.dispatched(first), 2)
+
+    def test_a_session_whose_turns_keep_being_refused_is_held(self):
+        directories = []
+        for attempt in range(REFUSALS_HELD):
+            directories.append(self.refuse(self.asked('attempt %d' % attempt)))
+            self.restart()
+        self.assertEqual(len(set(directories)), REFUSALS_HELD)
+        for body in (self.asked('one more'), self.asked('attempt 0'), {**self.asked('one more'), 'model': 'sonnet'}):
+            with self.assertRaisesRegex(ContractError, '^upstream_policy_refused_no_replay$'):
+                with self.pool.lease('tenant-a', body): self.fail('a held session was leased')
+        self.assertEqual([self.dispatched(directory) for directory in directories], [1] * REFUSALS_HELD)
+        # Another tenant, and another session of the same tenant, are not held.
+        with self.pool.lease('another-tenant', self.asked('one more')) as other:
+            self.assertNotIn(other.directory, directories)
+        import uuid
+        elsewhere = {**self.asked('one more'), 'metadata': {'user_id': str(uuid.uuid4())}}
+        with self.pool.lease('tenant-a', elsewhere) as other:
+            self.assertNotIn(other.directory, directories)
 
 
 if __name__ == '__main__': unittest.main()

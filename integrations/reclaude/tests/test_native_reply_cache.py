@@ -173,15 +173,28 @@ class ReplyCacheHTTP(unittest.TestCase):
         self.assertIsNone(self.server.replies.load(scope, request, "claude-fable-5-1"))
         self.assertIsNotNone(self.server.replies.load(scope, request, "claude-sonnet-5-5"))
 
-    def test_refused_or_incomplete_turn_is_not_replayed(self):
+    def test_a_refused_turn_is_replayed_as_the_refusal_it_was_and_an_incomplete_one_is_not_kept(self):
         self.refusal = True
-        self.assertEqual(self.request(self.body())[0], 200)
-        status, raw = self.request(self.body())
-        self.assertEqual(status, 400)
-        self.assertIn(b"request_already_consumed", raw)
+        status, first = self.request(self.body())
+        self.assertEqual((status, json.loads(first)["stop_reason"]), (200, "refusal"))
+        for stream in (False, True):
+            status, raw = self.request(self.body(stream=stream))
+            self.assertEqual(status, 200)
+            if stream:
+                events = self.events(raw)
+                self.assertEqual(events[-1], {"type": "message_stop"})
+                terminal = next(e for e in events if e["type"] == "message_delta")
+                self.assertEqual((terminal["delta"]["stop_reason"], terminal["usage"]), ("refusal", ZERO_USAGE))
+            else:
+                again = json.loads(raw)
+                self.assertEqual((again["stop_reason"], again["content"], again["usage"]), ("refusal", [], ZERO_USAGE))
+                self.assertEqual(again["stop_details"], json.loads(first)["stop_details"])
+        # The provider judged this request once.
+        self.assertEqual(self.dispatches(), 1)
+        self.assertTrue(all(row["replayed"] and row["attempts"] == 0 for row in self.audit(3)[1:]))
         self.identity, self.refusal, self.incomplete = str(uuid.uuid4()), False, True
         self.request(self.body())
-        scope = self.audit(3)[2]["session_pool_key"]
+        scope = self.audit(4)[3]["session_pool_key"]
         self.assertIsNone(self.server.replies.load(
             scope, signature(history_shape(self.body()["messages"])), "claude-sonnet-5-5"))
 
@@ -285,9 +298,11 @@ class ReplyCacheStore(unittest.TestCase):
             self.assertFalse(self.cache.store(scope, request, "m", self.message, []))
             self.assertIsNone(self.cache.load(scope, request, "m"))
         self.assertFalse(self.cache.store(self.scope, "b" * 64, "m", {**self.message, "stop_reason": None}, []))
-        self.assertFalse(self.cache.store(self.scope, "b" * 64, "m", {**self.message, "stop_reason": "refusal"}, []))
         self.assertFalse(self.cache.store(self.scope, "b" * 64, "m", self.message, ["x" * 3000]))
         self.assertEqual(list(Path(self.temp.name).rglob("*.json")), [])
+        # A refusal is a completed answer and is kept like one.
+        self.assertTrue(self.cache.store(self.scope, "b" * 64, "m", {**self.message, "stop_reason": "refusal"}, []))
+        self.assertEqual(self.cache.load(self.scope, "b" * 64, "m")["message"]["stop_reason"], "refusal")
 
     def test_pruning_never_discards_the_answer_just_completed(self):
         import os

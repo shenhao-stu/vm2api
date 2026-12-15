@@ -5,9 +5,10 @@ a turn that already completed sends the very same history a second time. The
 native channel correctly refuses to run a paid turn twice. Replaying the answer
 it already produced keeps that guarantee and lets the caller continue.
 
-Only a completed, non-refused turn is kept, for a short time, scoped to the
-authenticated tenant and caller session. A replay reports zero usage: nothing
-was dispatched for it.
+Only a completed turn is kept, for a short time, scoped to the authenticated
+tenant and caller session. A turn the provider refused is a completed turn: its
+repeat gets the same refusal back. A replay reports zero usage: nothing was
+dispatched for it.
 
 How long an answer is kept is a matter of time, not of how many came after it:
 one caller session runs many threads at once, and a count small enough for a
@@ -66,8 +67,7 @@ class ReplyCache:
     def store(self, scope, request, model, message, events):
         """Keep one completed answer. Returns whether it was kept."""
         path = self.path(scope, request)
-        if (path is None or not isinstance(message, dict)
-                or message.get("stop_reason") in (None, "refusal")):
+        if path is None or not isinstance(message, dict) or message.get("stop_reason") is None:
             return False
         document = json.dumps({"at": self.clock(), "model": model,
                                "message": message, "events": events})
