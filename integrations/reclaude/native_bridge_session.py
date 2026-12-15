@@ -621,6 +621,86 @@ def tool_schema(tools):
     return result
 
 
+TOOL_CHANGES = ('tool_addition', 'tool_removal')
+
+
+def with_inline_tools(body):
+    """The request with the tool changes its system content carries applied to `tools`.
+
+    A caller may offer a tool from some point of a conversation on, or stop
+    offering one, with `tool_addition` and `tool_removal` blocks in system
+    content instead of resending `tools` (Claude Code does so for the tools its
+    tool search loads). What the model may call in this request is `tools`
+    after every such change in order, and that is all the native CLI can be
+    given: a tool list for the turn. The blocks are taken out of the system
+    content, so what remains is the text this relay already carries.
+
+    Refused with the code that names system content, as before: a change this
+    relay cannot represent (a connector's tools), and one that is malformed.
+    A body without such blocks is returned as it is.
+    """
+    def changes(content):
+        return [b for b in content if isinstance(b, dict) and b.get('type') in TOOL_CHANGES
+                ] if isinstance(content, list) else []
+
+    messages = body.get('messages') if isinstance(body, dict) else None
+    if not isinstance(messages, list):
+        return body
+    systems = [m for m in messages if isinstance(m, dict) and m.get('role') == 'system']
+    if not changes(body.get('system')) and not any(changes(m.get('content')) for m in systems):
+        return body
+    tools = body.get('tools', [])
+    if not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+        raise ContractError('invalid_tools')
+    tools = list(tools)
+
+    def position(name):
+        return next((i for i, t in enumerate(tools) if t.get('name') == name), None)
+
+    def apply(content):
+        kept = []
+        for block in content:
+            if not isinstance(block, dict) or block.get('type') not in TOOL_CHANGES:
+                kept.append(block)
+                continue
+            tool = block.get('tool')
+            kind = tool.get('type') if isinstance(tool, dict) else None
+            name = tool.get('name') if kind == 'tool_reference' else None
+            if kind == 'tool_definition' and block['type'] == 'tool_addition':
+                definition = tool.get('definition')
+                if not isinstance(definition, dict) or not isinstance(definition.get('name'), str):
+                    raise ContractError('unsupported_system_message_content')
+                definition = dict(definition)
+                if 'cache_control' in block:
+                    # The breakpoint the caller put on the change is one on the tool it adds.
+                    definition['cache_control'] = block['cache_control']
+                at = position(definition['name'])
+                if at is None:
+                    tools.append(definition)
+                else:
+                    tools[at] = definition
+            elif isinstance(name, str) and block['type'] == 'tool_addition':
+                if position(name) is None:
+                    raise ContractError('unknown_tool_reference')
+            elif isinstance(name, str):
+                at = position(name)
+                if at is not None:
+                    del tools[at]
+            else:
+                raise ContractError('unsupported_system_message_content')
+        return kept
+
+    result = dict(body)
+    if changes(body.get('system')):
+        result['system'] = apply(body['system'])
+    result['messages'] = [
+        {**m, 'content': apply(m['content'])}
+        if isinstance(m, dict) and m.get('role') == 'system' and changes(m.get('content')) else m
+        for m in messages]
+    result['tools'] = tools
+    return result
+
+
 def dispatch_blocks(content):
     """Only protocol tool names cross the MCP namespace, never tool arguments."""
     result = native_blocks(content)

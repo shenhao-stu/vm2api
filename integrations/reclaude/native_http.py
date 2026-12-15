@@ -23,7 +23,7 @@ from native_bridge_session import ContractError, NativeProviderError, NativeRate
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
 from native_health import NativeHealth, validate_official
-from native_bridge_session import history_shape, signature, unknown_field_message
+from native_bridge_session import history_shape, signature, unknown_field_message, with_inline_tools
 from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
 from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
 from native_terminal_error import unbilled_gateway_failure
@@ -612,6 +612,11 @@ class NativeHandler(RelayHandler):
                     record["session_pool_key"], raw, record["request_sha256"])
                 if self.body_sent_bytes != len(raw):
                     record["body_sent_bytes"] = self.body_sent_bytes
+            offered = with_inline_tools(body)
+            if offered is not body:
+                # Tools the caller offers or withdraws inside the conversation.
+                record["tools_offered"] = len(offered["tools"])
+                body = offered
             failed = self.server.relay.failed_health_checks()
             if "native_device_revoked" in failed:
                 self.server.latch()
