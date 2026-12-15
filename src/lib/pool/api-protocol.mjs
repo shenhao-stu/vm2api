@@ -111,11 +111,25 @@ function coolApiKey(scheduler, store, key, header) {
  *
  * The link to a relay carries one to two megabytes a second: a 10 MB body took
  * 6 seconds at the median before the relay could start on the turn.
+ *
+ * A conversation that runs subagents is several threads at once, each sending
+ * its own growing history under the conversation's name. The base worth having
+ * is the newest body of each thread. A relay that says for how long it keeps a
+ * body (x-native-relay-body-kept, seconds) keeps every body that long, so one
+ * body per thread is remembered here. A relay that does not say keeps a
+ * conversation's three newest by arrival, and three are remembered, as before.
  */
 const BODY_BLOCK = 16 * 1024
 // A smaller body crosses in a fraction of a second; it is neither kept nor shortened.
 const BODY_MIN = 64 * 1024
 const BODY_BASES = 3
+// Threads of one conversation whose newest body is remembered, for a relay that keeps bodies by time.
+const BODY_THREADS = 16
+// A body that begins with this much of an older one continues its thread and takes its place.
+const BODY_SAME_THREAD = 0.75
+// A handle is learned with the first event of the answer and used a turn later: the relay
+// must keep a body this much longer than it is remembered here.
+const BODY_KEPT_MARGIN_MS = 5 * 60 * 1000
 // The newest body of each of the last conversations with a relay: another
 // conversation of the same client begins with the same tool definitions.
 const BODY_SHARED = 6
@@ -147,6 +161,20 @@ export function nativeBodyText(body) {
   })
 }
 
+/** How many of their first bytes two bodies share, in whole blocks. */
+function sharedBytes(a, b) {
+  let same = 0
+  while (same < a.blocks.length && same < b.blocks.length && a.blocks[same] === b.blocks[same]) same++
+  // Equal hashes are equal bytes of equal length, so a shorter last block only matches a body that ends there too.
+  return Math.min(same * BODY_BLOCK, a.length, b.length)
+}
+
+/** Whether the relay that answered keeps every body long enough to be leaned on, rather than three per conversation. */
+function relayKeepsByTime(headers) {
+  const seconds = Number(headers?.['x-native-relay-body-kept'])
+  return Number.isInteger(seconds) && seconds * 1000 >= BODY_BASE_TTL_MS + BODY_KEPT_MARGIN_MS
+}
+
 export function encodeNativeBody(key, text, now = Date.now()) {
   const bytes = Buffer.from(text, 'utf8')
   if (!key || bytes.length < BODY_MIN) return { text, headers: {}, record: null }
@@ -166,10 +194,7 @@ export function encodeNativeBody(key, text, now = Date.now()) {
   let keep = 0
   for (const candidate of candidates) {
     if (now - candidate.at >= BODY_BASE_TTL_MS) continue
-    let same = 0
-    while (same < blocks.length && same < candidate.blocks.length && blocks[same] === candidate.blocks[same]) same++
-    // Equal hashes are equal bytes of equal length, so a shorter last block only matches a body that ends there too.
-    const shared = Math.min(same * BODY_BLOCK, candidate.length, bytes.length)
+    const shared = sharedBytes(record, candidate)
     if (shared > keep) {
       keep = shared
       base = candidate
@@ -199,14 +224,19 @@ export function rememberNativeBody(key, record, headers, now = Date.now()) {
   if (!key || !record || typeof handle !== 'string') return false
   if (!/^[0-9a-f]{64}\/[0-9a-f]{64}$/.test(handle) || !handle.endsWith(`/${record.sha256}`)) return false
   const item = { ...record, handle, key, at: now }
+  const byTime = relayKeepsByTime(headers)
   const bases = (nativeBodies.get(key) || []).filter(
-    (old) => old.sha256 !== record.sha256 && now - old.at < BODY_BASE_TTL_MS,
+    (old) =>
+      old.sha256 !== record.sha256 &&
+      now - old.at < BODY_BASE_TTL_MS &&
+      // The thread's next body will begin with this one, which begins with the older one.
+      !(byTime && sharedBytes(old, record) >= BODY_SAME_THREAD * old.length),
   )
   bases.unshift(item)
   nativeBodies.delete(key)
-  nativeBodies.set(key, bases.slice(0, BODY_BASES))
+  nativeBodies.set(key, bases.slice(0, byTime ? BODY_THREADS : BODY_BASES))
   while (nativeBodies.size > BODY_KEYS) nativeBodies.delete(nativeBodies.keys().next().value)
-  // A relay keeps a conversation's three newest bodies, so its newest is the one another conversation may lean on.
+  // A conversation's newest body is the one another conversation may lean on: any relay still has it.
   const endpoint = key.slice(0, key.indexOf('\0'))
   const shared = nativeShared.get(endpoint) || new Map()
   shared.delete(key)
@@ -224,6 +254,32 @@ export function forgetNativeBodies(key) {
   }
   nativeBodies.delete(key)
   nativeShared.get(key.slice(0, key.indexOf('\0')))?.delete(key)
+}
+
+/**
+ * The relay refused a shortened body: it no longer has the base. A relay that
+ * keeps bodies by time lost it to room, oldest first, so that base and those
+ * remembered before it are gone and the newer ones are not. Of any other relay
+ * nothing is known: all of the conversation's bases are forgotten.
+ */
+export function forgetNativeBase(key, wire, headers) {
+  const owner = wire.baseKey || key
+  if (!relayKeepsByTime(headers)) {
+    forgetNativeBodies(key)
+    if (owner !== key) forgetNativeBodies(owner)
+    return
+  }
+  const bases = nativeBodies.get(owner) || []
+  const lost = bases.find((old) => old.handle === wire.base)
+  const shared = nativeShared.get(owner.slice(0, owner.indexOf('\0')))
+  const offered = shared?.get(owner)
+  const at = lost ? lost.at : offered?.handle === wire.base ? offered.at : Infinity
+  if (bases.length)
+    nativeBodies.set(
+      owner,
+      bases.filter((old) => old.at > at),
+    )
+  if (offered && offered.at <= at) shared.delete(owner)
 }
 
 export async function runApiInference({
@@ -336,8 +392,7 @@ export async function runApiInference({
       // (409), rebuilt a different body, or is a version that read the shortened
       // body as the request itself. Nothing was started: send this body whole.
       upstream.resume?.()
-      forgetNativeBodies(bodyKey)
-      if (wire.baseKey && wire.baseKey !== bodyKey) forgetNativeBodies(wire.baseKey)
+      forgetNativeBase(bodyKey, wire, upstream.headers)
       wire = { text: bodyText, headers: { 'x-native-relay-body': 'full' }, record: wire.record }
       upstream = await send()
     }

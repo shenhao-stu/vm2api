@@ -6,6 +6,11 @@ the median for a 10 MB body before the relay could start on the turn). The
 rebuilt body must be, byte for byte, the body the gateway meant: the relay
 checks its SHA-256 and answers 409 for anything else, and the gateway then
 sends the body whole.
+
+A body is kept for half an hour, which every answer says. While a conversation
+kept only its three newest (until 2026-12-15), one that ran several subagents
+at once lost the base of nearly every body: the gateway learns a handle with
+the first event of the answer, and three more bodies had arrived by then.
 """
 import hashlib
 import http.client
@@ -20,7 +25,7 @@ from pathlib import Path
 
 import test_native_http as fixtures
 from adapter import Rejection
-from native_body_delta import HEADER, MISMATCH, STORED, UNKNOWN, BodyStore
+from native_body_delta import HEADER, KEPT, MISMATCH, STORED, UNKNOWN, BodyStore
 
 SCOPE = "a" * 64
 BLOCK = 64 * 1024
@@ -82,22 +87,85 @@ class Store(unittest.TestCase):
             self.refused(400, "invalid_body_delta", raw)
         self.refused(413, "request_body_too_large", delta(self.handle, BLOCK, self.second), limit=len(self.second) - 1)
 
-    def test_a_conversation_keeps_its_three_newest_bodies(self):
-        handles = [self.handle]
-        start = (self.store.root / self.handle).stat().st_mtime - 100
-        os.utime(self.store.root / self.handle, (start, start))
-        for index in range(4):
-            body = self.first + str(index).encode()
-            handles.append(self.store.store(SCOPE, body))
-            # Each a second after the one before, all before the next one is kept.
-            os.utime(self.store.root / handles[-1], (start + index + 1, start + index + 1))
-        kept = sorted(p.name for p in (self.store.root / SCOPE).iterdir())
-        self.assertEqual(kept, sorted(h.split("/")[1] for h in handles[-3:]))
-        self.refused(409, UNKNOWN, delta(self.handle, BLOCK, self.second))
+    def test_a_conversation_that_runs_many_subagents_keeps_the_base_of_each(self):
+        # Eight subagents, each sending its next body after the seven others sent theirs,
+        # for five rounds: every body is rebuilt from the one before it of the same subagent.
+        last = {}
+        for turn in range(5):
+            for agent in range(8):
+                self.now += 1
+                body = (f"agent {agent} " + "history " * 9000 + "".join(f"|turn {n}" for n in range(turn + 1))).encode()
+                if agent in last:
+                    handle, before = last[agent]
+                    keep = len(before) - 8
+                    self.assertEqual(self.store.rebuild(delta(handle, keep, body), 2**24), body)
+                last[agent] = self.store.store(SCOPE, body), body
+        self.assertEqual(len(list((self.store.root / SCOPE).iterdir())), 41)
         # Another conversation's bodies are its own.
         other = self.store.store("b" * 64, self.first)
         self.assertEqual(self.store.rebuild(delta(other, BLOCK, self.second), 2**24), self.second)
-        self.assertEqual(len(list((self.store.root / SCOPE).iterdir())), 3)
+        self.refused(409, UNKNOWN, delta("b" * 64 + "/" + self.handle.split("/")[1][::-1], BLOCK, self.second))
+
+    def test_a_body_is_kept_for_half_an_hour_from_when_it_last_arrived(self):
+        self.now += 1700
+        late = self.store.store(SCOPE, self.second)
+        self.assertEqual(self.store.rebuild(delta(self.handle, BLOCK, self.second), 2**24), self.second)
+        # The same body again: its half hour starts over.
+        self.now += 60
+        self.assertEqual(self.store.store(SCOPE, self.first), self.handle)
+        self.now += 1750
+        third = self.store.store(SCOPE, self.first + b"|three")
+        self.assertEqual(sorted(p.name for p in (self.store.root / SCOPE).iterdir()),
+                         sorted(h.split("/")[1] for h in (self.handle, third)))
+        self.refused(409, UNKNOWN, delta(late, BLOCK, self.second))
+
+    def test_the_oldest_bodies_go_first_when_a_conversation_holds_too_much(self):
+        size = len(self.first) + 1
+        store = BodyStore(Path(self.temp.name) / "small", scope_bytes=3 * size, clock=lambda: self.now)
+        handles = []
+        for index in range(5):
+            self.now += 1
+            handles.append(store.store(SCOPE, self.first + str(index).encode()))
+        kept = sorted(p.name for p in (store.root / SCOPE).iterdir())
+        self.assertEqual(kept, sorted(h.split("/")[1] for h in handles[-3:]))
+        # One body larger than the room is still kept, alone: the next turn leans on it.
+        self.now += 1
+        large = store.store(SCOPE, self.first * 4)
+        self.assertEqual([p.name for p in (store.root / SCOPE).iterdir()], [large.split("/")[1]])
+
+    def test_the_oldest_bodies_of_all_conversations_go_first_when_the_relay_holds_too_much(self):
+        size = len(self.first) + 1
+        store = BodyStore(Path(self.temp.name) / "small", total_bytes=3 * size, clock=lambda: self.now)
+        handles = []
+        for index, scope in enumerate(("a" * 64, "b" * 64, "a" * 64, "c" * 64, "b" * 64)):
+            self.now += 1
+            handles.append(store.store(scope, self.first + str(index).encode()))
+        self.assertEqual(store.sweep(), 0)
+        self.assertEqual(sorted(str(p.relative_to(store.root)) for p in store.root.glob("*/*")), sorted(handles[-3:]))
+
+    def test_what_an_interrupted_write_left_behind_goes_with_the_old_bodies(self):
+        directory = self.store.root / SCOPE
+        fresh, stale = directory / ("d" * 64 + ".1.2.tmp"), directory / ("e" * 64 + ".1.2.tmp")
+        fresh.write_bytes(b"x")
+        stale.write_bytes(b"x")
+        os.utime(fresh, (self.now, self.now))
+        os.utime(stale, (self.now - 2000, self.now - 2000))
+        self.store.store(SCOPE, self.second)
+        self.assertEqual((fresh.exists(), stale.exists()), (True, False))
+        self.assertEqual([p.name for p in directory.iterdir() if p.name.endswith(".tmp")], [fresh.name])
+
+    def test_the_same_body_arriving_twice_at_once_is_kept_whole(self):
+        import threading
+        body = b"same " * 400000
+        results = []
+        workers = [threading.Thread(target=lambda: results.append(self.store.store(SCOPE, body))) for _ in range(8)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        self.assertEqual(set(results), {SCOPE + "/" + sha(body)})
+        self.assertEqual((self.store.root / results[0]).read_bytes(), body)
+        self.assertEqual([p.name for p in (self.store.root / SCOPE).iterdir() if p.name.endswith(".tmp")], [])
 
     def test_a_conversation_that_stopped_sending_is_forgotten(self):
         quiet = self.store.root / SCOPE
@@ -146,6 +214,58 @@ process.stdout.write(JSON.stringify({ headers: two.headers, text: two.text }))
             self.assertLess(len(sent["text"]), 8000)
 
 
+    @unittest.skipUnless(shutil.which("node") and (REPO / "src/lib/pool/api-protocol.mjs").exists(), "needs the gateway's source and node")
+    def test_a_conversation_of_eight_subagents_as_the_gateway_sends_it_is_never_refused(self):
+        # The gateway's own code decides what to send. It learns a body's handle two to eleven
+        # seconds after sending it, as it does with the first event of an answer; each thread
+        # sends its next body some seconds after that. This relay takes the bodies in that order.
+        script = r"""
+import { encodeNativeBody, rememberNativeBody } from './src/lib/pool/api-protocol.mjs'
+import crypto from 'node:crypto'
+const sha = (v) => crypto.createHash('sha256').update(v).digest('hex')
+const scope = process.argv.at(-1), key = 'endpoint\0busy'
+const filler = (seed, bytes) => { let out = ''; for (let i = 0; out.length < bytes; i++) out += `${seed}-${i}-${sha(seed + i)} `; return out.slice(0, bytes) }
+const tools = filler('tools', 200000)
+let seed = 11
+const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+const history = Array.from({ length: 8 }, (_, n) => tools + filler('thread-' + n, 60000))
+const events = history.map((_, thread) => ({ at: random() * 4000, kind: 'send', thread, turn: 0 }))
+while (events.length) {
+  events.sort((a, b) => a.at - b.at)
+  const event = events.shift()
+  if (event.kind === 'learn') {
+    rememberNativeBody(key, event.record, { 'x-native-relay-body-stored': scope + '/' + event.record.sha256, 'x-native-relay-body-kept': '1800' }, event.at)
+    continue
+  }
+  if (event.turn) history[event.thread] += filler(`thread-${event.thread}-turn-${event.turn}`, 40000)
+  const wire = encodeNativeBody(key, history[event.thread], event.at)
+  console.log(JSON.stringify({ mode: wire.headers['x-native-relay-body'], text: wire.text, sha256: wire.record.sha256, thread: event.thread }))
+  const first = 2000 + random() * 9000
+  events.push({ at: event.at + first, kind: 'learn', record: wire.record })
+  if (event.turn < 5) events.push({ at: event.at + first + 3000 + random() * 20000, kind: 'send', thread: event.thread, turn: event.turn + 1 })
+}
+"""
+        done = subprocess.run(["node", "--input-type=module", "-e", script, SCOPE], cwd=REPO,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        sent = [json.loads(line) for line in done.stdout.splitlines()]
+        self.assertEqual(len(sent), 48)
+        whole = crossed = 0
+        for index, item in enumerate(sent):
+            self.now += 3
+            wire = item["text"].encode()
+            raw = self.store.rebuild(wire, 2**25) if item["mode"] == "delta" else wire
+            self.assertEqual(sha(raw), item["sha256"], index)
+            self.assertEqual(self.store.store(SCOPE, raw), SCOPE + "/" + item["sha256"])
+            whole += len(raw)
+            crossed += len(wire)
+        # Every thread after its first two bodies sends little more than what it added.
+        self.assertEqual([item["mode"] for item in sent[8:]], ["delta"] * 40)
+        # Half of what crossed is the eight first bodies, whole.
+        self.assertLess(crossed, whole / 3)
+        self.assertLess(sum(len(item["text"]) for item in sent[16:]), sum(len(item["text"]) for item in sent[:8]))
+
+
 class OverHTTP(unittest.TestCase):
     setUp = fixtures.NativeHTTPTests.setUp
     tearDown = fixtures.NativeHTTPTests.tearDown
@@ -160,6 +280,7 @@ class OverHTTP(unittest.TestCase):
         connection.request("POST", "/v1/messages", raw, headers)
         response = connection.getresponse()
         result = response.status, response.getheader(STORED), response.read()
+        self.kept = response.getheader(KEPT)
         connection.close()
         return result
 
@@ -174,6 +295,7 @@ class OverHTTP(unittest.TestCase):
         status, handle, _ = self.post(first, "full")
         self.assertEqual(status, 200)
         self.assertEqual(handle.split("/")[1], sha(first))
+        self.assertEqual(self.kept, "1800")
         self.assertTrue((self.root / "bodies" / handle).is_file())
         second = self.turn("history " * 30000, "next")
         keep = 2 * BLOCK
@@ -194,6 +316,8 @@ class OverHTTP(unittest.TestCase):
         second = self.turn("history " * 30000 + "next")
         status, stored, raw = self.post(delta("b" * 64 + "/" + "c" * 64, BLOCK, second), "delta")
         self.assertEqual((status, stored), (409, None))
+        # The refusal says how this relay keeps bodies: the gateway then drops that base, not all of them.
+        self.assertEqual(self.kept, "1800")
         self.assertEqual(json.loads(raw)["error"]["code"], UNKNOWN)
         self.assertEqual(self.created, [])
         row = self.audit(1)[0]
@@ -222,8 +346,8 @@ class OverHTTP(unittest.TestCase):
         self.server.bodies = None
         second = self.turn("history " * 30000 + "next")
         status, stored, _ = self.post(delta("b" * 64 + "/" + "c" * 64, BLOCK, second), "delta")
-        # No handle on the answer: the gateway sends the body whole.
-        self.assertEqual((status, stored), (400, None))
+        # No handle on the answer, and no word on keeping: the gateway sends the body whole.
+        self.assertEqual((status, stored, self.kept), (400, None, None))
         self.assertEqual(self.post(second, "full")[:2], (200, None))
 
 

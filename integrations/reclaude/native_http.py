@@ -29,7 +29,7 @@ from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
 from native_terminal_error import unbilled_gateway_failure
 from native_quota_rejection import refused_before_reset
 from native_performance import PerformanceWindow
-from native_body_delta import HEADER as BODY_HEADER, STORED as BODY_STORED, BodyStore
+from native_body_delta import HEADER as BODY_HEADER, KEPT as BODY_KEPT, STORED as BODY_STORED, BodyStore
 from native_retention import Retention
 from native_usage import UsageStore, UsageSync, probe as usage_probe
 from native_web_search import Searches, SearchSession, server_tool
@@ -346,6 +346,11 @@ class NativeHandler(RelayHandler):
         stored = getattr(self, "stored_body", None)
         if stored:
             self.send_header(BODY_STORED, stored)
+        bodies = getattr(self.server, "bodies", None)
+        if bodies is not None:
+            # On every answer, a refusal of a base included: how a gateway reads that
+            # refusal depends on how this relay keeps bodies.
+            self.send_header(BODY_KEPT, str(int(bodies.idle_seconds)))
         super().end_headers()
 
     def authenticated_tenant(self):

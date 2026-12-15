@@ -17,6 +17,17 @@ and the SHA-256 the gateway computed over the whole body it meant to send;
 anything else, or a handle no longer kept, is answered 409 and the gateway
 sends the body whole. Nothing about a body is interpreted here: bytes in,
 the same bytes out.
+
+A 409 costs the turn a round trip and the whole body, so a body is kept for
+as long as a gateway may still lean on it: half an hour from its arrival,
+which every answer says (`X-Native-Relay-Body-Kept`), and the gateway forgets
+a handle sooner than that. Until 2026-12-15 a conversation kept its three
+newest bodies. A gateway learns a body's handle with the first event of the
+answer, seconds after the body arrived; a conversation that runs several
+subagents at once had sent three more by then, and the next body of that
+subagent named a base already gone: 301 of one seat's 1246 requests that day.
+Room is the only other limit: when a conversation or the relay holds too
+much, the oldest bodies go first.
 """
 
 from __future__ import annotations
@@ -26,6 +37,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 import time
 
 from adapter import Rejection
@@ -33,18 +45,21 @@ from adapter import Rejection
 
 HEADER = "X-Native-Relay-Body"
 STORED = "X-Native-Relay-Body-Stored"
+# For how many seconds a body this relay stored can be a base.
+KEPT = "X-Native-Relay-Body-Kept"
 HANDLE = re.compile(r"([0-9a-f]{64})/([0-9a-f]{64})")
 UNKNOWN = "native_body_base_unknown"
 MISMATCH = "native_body_delta_mismatch"
 
 
 class BodyStore:
-    """Bodies kept as bases, a few per conversation, for as long as it stays active."""
+    """Bodies kept as bases for as long as a gateway may lean on them, within the room given."""
 
-    def __init__(self, root, keep=3, idle_seconds=1800, clock=time.time):
+    def __init__(self, root, idle_seconds=1800, scope_bytes=2**30, total_bytes=3 * 2**30, clock=time.time):
         self.root = Path(root)
         self.root.mkdir(mode=0o700, exist_ok=True)
-        self.keep, self.idle_seconds, self.clock = keep, idle_seconds, clock
+        self.idle_seconds, self.clock = idle_seconds, clock
+        self.scope_bytes, self.total_bytes = scope_bytes, total_bytes
 
     def store(self, scope, raw, digest=None):
         """Keep `raw` for the conversation `scope`. Returns its handle, or None when it could not be kept."""
@@ -53,26 +68,50 @@ class BodyStore:
         digest = digest or hashlib.sha256(raw).hexdigest()
         directory = self.root / scope
         target = directory / digest
+        now = self.clock()
         try:
             directory.mkdir(mode=0o700, exist_ok=True)
             if directory.is_symlink():
                 return None
-            if target.exists():
-                os.utime(target)
-            else:
-                temp = directory / (digest + ".tmp")
+            if not target.exists():
+                # A name of its own: the same body may be arriving on another connection.
+                temp = directory / f"{digest}.{os.getpid()}.{threading.get_ident()}.tmp"
                 with os.fdopen(os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as out:
                     out.write(raw)
                 os.replace(temp, target)
-            kept = sorted((p for p in directory.iterdir() if re.fullmatch(r"[0-9a-f]{64}", p.name)),
-                          key=lambda p: p.stat().st_mtime, reverse=True)
-            for old in kept[self.keep:]:
-                old.unlink(missing_ok=True)
-            os.utime(directory)
+            os.utime(target, (now, now))
+            self.trim(directory, digest, now)
+            os.utime(directory, (now, now))
         except OSError:
             # A base that was not kept costs the next body its shortcut, nothing else.
             return None
         return scope + "/" + digest
+
+    def trim(self, directory, newest, now):
+        """Drop a conversation's bodies no gateway leans on any more, then its oldest while it holds too much."""
+        kept = []
+        for entry in os.scandir(directory):
+            try:
+                status = entry.stat(follow_symlinks=False)
+                if entry.name == newest:
+                    continue
+                if re.fullmatch(r"[0-9a-f]{64}", entry.name) and status.st_mtime >= now - self.idle_seconds:
+                    kept.append((status.st_mtime, status.st_size, entry.path))
+                elif status.st_mtime < now - self.idle_seconds:
+                    # A body past its time, or what an interrupted write left behind.
+                    os.unlink(entry.path)
+            except OSError:
+                continue
+        room = self.scope_bytes - (directory / newest).stat().st_size
+        held = sum(size for _, size, _ in kept)
+        for _, size, path in sorted(kept):
+            if held <= room:
+                break
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            held -= size
 
     def rebuild(self, envelope, limit):
         """The whole body a delta stands for. Raises a 409 the gateway answers by sending it whole."""
@@ -107,19 +146,35 @@ class BodyStore:
         return raw
 
     def sweep(self):
-        """Forget the bodies of conversations that stopped sending. Returns how many conversations."""
+        """Forget the bodies of conversations that stopped sending, and the oldest while the relay
+        holds too much. Returns how many conversations were forgotten."""
         removed = 0
         limit = self.clock() - self.idle_seconds
         try:
             entries = list(os.scandir(self.root))
         except OSError:
             return removed
+        bodies = []
         for entry in entries:
             try:
-                if (re.fullmatch(r"[0-9a-f]{64}", entry.name) and entry.is_dir(follow_symlinks=False)
-                        and entry.stat(follow_symlinks=False).st_mtime < limit):
+                if not (re.fullmatch(r"[0-9a-f]{64}", entry.name) and entry.is_dir(follow_symlinks=False)):
+                    continue
+                if entry.stat(follow_symlinks=False).st_mtime < limit:
                     shutil.rmtree(entry.path)
                     removed += 1
+                    continue
+                for body in os.scandir(entry.path):
+                    status = body.stat(follow_symlinks=False)
+                    bodies.append((status.st_mtime, status.st_size, body.path))
             except OSError:
                 continue
+        held = sum(size for _, size, _ in bodies)
+        for _, size, path in sorted(bodies):
+            if held <= self.total_bytes:
+                break
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            held -= size
         return removed

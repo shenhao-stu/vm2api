@@ -7,6 +7,7 @@ import path from 'node:path'
 import test from 'node:test'
 import {
   encodeNativeBody,
+  forgetNativeBase,
   forgetNativeBodies,
   nativeBodyKey,
   nativeBodyText,
@@ -20,6 +21,8 @@ const BLOCK = 16 * 1024
 const sha = (value) => crypto.createHash('sha256').update(value).digest('hex')
 const scope = 'c'.repeat(64)
 const stored = (text) => ({ 'x-native-relay-body-stored': `${scope}/${sha(Buffer.from(text))}` })
+// The answer of a relay that keeps every body for half an hour, and says so.
+const keptByTime = (text) => ({ ...stored(text), 'x-native-relay-body-kept': '1800' })
 // What the relay does with a shortened body: the first bytes of the body it kept, then the rest.
 const rebuild = (kept, wire) => {
   const delta = JSON.parse(wire)
@@ -209,6 +212,154 @@ test('a new conversation leans on the tool definitions another one already sent'
   assert.ok(encodeNativeBody(b, body('b', 'q')).base)
   forgetNativeBodies(a)
   assert.equal(encodeNativeBody(b, body('b', 'q')).base, undefined)
+})
+
+test('a relay that keeps bodies by time: the newest body of each thread is the base of its next', () => {
+  forgetNativeBodies()
+  const key = 'endpoint\0subagents'
+  const tools = filler('tools', 12 * BLOCK)
+  const history = Array.from({ length: 10 }, (_, agent) => `${tools}${filler(`agent-${agent}`, 6 * BLOCK)}`)
+  let now = 1_000_000
+  const handleOf = (text) => stored(text)['x-native-relay-body-stored']
+  for (let round = 0; round < 4; round++) {
+    for (let agent = 0; agent < history.length; agent++) {
+      now += 1000
+      const before = history[agent]
+      history[agent] = `${before}${filler(`agent-${agent}-turn-${round}`, 2 * BLOCK)}`
+      const sent = encodeNativeBody(key, history[agent], now)
+      if (round > 0) {
+        // Nine other threads sent a body since this one's last: it is still the base.
+        const delta = JSON.parse(sent.text)
+        assert.equal(delta.base, handleOf(before))
+        assert.ok(delta.keep >= Buffer.byteLength(before) - BLOCK)
+        assert.ok(sent.text.length < 3 * BLOCK)
+      }
+      rememberNativeBody(key, sent.record, keptByTime(history[agent]), now)
+    }
+  }
+  // The older body of a thread gave way to the newer: a body that continues the older one leans on the newer.
+  const older = history[3].slice(0, history[3].length - 2 * BLOCK)
+  assert.equal(JSON.parse(encodeNativeBody(key, `${older}|fork`, now).text).base, handleOf(history[3]))
+  // Sixteen threads are remembered. A seventeenth leaves the one that sent longest ago with the tools of another.
+  const more = Array.from({ length: 7 }, (_, n) => `${tools}${filler(`late-${n}`, 6 * BLOCK)}`)
+  for (const text of more) rememberNativeBody(key, encodeNativeBody(key, text, ++now).record, keptByTime(text), now)
+  const first = JSON.parse(encodeNativeBody(key, `${history[0]}|next`, now).text)
+  assert.notEqual(first.base, handleOf(history[0]))
+  assert.equal(first.keep, 12 * BLOCK)
+  assert.equal(JSON.parse(encodeNativeBody(key, `${history[1]}|next`, now).text).base, handleOf(history[1]))
+  // A relay that keeps bodies for less time than a handle is remembered here is treated as one that keeps three.
+  forgetNativeBodies()
+  for (const text of history.slice(0, 5))
+    rememberNativeBody(
+      key,
+      encodeNativeBody(key, text, ++now).record,
+      { ...stored(text), 'x-native-relay-body-kept': '600' },
+      now,
+    )
+  assert.equal(JSON.parse(encodeNativeBody(key, `${history[4]}|next`, now).text).base, handleOf(history[4]))
+  assert.notEqual(JSON.parse(encodeNativeBody(key, `${history[1]}|next`, now).text).base, handleOf(history[1]))
+})
+
+// One conversation running subagents: each thread sends its next body when its answer has ended,
+// and the gateway learns a body's handle with the first event of the answer, seconds after the
+// relay stored it. `relayKeeps` is the relay's side: what it still has when a body arrives.
+function subagentDay({ threads, turns, relayKeeps, headers }) {
+  forgetNativeBodies()
+  const key = 'endpoint\0busy'
+  const tools = filler('tools', 12 * BLOCK)
+  let seed = 7
+  const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+  const events = []
+  for (let thread = 0; thread < threads; thread++) events.push({ at: random() * 4000, kind: 'send', thread, turn: 0 })
+  const history = Array.from({ length: threads }, (_, thread) => `${tools}${filler(`thread-${thread}`, 4 * BLOCK)}`)
+  const relay = []
+  const out = { sent: 0, refused: 0, whole: 0, sameThread: 0, wire: 0, bytes: 0 }
+  while (events.length) {
+    events.sort((a, b) => a.at - b.at)
+    const event = events.shift()
+    if (event.kind === 'learn') {
+      rememberNativeBody(key, event.record, headers(event.text), event.at)
+      continue
+    }
+    const before = history[event.thread]
+    const text = event.turn ? `${before}${filler(`thread-${event.thread}-turn-${event.turn}`, 3 * BLOCK)}` : before
+    history[event.thread] = text
+    let wire = encodeNativeBody(key, text, event.at)
+    out.sent++
+    out.bytes += Buffer.byteLength(text)
+    if (wire.base && !relay.includes(wire.base)) {
+      out.refused++
+      forgetNativeBase(key, wire, headers(text))
+      wire = { text, record: wire.record }
+    }
+    if (!wire.base) out.whole++
+    else if (event.turn && wire.base === stored(before)['x-native-relay-body-stored']) out.sameThread++
+    out.wire += wire.text.length
+    const handle = stored(text)['x-native-relay-body-stored']
+    relay.splice(relay.indexOf(handle) >>> 0, 1)
+    relay.unshift(handle)
+    relay.length = Math.min(relay.length, relayKeeps)
+    const firstEvent = 2000 + random() * 9000
+    events.push({ at: event.at + firstEvent, kind: 'learn', record: wire.record, text })
+    if (event.turn + 1 < turns)
+      events.push({
+        at: event.at + firstEvent + 3000 + random() * 20000,
+        kind: 'send',
+        thread: event.thread,
+        turn: event.turn + 1,
+      })
+  }
+  return out
+}
+
+test('eight subagents at once: no base is lost at a relay that keeps bodies by time, and each body leans on its own thread', () => {
+  const shape = { threads: 8, turns: 12 }
+  // As it was: the relay kept a conversation's three newest by arrival, the gateway three by answer.
+  const before = subagentDay({ ...shape, relayKeeps: 3, headers: stored })
+  assert.ok(before.refused > before.sent / 10, JSON.stringify(before))
+  const after = subagentDay({ ...shape, relayKeeps: Infinity, headers: keptByTime })
+  assert.equal(after.refused, 0, JSON.stringify(after))
+  // A thread's first body is mostly the tools every thread sends, so the first body of the next thread
+  // stands in for it: the second body of a thread may lean on a sibling's. From then on, on its own.
+  assert.ok(after.sameThread >= shape.threads * (shape.turns - 2), JSON.stringify(after))
+  // Whole only before the first handle of the conversation was learned.
+  assert.ok(after.whole < shape.threads && before.whole > after.whole * 4, JSON.stringify({ before, after }))
+  // What crosses the link: a quarter of the bodies, and less than a third of what it was.
+  assert.ok(after.wire < after.bytes / 4 && after.wire < before.wire / 3, JSON.stringify({ before, after }))
+  // A gateway of this version with a relay of the earlier one sends what it sent before.
+  assert.deepEqual(subagentDay({ ...shape, relayKeeps: 3, headers: stored }), before)
+})
+
+test('a refused base at a relay that keeps bodies by time takes the older bases with it, not the newer', () => {
+  forgetNativeBodies()
+  const key = 'endpoint\0room'
+  const tools = filler('tools', 12 * BLOCK)
+  const bodies = ['a', 'b', 'c', 'd'].map((name) => `${tools}${filler(name, 6 * BLOCK)}`)
+  bodies.forEach((text, n) =>
+    rememberNativeBody(key, encodeNativeBody(key, text, 1000 + n).record, keptByTime(text), 1000 + n),
+  )
+  const handleOf = (text) => stored(text)['x-native-relay-body-stored']
+  // The relay ran out of room and dropped its oldest: `a` and `b`. The gateway finds out with `b`.
+  const refused = encodeNativeBody(key, `${bodies[1]}|next`, 2000)
+  assert.equal(refused.base, handleOf(bodies[1]))
+  forgetNativeBase(key, refused, { 'x-native-relay-body-kept': '1800' })
+  assert.equal(JSON.parse(encodeNativeBody(key, `${bodies[2]}|next`, 2000).text).base, handleOf(bodies[2]))
+  assert.equal(JSON.parse(encodeNativeBody(key, `${bodies[3]}|next`, 2000).text).base, handleOf(bodies[3]))
+  // `a` went with it: its thread now leans on the tools of a newer body instead of being refused in turn.
+  const orphan = JSON.parse(encodeNativeBody(key, `${bodies[0]}|next`, 2000).text)
+  assert.ok([handleOf(bodies[2]), handleOf(bodies[3])].includes(orphan.base))
+  assert.equal(orphan.keep, 12 * BLOCK)
+  // A relay that does not say how it keeps bodies: everything of the conversation is forgotten, as before.
+  forgetNativeBase(key, encodeNativeBody(key, `${bodies[3]}|next`, 2000), {})
+  assert.equal(encodeNativeBody(key, `${bodies[3]}|next`, 2000).base, undefined)
+  // The base another conversation offered: only that offer is withdrawn.
+  const other = 'endpoint\0other'
+  rememberNativeBody(key, encodeNativeBody(key, bodies[3], 3000).record, keptByTime(bodies[3]), 3000)
+  const leaning = encodeNativeBody(other, `${tools}${filler('other', 6 * BLOCK)}`, 3000)
+  assert.equal(leaning.baseKey, key)
+  forgetNativeBase(other, leaning, { 'x-native-relay-body-kept': '1800' })
+  assert.equal(encodeNativeBody(other, `${tools}${filler('other', 6 * BLOCK)}`, 3000).base, undefined)
+  assert.equal(encodeNativeBody(key, `${bodies[3]}|next`, 3000).base, undefined)
 })
 
 async function relay(t, behave) {

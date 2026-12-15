@@ -552,9 +552,9 @@ body arrives the other requests on the link wait.
 
 Consecutive bodies of a conversation begin with the same bytes. A gateway that
 marks its bodies (`X-Native-Relay-Body: full`) has each one kept by the relay
-(`state/bodies/<conversation>/<sha256>`, three per conversation, forgotten
-after thirty quiet minutes) and is told its handle
-(`X-Native-Relay-Body-Stored`). Its next body may come as
+(`state/bodies/<conversation>/<sha256>`, for thirty minutes from its arrival,
+which every answer says: `X-Native-Relay-Body-Kept: 1800`) and is told its
+handle (`X-Native-Relay-Body-Stored`). Its next body may come as
 `X-Native-Relay-Body: delta`: the handle, how many of that body's first bytes
 to keep, the rest, and the length and SHA-256 of the whole body
 (`native_body_delta.py`; the gateway's side is in `src/lib/pool/api-protocol.mjs`).
@@ -568,6 +568,24 @@ what a relay answers that never took the body in: one that is paused or
 latched, or one rolled back to a version that reads the shortened body as the
 request itself. A relay names the handle before it starts anything, so a body
 is never sent a second time for a turn that ran.
+
+A conversation that runs subagents is several threads at once under one
+name, each sending its own growing history. Until 2026-12-15 the relay kept a
+conversation's three newest bodies and the gateway remembered three. A gateway
+learns a handle with the first event of the answer, seconds after the body
+arrived, and by then three more bodies of the other threads had arrived: on
+the busiest seat that day 301 of 1246 requests named a base already gone, and
+each of them crossed the link twice, the second time whole (341 of 440 MB of
+its bodies were sent, against 44 of 271 MB on a seat without such a
+conversation). A relay now keeps every body for its thirty minutes, the oldest
+going first only when a conversation holds more than 1 GiB or the relay more
+than 3 GiB. For a relay that says so, the gateway remembers the newest body of
+each of a conversation's threads, sixteen at most, for twenty minutes: a body
+that begins with three quarters of an older one continues that thread and takes
+its place. When such a relay refuses a base, the gateway forgets that base and
+the ones it learned before it, and nothing newer. A relay that does not say how
+it keeps bodies is treated as before, three per conversation and all of them
+forgotten on a refusal, so the two sides can be released in either order.
 
 The gateway sends the fields with what stays the same in front: the tool
 definitions, the system text, the other fields, and the messages last. In the
