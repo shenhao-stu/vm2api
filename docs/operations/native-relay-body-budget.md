@@ -130,8 +130,10 @@ quotas, authentication or fixed-exit latches. Session-busy 429 handling is separ
 
 The size classes are a bounded memory policy, not a guarantee that no burst
 will be rejected. A seat's requests in flight are also bounded downstream of
-nginx — by the downstream account's concurrency and by the native CLI pool,
-ten each — so the twenty-four at nginx is not what a seat carries today. Raise
-those together with the CLI pool's memory and verify them with the gateway
-budget above. Do not force a new account for an existing conversation just to
-raise priority or obtain a free seat.
+nginx — by the downstream account's concurrency and by the native CLI pool
+(`--concurrency`, at most 64) — so the twenty-four at nginx is what a seat
+carries only when both are at least that. Raise them together with the CLI
+pool's memory, a quarter of a gigabyte for each CLI (NATIVE-CLI.md, "Bounded
+residency", including the floor for relays that share a machine), and verify
+them with the gateway budget above. Do not force a new account for an
+existing conversation just to raise priority or obtain a free seat.

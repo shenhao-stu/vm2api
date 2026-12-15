@@ -61,8 +61,8 @@ class Limits:
             raise ValueError("limits must be positive")
         if not self.models or any(not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", m) for m in self.models):
             raise ValueError("an explicit model allowlist is required")
-        if type(self.concurrency) is not int or not 1 <= self.concurrency <= 32:
-            raise ValueError("concurrency must be an integer from 1 to 32")
+        if type(self.concurrency) is not int or not 1 <= self.concurrency <= 64:
+            raise ValueError("concurrency must be an integer from 1 to 64")
         if type(self.claude_code_only) is not bool:
             raise ValueError("client policy must be boolean")
 

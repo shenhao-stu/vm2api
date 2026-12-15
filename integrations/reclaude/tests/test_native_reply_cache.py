@@ -301,6 +301,47 @@ class ReplyCacheStore(unittest.TestCase):
         self.assertIsNotNone(self.cache.load(self.scope, fresh, "m"))
         self.assertEqual(len(list((self.cache.root / self.scope).glob("*.json"))), 2)
 
+    def test_an_answer_outlives_the_many_that_a_busy_session_completes_after_it(self):
+        import os
+        base = time.time()
+        cache = ReplyCache(Path(self.temp.name), clock=lambda: base)
+        requests = ["%064x" % n for n in range(40)]
+        for index, request in enumerate(requests):
+            self.assertTrue(cache.store(self.scope, request, "m", self.message, []))
+            os.utime(cache.path(self.scope, request), (base + index, base + index))
+        cache.clock = lambda: base + 40
+        self.assertEqual(cache.sweep(), 0)
+        for request in requests:
+            self.assertIsNotNone(cache.load(self.scope, request, "m"), request)
+
+    def test_bytes_bound_a_session_and_the_cache_oldest_first(self):
+        import os
+        base = time.time()
+        # Every answer here is stored at one instant, so each takes exactly this many bytes.
+        size = len(json.dumps({"at": base, "model": "m", "message": self.message, "events": []}))
+        cache = ReplyCache(Path(self.temp.name), clock=lambda: base,
+                           scope_bytes=3 * size, total_bytes=4 * size)
+        first, second = "a" * 64, "b" * 64
+        for index in range(5):
+            self.assertTrue(cache.store(first, "%064x" % index, "m", self.message, []))
+            os.utime(cache.path(first, "%064x" % index), (base + index, base + index))
+            cache.prune(cache.root / first)
+        kept = sorted(path.stem for path in (cache.root / first).glob("*.json"))
+        self.assertEqual(kept, ["%064x" % index for index in (2, 3, 4)])
+        for index in range(2):
+            self.assertTrue(cache.store(second, "%064x" % index, "m", self.message, []))
+            os.utime(cache.path(second, "%064x" % index), (base + 10 + index, base + 10 + index))
+        cache.clock = lambda: base + 12
+        cache.sweep()
+        # Five answers are within their sessions' bounds; the cache holds four: the oldest goes.
+        self.assertEqual(sorted(path.stem for path in (cache.root / first).glob("*.json")),
+                         ["%064x" % index for index in (3, 4)])
+        self.assertEqual(len(list((cache.root / second).glob("*.json"))), 2)
+        # An answer larger than what a session may hold is still kept while it is the newest.
+        tight = ReplyCache(Path(self.temp.name) / "tight", clock=lambda: self.now[0], scope_bytes=1)
+        self.assertTrue(tight.store(first, "c" * 64, "m", self.message, []))
+        self.assertIsNotNone(tight.load(first, "c" * 64, "m"))
+
     def test_keeps_only_recent_answers_and_sweeps_expired_sessions(self):
         for index, request in enumerate(("1" * 64, "2" * 64, "3" * 64)):
             self.assertTrue(self.cache.store(self.scope, request, "m", self.message, []))

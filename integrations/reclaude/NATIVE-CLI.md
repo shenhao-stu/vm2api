@@ -454,10 +454,14 @@ characters. The runtime must make the official Claude Code binary available to
 the native launcher. Model availability comes from the actual subscription;
 listing a model is not proof that the device can use it.
 
-Concurrency is bounded at 1–10 native sessions. Begin at one; measure the real
-runtime and tools before raising it. An isolated ten-CLI fixture measured about
-1.12 GiB and 154 processes; that is not a live-workload memory guarantee. Use
-container memory/PID/CPU limits and retain host headroom for other accounts.
+Concurrency is bounded at 1–64 native sessions. Begin at one; measure the real
+runtime and tools before raising it. A CLI that has run turns of live
+conversations is a process of about a quarter of a gigabyte (264 MiB at the
+median and 292 at most, over the CLIs of eight relays on one day), and holds
+some twenty threads. An isolated ten-CLI fixture measured about 1.12 GiB and
+154 processes; that is not a live-workload memory guarantee. Give the container
+memory, PID and CPU limits for the count you set, and retain host headroom for
+other accounts.
 
 ### Bounded residency
 
@@ -469,10 +473,21 @@ For longer reuse on an always-on host, configure the existing session pool:
 ```
 
 These settings retain a used conversation for two idle hours and an unused
-prepared CLI for 30 minutes. Both count against the same ten-process limit.
-They do not launch ten speculative sessions or send model requests to keep
+prepared CLI for 30 minutes. Both count against the same process limit.
+They do not launch speculative sessions or send model requests to keep
 processes alive. Keep the host awake and connected; sleeping or restarting it
 discards the warm processes.
+
+Relays that share one machine may be given limits that together exceed it: not
+all of them are busy at once, and a caller that fans out into many threads
+needs its relay to hold many CLIs for a while. `--host-memory-low-bytes` keeps
+the last of the machine's memory from being handed out. While `MemAvailable`
+in `/proc/meminfo` (or `--host-memory-file`) is below it, a relay starts no new
+CLI: it first stops its own idle ones, longest idle first, and when it has none
+refuses with the `native_memory_pressure` it uses for its own limit, which the
+caller waits out for a bounded time. A turn for a CLI that is already running
+is not held by this. The default is zero (disabled). A value that cannot be
+read refuses new CLIs and shows in the health report.
 
 On Linux, the memory guard reads cgroup v2 `memory.current` and discounts valid
 `inactive_file` cache, matching vm2api's node working-set measurement. Its default

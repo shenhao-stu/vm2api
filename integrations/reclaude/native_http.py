@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from adapter import Limits, Rejection, RelayHandler, RelayServer, load_relay_key, request_trace, validate_body
 from native_bridge_session import ContractError, NativeProviderError, NativeRateLimit, RequestRejected, Session, Turn
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
-from native_session_pool import SessionPool, memory_pressure, session_key
+from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
 from native_health import NativeHealth, validate_official
 from native_bridge_session import history_shape, signature, unknown_field_message
 from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
@@ -59,6 +59,8 @@ class NativeServer(RelayServer):
         prepared_idle_seconds=120,
         memory_high_bytes=0,
         memory_current_file=Path("/sys/fs/cgroup/memory.current"),
+        host_memory_low_bytes=0,
+        host_memory_file=Path("/proc/meminfo"),
         allow_history_import=False,
         configuration_channels=False,
         native_branches=True,
@@ -74,6 +76,10 @@ class NativeServer(RelayServer):
     ):
         if type(memory_high_bytes) is not int or memory_high_bytes < 0:
             raise ValueError("invalid_memory_high_bytes")
+        if type(host_memory_low_bytes) is not int or host_memory_low_bytes < 0:
+            raise ValueError("invalid_host_memory_low_bytes")
+        self.memory_high_bytes, self.memory_current_file = memory_high_bytes, memory_current_file
+        self.host_memory_low_bytes, self.host_memory_file = host_memory_low_bytes, host_memory_file
         root = Path(root)
         root.mkdir(mode=0o700, exist_ok=True)
         if private_host:
@@ -98,6 +104,7 @@ class NativeServer(RelayServer):
             recover=recover,
             prepared_idle_seconds=prepared_idle_seconds,
             under_pressure=lambda: memory_pressure(memory_current_file, memory_high_bytes),
+            host_low=lambda: host_memory_low(host_memory_file, host_memory_low_bytes),
             allow_history_import=allow_history_import,
             configuration_channels=configuration_channels,
             native_branches=native_branches,
@@ -105,7 +112,7 @@ class NativeServer(RelayServer):
         # A caller's web search runs in a CLI of its own, beside the conversations'.
         self.searches = None if search_factory is None else Searches(
             root / "searches", search_factory, search_capacity,
-            under_pressure=lambda: memory_pressure(memory_current_file, memory_high_bytes),
+            under_pressure=self.short_of_memory,
             make_room=self.pool.release_idle)
         # What is kept of a conversation nobody continued for this long is removed. 0 keeps all.
         self.retention = None if not retention_seconds else Retention(
@@ -113,7 +120,6 @@ class NativeServer(RelayServer):
             searching=lambda: self.searches.directories() if self.searches else ())
         # Bodies a gateway asked to have kept, so that its next body can arrive as what differs.
         self.bodies = BodyStore(root / "bodies") if body_delta else None
-        self.memory_high_bytes = memory_high_bytes
         self.maintenance_error = None
         self.tenant = hashlib.sha256(key.encode()).hexdigest()
         self.require_principal = require_principal
@@ -127,7 +133,6 @@ class NativeServer(RelayServer):
         self.management_pause = root / "management-paused"
         self.replies = ReplyCache(root / "replies")
         self.launches = LaunchBackoff()
-        self.memory_current_file = memory_current_file
         self.performance = PerformanceWindow()
         self.performance.seed(root / "audit.jsonl")
         # The account's own plan windows, as its CLI reports them.
@@ -149,11 +154,16 @@ class NativeServer(RelayServer):
         super().audit(record)
         self.performance.add(record)
 
+    def short_of_memory(self):
+        """No room for a CLI outside the pool: this relay is at its own limit, or its machine is nearly full."""
+        return (memory_pressure(self.memory_current_file, self.memory_high_bytes)
+                or host_memory_low(self.host_memory_file, self.host_memory_low_bytes))
+
     def usage_ready(self):
         """A reading starts a CLI of its own: not while launches are paused or memory is short."""
         return (not self.latched and not self.relay.failed_health_checks()
                 and not self.launches.snapshot()["failures"]
-                and not memory_pressure(self.memory_current_file, self.memory_high_bytes))
+                and not self.short_of_memory())
 
     def reap(self):
         while not self.stop_reaper.wait(30):
@@ -395,6 +405,7 @@ class NativeHandler(RelayHandler):
             "execution_slots": self.server.limits.concurrency,
             "models": list(self.server.limits.models),
             "memory_high_bytes": self.server.memory_high_bytes,
+            "host_memory_low_bytes": self.server.host_memory_low_bytes,
             "history_import_enabled": self.server.pool.allow_history_import,
             "launch_backoff": self.server.launches.snapshot(),
             "plan_usage": self.server.usage.snapshot(),
@@ -924,6 +935,9 @@ def main():
     p.add_argument("--prepared-idle-seconds", type=float, default=120)
     p.add_argument("--memory-high-bytes", type=int, default=0)
     p.add_argument("--memory-current-file", type=Path, default=Path("/sys/fs/cgroup/memory.current"))
+    # Relays that share one machine: no new CLI while it has less memory available than this.
+    p.add_argument("--host-memory-low-bytes", type=int, default=0)
+    p.add_argument("--host-memory-file", type=Path, default=Path("/proc/meminfo"))
     p.add_argument("--configuration-channels", action="store_true")
     # A subagent's channel starts from the transcript of the turn it was forked at.
     # With this flag it is rebuilt from the caller's history, as before 2026-12-14.
@@ -1034,6 +1048,8 @@ def main():
         allow_prewarm=args.allow_prewarm,
         prepared_idle_seconds=args.prepared_idle_seconds,
         memory_high_bytes=args.memory_high_bytes,
+        host_memory_low_bytes=args.host_memory_low_bytes,
+        host_memory_file=args.host_memory_file,
         memory_current_file=args.memory_current_file,
         allow_history_import=args.allow_history_import,
         configuration_channels=args.configuration_channels,
@@ -1064,6 +1080,7 @@ def main():
                 "idle_seconds": args.idle_seconds,
                 "prepared_idle_seconds": server.pool.prepared_idle_seconds,
                 "memory_high_bytes": args.memory_high_bytes,
+                "host_memory_low_bytes": args.host_memory_low_bytes,
                 "history_import_enabled": args.allow_history_import,
                 "configuration_channels_enabled": args.configuration_channels,
             }

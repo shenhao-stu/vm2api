@@ -241,6 +241,76 @@ class PoolTests(unittest.TestCase):
             self.assertTrue(old.closed)
             self.assertIsNot(old, new)
 
+    def test_a_pool_may_be_given_more_than_ten_clis_up_to_the_shared_bound(self):
+        self.pool.close()
+        self.pool = SessionPool(self.temp.name, FixtureSession, capacity=24, clock=lambda: self.time)
+        held = [self.pool.lease("tenant-%d" % n, self.body) for n in range(24)]
+        for lease in held:
+            lease.__enter__()
+        try:
+            self.assertEqual(self.pool.snapshot()["resident"], 24)
+            with self.assertRaisesRegex(ContractError, "native_session_capacity"):
+                with self.pool.lease("one-more", self.body):
+                    pass
+        finally:
+            for lease in held:
+                lease.__exit__(None, None, None)
+        for capacity in [0, pool_module.POOL_CAPACITY_MAX + 1, True, 10.0]:
+            with self.assertRaisesRegex(ValueError, "invalid_native_pool_limits"):
+                SessionPool(self.temp.name, FixtureSession, capacity=capacity)
+        SessionPool(self.temp.name, FixtureSession, capacity=pool_module.POOL_CAPACITY_MAX).close()
+
+    def test_a_full_machine_holds_new_clis_but_not_turns_for_running_ones(self):
+        self.pool.capacity = 10
+        self.pool.recover = FixtureSession
+        low = [False]
+        self.pool.host_low = lambda: low[0]
+        with self.pool.lease("running", self.body) as running:
+            low[0] = True
+            # Nothing here is idle, so nothing can be given up for a new CLI.
+            with self.assertRaisesRegex(ContractError, "native_memory_pressure"):
+                with self.pool.lease("new", self.body):
+                    pass
+        # The CLI that is already up takes its next turn: that needs no more of the machine.
+        with self.pool.lease("running", self.body) as again:
+            self.assertIs(again, running)
+            self.assertFalse(running.closed)
+        self.assertEqual(len(self.pool.entries), 1)
+
+    def test_a_full_machine_gives_up_idle_clis_until_it_has_room(self):
+        self.pool.capacity = 10
+        self.pool.recover = FixtureSession
+        created = []
+        for name in ["first", "second", "third"]:
+            with self.pool.lease(name, self.body) as session:
+                created.append(session)
+            self.time += 1
+        # The machine has room again once two of the three are gone.
+        self.pool.host_low = lambda: sum(not s.closed for s in created) > 1
+        with self.pool.lease("new", self.body) as new:
+            self.assertEqual([s.closed for s in created], [True, True, False])
+            self.assertFalse(new.closed)
+        with self.pool.lease("idle-a", self.body) as extra:
+            created.append(extra)
+        self.assertEqual(self.pool.expire(), 1)
+        self.assertEqual(sum(not s.closed for s in created), 1)
+
+    def test_the_machines_available_memory_is_read_and_fails_closed(self):
+        path = Path(self.temp.name) / "meminfo"
+        path.write_text("MemTotal:       24000000 kB\nMemFree:          100000 kB\nMemAvailable:    3000000 kB\n")
+        self.assertFalse(pool_module.host_memory_low(path, 3000000 * 1024))
+        self.assertTrue(pool_module.host_memory_low(path, 3000000 * 1024 + 1))
+        self.assertFalse(pool_module.host_memory_low(path, 0))
+        for text in ["", "MemTotal: 1 kB\n", "MemAvailable: many kB\n", "MemAvailable: 5 MB\n",
+                     "MemAvailable: -5 kB\n", "MemAvailable:\n"]:
+            path.write_text(text)
+            with self.assertRaisesRegex(ContractError, "native_memory_not_ready"):
+                pool_module.host_memory_low(path, 1)
+        path.unlink()
+        with self.assertRaisesRegex(ContractError, "native_memory_not_ready"):
+            pool_module.host_memory_low(path, 1)
+        self.assertFalse(pool_module.host_memory_low(path, 0))
+
     def test_unreadable_memory_blocks_admission_without_destroying_sessions(self):
         with self.pool.lease("old", self.body) as old:
             pass

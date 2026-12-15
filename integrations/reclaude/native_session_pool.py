@@ -11,6 +11,7 @@ import time
 import uuid
 
 from native_bridge_session import ContractError, initial_request, native_options
+from native_channel_policy import POOL_CAPACITY_MAX
 
 
 def check_admission(decision):
@@ -38,6 +39,28 @@ def memory_pressure(path, high_bytes):
         inactive = 0
     # Match vm2api's cgroup working set; inconsistent stats cannot lower usage.
     return current - (inactive if 0 <= inactive <= current else 0) >= high_bytes
+
+
+def host_memory_low(path, low_bytes):
+    """Whether the machine all relays share has less memory available than `low_bytes`.
+
+    A relay's own limit bounds its own CLIs. Relays beside it are bounded by
+    theirs, and the limits together may exceed the machine: this is what keeps
+    the last of its memory from being handed out. 0 turns the check off.
+    """
+    if low_bytes == 0:
+        return False
+    try:
+        for line in Path(path).read_text().splitlines():
+            name, _, rest = line.partition(":")
+            if name == "MemAvailable":
+                value, unit = rest.split()
+                if unit != "kB" or not value.isascii() or not value.isdecimal():
+                    raise ValueError()
+                return int(value) * 1024 < low_bytes
+    except (OSError, ValueError):
+        pass
+    raise ContractError("native_memory_not_ready")
 
 
 def idle(entry):
@@ -96,11 +119,12 @@ class SessionPool:
         recover=None,
         prepared_idle_seconds=120,
         under_pressure=lambda: False,
+        host_low=lambda: False,
         allow_history_import=False,
         configuration_channels=False,
         native_branches=True,
     ):
-        if type(capacity) is not int or not 1 <= capacity <= 10 or not 0 < idle_seconds <= 86400:
+        if type(capacity) is not int or not 1 <= capacity <= POOL_CAPACITY_MAX or not 0 < idle_seconds <= 86400:
             raise ValueError("invalid_native_pool_limits")
         if not 0 < prepared_idle_seconds <= 86400:
             raise ValueError("invalid_prepared_idle_limit")
@@ -115,6 +139,9 @@ class SessionPool:
         self.recover = recover
         self.allow_history_import = allow_history_import
         self.under_pressure = under_pressure
+        # Whether the machine this relay shares with others has no memory to spare
+        # for one more CLI. A turn for a CLI that is already up is not held by it.
+        self.host_low = host_low
         self.prepared_idle_seconds = min(idle_seconds, prepared_idle_seconds)
         self.entries = {}
         self.lock = threading.Lock()
@@ -142,7 +169,7 @@ class SessionPool:
         for key, entry in expired:
             self.retire(key, entry)
         reclaimed = len(expired)
-        while self.under_pressure():
+        while self.under_pressure() or self.host_low():
             with self.lock:
                 selected = self.reserve_idle()
             if selected is None:
@@ -267,10 +294,12 @@ class SessionPool:
                     if not existing:
                         initial_request(body, self.allow_history_import)
                 pressure = self.under_pressure()
-                if pressure or (entry is None and len(self.entries) >= self.capacity):
+                full = entry is None and len(self.entries) >= self.capacity
+                scarce = entry is None and not full and self.host_low()
+                if pressure or full or scarce:
                     retiring = self.reserve_idle(exclude=key)
                     if retiring is None:
-                        raise ContractError("native_memory_pressure" if pressure
+                        raise ContractError("native_memory_pressure" if pressure or scarce
                                             else "native_session_capacity")
                 elif entry is None and retiring is None:
                     if existing and self.channel_store is not None and snapshot is None and self.allow_history_import:

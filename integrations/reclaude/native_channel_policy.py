@@ -11,6 +11,10 @@ import hashlib
 from native_paid_sibling import CompletedBoundary, PaidSibling, proven_user_extension
 from native_tool_handoff import ToolHandoff, given_results, prove_handoff
 
+# The most CLIs one relay may keep. Each is a process of a quarter of a gigabyte:
+# what a relay is given is set where it is started, against the memory it has.
+POOL_CAPACITY_MAX = 64
+
 
 @dataclass(frozen=True)
 class Identity:
@@ -234,7 +238,7 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
     def reject(code, reason=None):
         return Decision("reject", code, scope, request_sha, admission_reason=reason)
 
-    if (type(snapshot.capacity) is not int or not 1 <= snapshot.capacity <= 10
+    if (type(snapshot.capacity) is not int or not 1 <= snapshot.capacity <= POOL_CAPACITY_MAX
             or type(snapshot.resident_total) is not int or snapshot.resident_total < 0):
         raise ValueError("invalid_native_pool_limits")
     if not consistent_snapshot(snapshot, native):

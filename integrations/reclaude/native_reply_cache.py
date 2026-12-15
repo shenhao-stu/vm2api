@@ -8,6 +8,11 @@ it already produced keeps that guarantee and lets the caller continue.
 Only a completed, non-refused turn is kept, for a short time, scoped to the
 authenticated tenant and caller session. A replay reports zero usage: nothing
 was dispatched for it.
+
+How long an answer is kept is a matter of time, not of how many came after it:
+one caller session runs many threads at once, and a count small enough for a
+single thread drops an answer within seconds of a busy one. Bytes bound what a
+session and the whole cache may hold.
 """
 
 import json
@@ -42,10 +47,11 @@ def without_usage(event):
 
 
 class ReplyCache:
-    def __init__(self, root, ttl_seconds=1800, per_scope=8, max_bytes=4 << 20,
-                 max_waiters=3, clock=time.time):
+    def __init__(self, root, ttl_seconds=1800, per_scope=1024, max_bytes=4 << 20,
+                 max_waiters=3, clock=time.time, scope_bytes=128 << 20, total_bytes=1 << 30):
         self.root = Path(root)
         self.ttl_seconds, self.per_scope, self.max_bytes = ttl_seconds, per_scope, max_bytes
+        self.scope_bytes, self.total_bytes = scope_bytes, total_bytes
         self.max_waiters, self.clock = max_waiters, clock
         self.lock = threading.Lock()
         self.running = {}
@@ -80,37 +86,56 @@ class ReplyCache:
         return True
 
     def prune(self, directory, *, newest=None):
-        """Drop expired answers and keep only the newest few per caller session."""
+        """Drop expired answers; of the rest keep the newest that fit one caller session.
+
+        Returns what is left as (modified, bytes, path).
+        """
         now = self.clock()
-        kept = []
+        fresh = []
         for path in directory.glob("*.json"):
             try:
-                modified = path.stat().st_mtime
+                status = path.stat()
             except OSError:
                 continue
-            if now - modified > self.ttl_seconds:
+            if now - status.st_mtime > self.ttl_seconds:
                 path.unlink(missing_ok=True)
             else:
                 # A clock correction or coarse mtime must not evict this write.
-                kept.append((path == newest, modified, path))
-        for _, _, path in sorted(kept)[:-self.per_scope]:
-            path.unlink(missing_ok=True)
+                fresh.append((path == newest, status.st_mtime, status.st_size, path))
+        kept, room = [], self.scope_bytes
+        for _, modified, size, path in sorted(fresh, reverse=True):
+            # Once one does not fit, nothing older stays: what is kept has no gaps.
+            if room is not None and len(kept) < self.per_scope and (size <= room or not kept):
+                room -= size
+                kept.append((modified, size, path))
+            else:
+                room = None
+                path.unlink(missing_ok=True)
+        return kept
 
     def sweep(self):
         """Periodic cleanup of every caller session; returns removed directories."""
-        removed = 0
+        removed, kept = 0, []
         try:
             directories = [d for d in self.root.iterdir() if d.is_dir()]
         except OSError:
             return removed
         for directory in directories:
             with self.lock:
-                self.prune(directory)
+                kept += self.prune(directory)
                 try:
                     directory.rmdir()
                     removed += 1
                 except OSError:
                     pass
+        # Every session within its own bound can still add up to more than the cache may hold.
+        excess = sum(size for _, size, _ in kept) - self.total_bytes
+        for _, size, path in sorted(kept):
+            if excess <= 0:
+                break
+            with self.lock:
+                path.unlink(missing_ok=True)
+            excess -= size
         return removed
 
     def load(self, scope, request, model):

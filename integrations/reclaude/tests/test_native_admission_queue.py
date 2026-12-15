@@ -221,5 +221,101 @@ class AdmissionQueueTests(unittest.TestCase):
         self.assertEqual(self.consumed(), self.server.pool.capacity)
 
 
+class SharedMachineTests(unittest.TestCase):
+    """Relays that share a machine may each hold many CLIs, and none takes the last of its memory."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / "state"
+        self.meminfo = Path(self.temp.name) / "meminfo"
+        self.available(8)
+        self.created = []
+        self.hold = None
+
+        def factory(path, body):
+            session = FixtureSession(path, body)
+            self.created.append(session)
+            return session
+
+        self.server = NativeServer(
+            ("127.0.0.1", 0), Health(), "k" * 40, self.root, factory,
+            limits=Limits(models=("claude-sonnet-5-5",), concurrency=24),
+            host_memory_low_bytes=3 << 30, host_memory_file=self.meminfo,
+        )
+        self.server.admission_wait_seconds = 0.2
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        self.temp.cleanup()
+
+    def available(self, gib):
+        self.meminfo.write_text("MemTotal:       25165824 kB\nMemFree:          524288 kB\n"
+                                "MemAvailable:   %d kB\n" % (gib << 20))
+
+    def request(self, text, identity):
+        c = http.client.HTTPConnection(*self.server.server_address, timeout=10)
+        c.request("POST", "/v1/messages", json.dumps({
+            "model": "claude-sonnet-5-5", "max_tokens": 64, "stream": False,
+            "metadata": {"user_id": identity}, "messages": [{"role": "user", "content": text}]}),
+            {"Content-Type": "application/json", "Authorization": "Bearer " + "k" * 40})
+        r = c.getresponse()
+        result = (r.status, json.loads(r.read()))
+        c.close()
+        return result
+
+    def test_a_relay_given_twenty_four_holds_twenty_four_conversations(self):
+        for _ in range(24):
+            self.assertEqual(self.request("fill", str(uuid.uuid4()))[0], 200)
+        snapshot = self.server.pool.snapshot()
+        self.assertEqual((snapshot["capacity"], snapshot["resident"]), (24, 24))
+        self.assertEqual(len(self.created), 24)
+
+    def test_a_nearly_full_machine_gets_no_new_cli_and_running_conversations_go_on(self):
+        running, other = str(uuid.uuid4()), str(uuid.uuid4())
+        self.assertEqual(self.request("first", running)[0], 200)
+        self.available(2)
+        # The conversation whose CLI is up takes its next turn; that asks nothing more of the machine.
+        self.assertEqual(self.request("second", running)[0], 200)
+        self.assertEqual(len(self.created), 1)
+        held = threading.Event()
+        self.created[0].wait = held
+        result = []
+        worker = threading.Thread(target=lambda: result.append(self.request("third", running)))
+        worker.start()
+        deadline = time.monotonic() + 3
+        while self.server.pool.snapshot()["busy"] != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        status, answer = self.request("new", other)
+        self.assertEqual((status, answer["error"]["code"]), (429, "native_memory_pressure"))
+        self.assertEqual(len(self.created), 1)
+        self.assertFalse(self.created[0].closed)
+        held.set()
+        worker.join(5)
+        self.assertEqual(result[0][0], 200)
+        # With room again the same caller is served.
+        self.available(8)
+        self.assertEqual(self.request("new", other)[0], 200)
+        self.assertEqual(len(self.created), 2)
+
+    def test_memory_that_cannot_be_read_refuses_a_new_cli(self):
+        self.meminfo.write_text("MemTotal: 25165824 kB\n")
+        status, answer = self.request("new", str(uuid.uuid4()))
+        self.assertEqual(status, 503)
+        self.assertEqual(answer["error"]["code"], "native_memory_not_ready")
+        self.assertEqual(self.created, [])
+
+    def test_a_floor_that_is_not_a_size_is_refused_at_start(self):
+        for value in (-1, 1.5, "3g", True):
+            with self.assertRaisesRegex(ValueError, "invalid_host_memory_low_bytes"):
+                NativeServer(("127.0.0.1", 0), Health(), "k" * 40, Path(self.temp.name) / "other",
+                             lambda path, body: None,
+                             limits=Limits(models=("claude-sonnet-5-5",), concurrency=1),
+                             host_memory_low_bytes=value)
+
+
 if __name__ == "__main__":
     unittest.main()
