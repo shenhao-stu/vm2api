@@ -589,8 +589,23 @@ class ChannelStore:
             'version': 1, 'channel': point.channel, 'native_id': point.native_id,
             'request_sha256': point.request, 'message_id': message_id or point.message_id, 'lines': lines},
             exclusive=True)
+        self.branch_counted()
+
+    def branch_counted(self):
         with self.branch_lock:
             self.branch_counts['started'] += 1
+
+    def own_start(self, session):
+        """Whether a channel may start a turn from a copy of its own transcript.
+
+        The same switch, and the same stop after failures, as for a channel that
+        starts from another's: both give the CLI a transcript made of its own lines.
+        """
+        if not self.branch_state()['enabled']:
+            return False
+        membership = session.directory / '.configuration-channel.json'
+        logical = read_json(membership).get('logical') if membership.exists() else None
+        return not (isinstance(logical, str) and (self.directory / (logical + '.no-branch')).exists())
 
     def branch_settled(self, session, ok):
         """The first turn of a branched channel ended. A failure stops branching for this conversation."""

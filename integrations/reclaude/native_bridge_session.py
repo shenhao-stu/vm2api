@@ -24,7 +24,7 @@ import uuid
 import urllib.request
 from native_history import (HistoryError, active_efforts, answer_message, import_plan, native_prefix, results_first,
                             trailing_system_text, transcript_path, validate_system_messages,
-                            without_foreign_thinking, write_transcript)
+                            without_empty_answers, without_foreign_thinking, write_transcript)
 import native_history_boundary as boundary
 from native_closed_sessions import CODE as SESSION_CLOSED, details as closed_details, refusal_confirmed, refusal_reason
 from native_prompt_limit import CODE as PROMPT_TOO_LONG, prompt_refused, provider_words
@@ -1363,6 +1363,47 @@ class Session:
             return None
         return point, (lines, parent, count)
 
+    def own_prefix(self, body, imported, native_id):
+        """What this channel's own transcript holds before the answer its caller returned.
+
+        The caller runs the tools, and returns a call the way it ran it: Claude
+        Code rewrites some Bash commands and adds an option to an Edit. The CLI
+        waits for the call as it was issued, so the turn needs a new transcript.
+        One rebuilt from the caller's history differs from the first turn on from
+        what the provider last saw (see native_prefix), and the whole conversation
+        was written to its cache again: 328k tokens for one turn, 2026-12-16. Only
+        that answer and what follows it are the caller's; the lines before it are
+        copied as the CLI wrote them.
+
+        Returns what write_transcript() takes as `prefix`, or None for the
+        ordinary import. This never refuses a request.
+        """
+        store = self.channel_store
+        if store is None or self.history_profile is None or not hasattr(store, 'own_start'):
+            return None
+        try:
+            if (not store.own_start(self) or not self.resume_message_id
+                    or self.organization_changed()):
+                return None
+            messages = history_shape(body['messages'])
+            position = self.history_prefix(body['messages']) - 1
+            first = next(i for i, m in enumerate(messages) if m['role'] != 'system')
+            # Where the import holds that answer: answers that show nothing are left out of it.
+            count = len(without_empty_answers(messages[first:position]))
+            if messages[position]['role'] != 'assistant' or imported[count:count + 1] != [messages[position]]:
+                self.branch_note = 'own_answer_not_imported'
+                return None
+            cwd = str(self.directory.resolve())
+            lines, parent = native_prefix(
+                transcript_path(self.history_profile, self.directory, self.native_id), self.native_id, cwd,
+                self.resume_message_id, native_id, cwd, running=True)
+            store.branch_counted()
+        except (ContractError, HistoryError, OSError, ValueError, KeyError, TypeError, StopIteration) as error:
+            self.branch_note = (str(error) if isinstance(error, (ContractError, HistoryError))
+                                else type(error).__name__)
+            return None
+        return lines, parent, count
+
     def history_prefix(self, messages):
         try:
             return boundary.prefix_boundary(history_shape(self.history), history_shape(messages),
@@ -1920,6 +1961,8 @@ class Session:
         self.streaming_tools = frozenset()
         # Set when this turn is the first of a channel started from another's transcript.
         branch, branch_outcome = None, 'failed'
+        # What a turn that starts from a new transcript of its own channel keeps of the old one.
+        kept = None
         try:
             if self.failed:
                 raise ContractError("session_failed_no_replay")
@@ -1942,7 +1985,9 @@ class Session:
                 if advanced is not None:
                     # Preserve the old transcript. Import only caller-owned,
                     # completed context; the sole new dispatch is the final user.
-                    self.native_id = str(uuid.uuid4())
+                    native_id = str(uuid.uuid4())
+                    kept = self.own_prefix(body, imported, native_id) if imported else None
+                    self.native_id = native_id
                     self.resume_uuid = self.resume_message_id = None
                     self.pending_ids = set()
                     self.structured_checkpoint = False
@@ -1956,6 +2001,9 @@ class Session:
                     if branch is not None and branch[0].answer is not None:
                         # The answer the branch point issued is this account's own.
                         own.add(signature(branch[0].answer))
+                    if kept is not None:
+                        # The channel's own answer, whatever its caller made of the calls in it.
+                        own.add(signature(imported[kept[2]]))
                     imported = without_foreign_thinking(imported, own, signature)
                     # A new caller-owned transcript. Another native session is read only
                     # as a branch point: the paid turn this very history ends at.
@@ -1969,10 +2017,13 @@ class Session:
                         self.history_profile, self.directory, self.native_id,
                         [{**m, 'content': dispatch_blocks(m['content'])} for m in imported],
                         initial_effort=effective_effort(body, leading_only=True),
-                        **({'prefix': branch[1]} if branch is not None else {}),
+                        **({'prefix': branch[1]} if branch is not None
+                           else {'prefix': kept} if kept is not None else {}),
                     )
                     if branch is not None:
                         self.cold_reason = "branch"
+                    elif kept is not None:
+                        self.cold_reason = "continued"
                 (self.directory / 'context.pending.json').write_text(
                     json.dumps(trailing_system_text(history_shape(body['messages'])))
                 )
@@ -2238,7 +2289,7 @@ class Session:
         finally:
             self.streaming_tools = frozenset()
             try:
-                if branch is not None and branch_outcome != 'unrelated':
+                if (branch is not None or kept is not None) and branch_outcome != 'unrelated':
                     self.channel_store.branch_settled(self, branch_outcome == 'ok')
             finally:
                 self.lock.release()
