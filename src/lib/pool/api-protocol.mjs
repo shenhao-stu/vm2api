@@ -282,6 +282,42 @@ export function forgetNativeBase(key, wire, headers) {
   if (offered && offered.at <= at) shared.delete(owner)
 }
 
+/**
+ * The request fields each native relay takes, as it says with every answer
+ * (x-native-relay-fields). A request with any other field is refused by the
+ * relay, but only once the whole body has crossed the link to it. Claude Code's
+ * auto mode starts every conversation with such a field (`safeguards`) and
+ * leaves it out when it is refused: over a slow link the first answer took up
+ * to 45 seconds, long enough for the refusal to reach the client inside a
+ * started stream, where it is not understood and the request is sent again.
+ */
+const nativeFields = new Map()
+
+export function rememberNativeFields(endpointId, headers) {
+  if (headers?.['x-native-relay-body-kept'] === undefined) return
+  const names = String(headers['x-native-relay-fields'] ?? '').split(',')
+  // A version that does not say is not answered for.
+  if (names.includes('model') && names.includes('messages')) nativeFields.set(endpointId, new Set(names))
+  else nativeFields.delete(endpointId)
+}
+
+/** The relay's refusal of fields it does not take, in its own words, or null when the request should be sent. */
+export function nativeFieldRefusal(endpointId, body) {
+  const known = nativeFields.get(endpointId)
+  if (!known) return null
+  // Only a name with the shape of an API field name is repeated to the caller, as the relay does.
+  const names = Object.keys(body).filter(
+    (name) => body[name] !== undefined && !known.has(name) && /^[a-z][a-z0-9_]{0,39}$/.test(name),
+  )
+  return (
+    names
+      .sort()
+      .slice(0, 8)
+      .map((name) => `${name}: Extra inputs are not permitted`)
+      .join('; ') || null
+  )
+}
+
 export async function runApiInference({
   req,
   res,
@@ -361,8 +397,23 @@ export async function runApiInference({
     }),
   }
 
+  const isNativeRelay = cfg.api_passthrough === true && !isOpenAI
+  const refusal = isNativeRelay && !requestContext ? nativeFieldRefusal(picked.endpoint.id, body) : null
+  if (refusal)
+    return settle({
+      ok: false,
+      status: 400,
+      via: 'api-kernel',
+      accountId: picked.key.id,
+      endpointId: picked.endpoint.id,
+      model: picked.upstream_model,
+      attemptCount: 0,
+      body: { type: 'error', error: { type: 'api_error', message: refusal.slice(0, 300) } },
+      terminalState: 'rejected',
+    })
+
   // Only a native relay keeps bodies; any other endpoint gets the body as it is.
-  const bodyKey = cfg.api_passthrough === true && !isOpenAI ? nativeBodyKey(picked.endpoint.id, body) : null
+  const bodyKey = isNativeRelay ? nativeBodyKey(picked.endpoint.id, body) : null
   const bodyText = bodyKey ? nativeBodyText(body) : null
   // Shortening is a convenience: whatever goes wrong with it, the body goes whole.
   let wire = null
@@ -396,6 +447,7 @@ export async function runApiInference({
       wire = { text: bodyText, headers: { 'x-native-relay-body': 'full' }, record: wire.record }
       upstream = await send()
     }
+    if (isNativeRelay) rememberNativeFields(picked.endpoint.id, upstream.headers)
     try {
       if (wire) rememberNativeBody(bodyKey, wire.record, upstream.headers)
     } catch {

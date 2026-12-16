@@ -574,6 +574,14 @@ handle (`X-Native-Relay-Body-Stored`). Its next body may come as
 to keep, the rest, and the length and SHA-256 of the whole body
 (`native_body_delta.py`; the gateway's side is in `src/lib/pool/api-protocol.mjs`).
 
+Every answer also says which request fields the relay takes
+(`X-Native-Relay-Fields`). A gateway that has read it refuses a request with
+any other field where it is, in the relay's own words, without sending the body
+over. Claude Code's auto mode starts every conversation with such a field
+(`safeguards`) and leaves it out once it is refused: told at once, it asks one
+time too many; told 45 seconds later, inside a stream the gateway had already
+started, it did not understand and asked up to five times.
+
 The relay interprets nothing and trusts nothing: the rebuilt bytes must have
 that length and that SHA-256. A handle it no longer has is
 `409 native_body_base_unknown`, any other body than the one meant is

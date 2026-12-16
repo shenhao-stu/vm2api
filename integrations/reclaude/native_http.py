@@ -26,7 +26,7 @@ from native_closed_sessions import CODE as SESSION_CLOSED, ClosedSessions
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
 from native_health import NativeHealth, validate_official
-from native_bridge_session import history_shape, signature, unknown_field_message, with_inline_tools
+from native_bridge_session import REQUEST_FIELDS, history_shape, signature, unknown_field_message, with_inline_tools
 from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
 from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
 from native_refusal_hold import FAILED_CHECK as REFUSAL_HOLD, RefusalHold
@@ -34,7 +34,8 @@ from native_terminal_error import unbilled_gateway_failure
 from native_quota_rejection import refused_before_reset
 from native_performance import PerformanceWindow
 from native_prompt_limit import CODE as PROMPT_TOO_LONG, LongPrompts
-from native_body_delta import HEADER as BODY_HEADER, KEPT as BODY_KEPT, STORED as BODY_STORED, BodyStore
+from native_body_delta import FIELDS as BODY_FIELDS, HEADER as BODY_HEADER, KEPT as BODY_KEPT, STORED as BODY_STORED
+from native_body_delta import BodyStore
 from native_retention import Retention
 from native_usage import UsageStore, UsageSync, probe as usage_probe
 from native_web_search import Searches, SearchSession, server_tool
@@ -447,6 +448,7 @@ class NativeHandler(RelayHandler):
             # On every answer, a refusal of a base included: how a gateway reads that
             # refusal depends on how this relay keeps bodies.
             self.send_header(BODY_KEPT, str(int(bodies.idle_seconds)))
+            self.send_header(BODY_FIELDS, ",".join(sorted(REQUEST_FIELDS)))
         super().end_headers()
 
     def authenticated_tenant(self):

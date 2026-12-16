@@ -47,6 +47,9 @@ HEADER = "X-Native-Relay-Body"
 STORED = "X-Native-Relay-Body-Stored"
 # For how many seconds a body this relay stored can be a base.
 KEPT = "X-Native-Relay-Body-Kept"
+# The request fields this relay takes. A gateway refuses any other where it is,
+# in the words this relay would use, instead of sending the body over first.
+FIELDS = "X-Native-Relay-Fields"
 HANDLE = re.compile(r"([0-9a-f]{64})/([0-9a-f]{64})")
 UNKNOWN = "native_body_base_unknown"
 MISMATCH = "native_body_delta_mismatch"

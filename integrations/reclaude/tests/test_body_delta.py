@@ -25,7 +25,8 @@ from pathlib import Path
 
 import test_native_http as fixtures
 from adapter import Rejection
-from native_body_delta import HEADER, KEPT, MISMATCH, STORED, UNKNOWN, BodyStore
+from native_body_delta import FIELDS, HEADER, KEPT, MISMATCH, STORED, UNKNOWN, BodyStore
+from native_bridge_session import REQUEST_FIELDS, unknown_field_message
 
 SCOPE = "a" * 64
 BLOCK = 64 * 1024
@@ -281,6 +282,7 @@ class OverHTTP(unittest.TestCase):
         response = connection.getresponse()
         result = response.status, response.getheader(STORED), response.read()
         self.kept = response.getheader(KEPT)
+        self.fields = response.getheader(FIELDS)
         connection.close()
         return result
 
@@ -330,6 +332,30 @@ class OverHTTP(unittest.TestCase):
         self.assertEqual((status, stored), (200, None))
         self.assertEqual(list((self.root / "bodies").iterdir()), [])
         self.assertEqual(self.post(self.turn("other"), "compressed")[0], 400)
+
+    def test_every_answer_says_which_request_fields_are_taken(self):
+        refused = json.dumps(self.body(safeguards=[])).encode()
+        for raw, status in ((self.turn("hi"), 200), (refused, 400), (b"{}", 400)):
+            self.assertEqual(self.post(raw, "full")[0], status)
+            self.assertEqual(set(self.fields.split(",")), set(REQUEST_FIELDS))
+
+    @unittest.skipUnless(shutil.which("node") and (REPO / "src/lib/pool/api-protocol.mjs").exists(), "needs the gateway's source and node")
+    def test_the_gateway_refuses_a_field_in_this_relays_words(self):
+        self.post(self.turn("hi"))
+        script = r"""
+import { nativeFieldRefusal, rememberNativeFields } from './src/lib/pool/api-protocol.mjs'
+const [fields, bodies] = JSON.parse(await new Promise((resolve) => { let s = ''; process.stdin.on('data', (c) => (s += c)); process.stdin.on('end', () => resolve(s)) }))
+rememberNativeFields('relay', { 'x-native-relay-body-kept': '1800', 'x-native-relay-fields': fields })
+process.stdout.write(JSON.stringify(bodies.map((body) => nativeFieldRefusal('relay', body))))
+"""
+        taken = {name: 1 for name in REQUEST_FIELDS}
+        bodies = [taken, {**taken, "safeguards": []}, {**taken, "top_k": 1, "safeguards": [], "Not a field": 1},
+                  {**taken, "Not a field": 1}, {**taken, **{"extra_%d" % n: 1 for n in range(12)}}]
+        done = subprocess.run(["node", "--input-type=module", "-e", script], cwd=REPO, capture_output=True, text=True,
+                              input=json.dumps([self.fields, bodies]), timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        self.assertEqual(json.loads(done.stdout), [unknown_field_message(body) for body in bodies])
+        self.assertEqual(json.loads(done.stdout)[:2], [None, "safeguards: Extra inputs are not permitted"])
 
     def test_a_kept_body_is_named_even_when_the_turn_is_then_refused(self):
         self.health.revoked = False
