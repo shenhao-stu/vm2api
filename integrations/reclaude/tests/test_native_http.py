@@ -379,6 +379,24 @@ class NativeHTTPTests(unittest.TestCase):
                 return rows
             time.sleep(0.01)
 
+    def test_first_delta_matches_content_and_does_not_log_its_value(self):
+        from native_http import delta_field
+        for field in ('thinking', 'partial_json', 'text'):
+            for value in ('  ', '', None, 123):
+                self.assertIsNone(delta_field({'type': 'content_block_delta', 'delta': {field: value}}))
+            self.assertEqual(delta_field({'type': 'content_block_delta', 'delta': {field: 'PRIVATE'}}), field)
+        self.assertIsNone(delta_field({'type': 'message_start', 'delta': {'text': 'PRIVATE'}}))
+        self.assertIsNone(delta_field({'type': 'content_block_delta', 'delta': {'signature': 'PRIVATE'}}))
+        self.assertIsNone(delta_field({'type': 'content_block_delta', 'delta': None}))
+        body = self.body(stream=True)
+        body['messages'][0]['content'] = 'PRIVATE_TEST_STREAM'
+        self.assertEqual(self.request(body)[0], 200)
+        row = self.audit()[0]
+        self.assertEqual(row['first_delta_field'], 'text')
+        self.assertGreaterEqual(row['first_delta_ms'], row['first_event_ms'])
+        self.assertLessEqual(row['first_delta_ms'], row['first_content_ms'])
+        self.assertNotIn('PRIVATE_TEST_STREAM', json.dumps(row))
+
     def test_rejections_have_zero_dispatch(self):
         self.assertEqual(self.request(key="wrong")[0], 401)
         self.assertEqual(self.request(self.body(model="unknown"))[0], 400)

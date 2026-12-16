@@ -222,6 +222,17 @@ class NativeServer(RelayServer):
         super().server_close()
 
 
+def delta_field(event):
+    """Which nonblank content field reached the stream first? Never record its value."""
+    delta = event.get("delta")
+    if event.get("type") == "content_block_delta" and isinstance(delta, dict):
+        for field in ("text", "thinking", "partial_json"):
+            value = delta.get(field)
+            if isinstance(value, str) and value.strip():
+                return field
+    return None
+
+
 def collect(observation, event):
     if event["type"] == "message_start":
         observation.message = json.loads(json.dumps(event["message"]))
@@ -835,6 +846,11 @@ class NativeHandler(RelayHandler):
                 yield from iterator
 
             for event in events():
+                if "first_delta_ms" not in record:
+                    field = delta_field(event)
+                    if field is not None:
+                        record["first_delta_ms"] = round((time.monotonic() - started) * 1000)
+                        record["first_delta_field"] = field
                 if (
                     "first_content_ms" not in record
                     and event.get("type") == "content_block_delta"
