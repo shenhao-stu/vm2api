@@ -28,6 +28,7 @@ from native_health import NativeHealth, validate_official
 from native_bridge_session import history_shape, signature, unknown_field_message, with_inline_tools
 from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
 from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
+from native_refusal_hold import FAILED_CHECK as REFUSAL_HOLD, RefusalHold
 from native_terminal_error import unbilled_gateway_failure
 from native_quota_rejection import refused_before_reset
 from native_performance import PerformanceWindow
@@ -145,6 +146,7 @@ class NativeServer(RelayServer):
         self.management_pause = root / "management-paused"
         self.replies = ReplyCache(root / "replies")
         self.closed = ClosedSessions(root / "closed-sessions.json")
+        self.refusals = RefusalHold()
         self.launches = LaunchBackoff()
         self.performance = PerformanceWindow()
         self.performance.seed(root / "audit.jsonl")
@@ -475,12 +477,16 @@ class NativeHandler(RelayHandler):
             failed.append("authentication_latched")
         if self.server.maintenance_error:
             failed.append(self.server.maintenance_error)
+        refusals = self.server.refusals.snapshot()
+        if refusals["holding"]:
+            failed.append(REFUSAL_HOLD)
         with self.server.counter_lock:
             paused = self.server.management_pause.exists()
             active = self.server.active_requests
         self.send_json(503 if failed or paused else 200, {
             "ok": not failed and not paused, "failed": failed,
             "management_paused": paused, "active_requests": active,
+            "provider_refusal": refusals,
             "pool": self.server.pool.snapshot(),
             **({"searches": self.server.searches.snapshot()} if self.server.searches else {}),
             "execution_slots": self.server.limits.concurrency,
@@ -665,6 +671,7 @@ class NativeHandler(RelayHandler):
         self.permit_released = False
         launch_epoch = None
         launch_settled = False
+        hold_token = None
 
         def expire():
             expired.set()
@@ -712,6 +719,13 @@ class NativeHandler(RelayHandler):
                 self.server.latch()
             if failed or not self.server.proof():
                 record["readiness_failures"] = failed or ["official_proof_unavailable"]
+                raise Rejection(503, "native_not_ready")
+            hold_token = self.server.refusals.admit()
+            if hold_token is None:
+                # The provider has just refused a turn here outright. A turn sent
+                # now would be refused too and its conversation closed with it;
+                # the 503 of an unready seat lets a pool use another account.
+                record["readiness_failures"] = [REFUSAL_HOLD]
                 raise Rejection(503, "native_not_ready")
             closed = None if prewarm else self.server.usage.closed_window(body["model"])
             if closed is not None:
@@ -852,6 +866,9 @@ class NativeHandler(RelayHandler):
                 except OSError:
                     disconnected = True
             record["status"] = 499 if disconnected else 200
+            if record["complete"]:
+                # A whole answer from the provider: the account behind this seat takes turns.
+                self.server.refusals.answered(hold_token)
             if disconnected:
                 # The generator has committed its genuine terminal checkpoint.
                 # Retire the transport, retaining history and consumed grants.
@@ -921,6 +938,8 @@ class NativeHandler(RelayHandler):
                 error_details = self.server.closed.close(record.get("session_pool_key"), refused)
                 record["upstream_error"] = error_details
                 record["session_closed"] = True
+                # And take nothing new for now: the next conversations would meet the same answer.
+                record["refusal_hold_seconds"] = self.server.refusals.refused()
             elif not committed and consumed:
                 # A 5xx can make an upstream pool redispatch this paid turn.
                 # An inadmissible turn must not be retried by a pool or SDK.

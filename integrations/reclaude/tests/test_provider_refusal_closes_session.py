@@ -349,19 +349,22 @@ class OverHttp(unittest.TestCase):
         self.assertNotIn("native_error", rows[0])
         self.assertEqual([r.get("attempts") for r in rows[1:]], [0, 0, 0])
 
-    def test_other_conversations_are_served_as_before(self):
+    def test_other_conversations_are_served_again_once_the_seat_takes_turns(self):
         session = str(uuid.uuid4())
         self.refuse = ProviderRefusal("verification_required")
         self.assert_closed(self.post(self.body(session)))
         self.refuse = None
+        self.server.refusals.until = None  # the hold is test_refusal_hold's subject
         self.assertEqual(self.post(self.body())[0], 200)
         self.assertEqual(self.post(self.body())[0], 200)
+        self.assert_closed(self.post(self.body(session, "the refused one stays closed")))
 
     def test_a_closed_conversation_is_answered_400_even_when_the_seat_is_not_ready(self):
         session = str(uuid.uuid4())
         self.refuse = ProviderRefusal("verification_required")
         self.assert_closed(self.post(self.body(session)))
         self.refuse = None
+        self.server.refusals.until = None
         self.health.failed_health_checks = lambda: ["native_unavailable", "native_account_needs_review"]
         # Any other conversation gets the 503 that lets a pool use another account.
         status, document = self.post(self.body())
