@@ -1,4 +1,8 @@
-import { upstreamSwapRecord, type NativeRelay } from '../native-relay-state'
+import {
+  syncWarning,
+  upstreamSwapRecord,
+  type NativeRelay,
+} from '../native-relay-state'
 import { finite, fmtClock, fmtDuration } from './format'
 import { launchBackoffText } from './perf-model'
 
@@ -77,6 +81,7 @@ export function healthChecks(relay: NativeRelay): HealthCheck[] {
           detail: '授权锁存需人工排查，启动不会解锁',
         }
       : { key: 'auth', label: '授权', cls: 'ok', text: '授权正常' }
+  const sync = syncWarning(runtime)
   const native: HealthCheck = !runtime.container_running
     ? {
         key: 'native',
@@ -85,19 +90,30 @@ export function healthChecks(relay: NativeRelay): HealthCheck[] {
         text: '容器未运行',
         detail: '原生容器没有在运行',
       }
-    : runtime.failed_checks.length
+    : sync
       ? {
           key: 'native',
           label: '环境',
           cls: 'warn',
-          text: runtime.failed_checks.includes('native_account_unavailable')
-            ? '底层号不可用'
-            : runtime.failed_checks.includes('native_account_needs_review')
-              ? '底层号待核对'
-              : '环境检查未过',
-          detail: runtime.failed_checks.join('、'),
+          text: sync,
+          detail:
+            runtime.http_ready && runtime.account_sync === 'retrying'
+              ? '上游未答复账号同步，当前 worker 仍可服务。'
+              : '上游未答复账号同步，请检查出口连接和服务状态。',
         }
-      : { key: 'native', label: '环境', cls: 'ok', text: '原生环境正常' }
+      : runtime.failed_checks.length
+        ? {
+            key: 'native',
+            label: '环境',
+            cls: 'warn',
+            text: runtime.failed_checks.includes('native_account_unavailable')
+              ? '底层号不可用'
+              : runtime.failed_checks.includes('native_account_needs_review')
+                ? '底层号待核对'
+                : '环境检查未过',
+            detail: runtime.failed_checks.join('、'),
+          }
+        : { key: 'native', label: '环境', cls: 'ok', text: '原生环境正常' }
   const worker: HealthCheck = !runtime.http_active
     ? {
         key: 'worker',

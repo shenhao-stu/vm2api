@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 
 from management import guard_status, read_tail
-from native_health import NativeHealth
+from native_health import NativeHealth, unanswered_sync
 from official_windows import normalize_windows
 
 
@@ -86,15 +86,41 @@ def account(config):
         return None
 
 
+def account_sync_status(state, failed, worker):
+    """Describe a missed reply without relaxing a management or scheduling check.
+
+    This agent runs once per read. Only the long-lived worker knows whether
+    consecutive unanswered syncs still fall within its grace period.
+    """
+    if "native_identity_error" not in failed or set(failed) - {"native_unavailable", "native_identity_error"}:
+        return None
+    daemon = state.get("daemon") or {}
+    error = ((state.get("identities") or {}).get("claude") or {}).get("last_error")
+    if not daemon.get("running") or not unanswered_sync(error):
+        return None
+    started, at = daemon.get("started_at_ms"), error.get("at_ms")
+    if type(started) is not int or type(at) is not int or at < started:
+        return None
+    if worker.get("ok") is True and worker.get("failed") == []:
+        return "retrying"
+    if worker.get("ok") is False and worker.get("failed") == failed:
+        return "unanswered"
+    return None
+
+
 def status(config):
     native = NativeHealth(config["home"], config["binding"])
     inspection = json.loads(run(["docker", "inspect", config["container"]]))[0]
     active = subprocess.run(["systemctl", "is-active", "--quiet", config["unit"]]).returncode == 0
-    h = health(config) if active else {"ok": False, "active_requests": 0}
     state = native.state()
+    h = health(config) if active else {"ok": False, "active_requests": 0}
+    failed = native.failed_health_checks()
     reports = {key: h[key] for key in WORKER_REPORTS if isinstance(h.get(key), dict)}
     if type(h.get("execution_slots")) is int:
         reports["execution_slots"] = h["execution_slots"]
+    sync = account_sync_status(state, failed, h) if active else None
+    if sync and state == native.state():
+        reports["account_sync"] = sync
     return {**reports, "account": account(config),
             "ok": True, "exit_guard": guard_status(config) if config.get("guard_file") else None,
             "official_windows": account_windows(config), "container_running": inspection["State"]["Running"],
@@ -102,7 +128,7 @@ def status(config):
             "memory_limit_bytes": inspection["HostConfig"]["Memory"],
             "daemon_pid": state.get("daemon", {}).get("pid"),
             "daemon_started_at_ms": state.get("daemon", {}).get("started_at_ms"),
-            "failed_checks": native.failed_health_checks(), "revoked": native.authorization_revoked(),
+            "failed_checks": failed, "revoked": native.authorization_revoked(),
             "auth_latched": any(Path(p).exists() for p in config["auth_latches"]),
             "http_active": active, "http_ready": h.get("ok") is True,
             "management_paused": (Path(config["state_dir"]) / "management-paused").exists(),

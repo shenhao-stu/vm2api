@@ -326,6 +326,43 @@ describe('seat health', () => {
     expect(undated[0].hint).toBeUndefined()
   })
 
+  it('shows unanswered syncs separately and preserves all safety interlocks', () => {
+    const checks = ['native_unavailable', 'native_identity_error']
+    const live = relayFixture({
+      runtime: { failed_checks: checks, account_sync: 'retrying' },
+    })
+    expect(relayState(live, NOW)).toBe('账号同步重试中')
+    expect(relayAvailability(live, NOW)).toBe('serving')
+    expect(relayTone(live, NOW).cls).toBe('caution')
+    expect(healthChecks(live)[2].text).toBe('账号同步重试中')
+    expect(canResumeSchedule(live)).toBe(false)
+    const failed = relayFixture({
+      runtime: {
+        failed_checks: checks,
+        http_ready: false,
+        account_sync: 'unanswered',
+      },
+    })
+    expect(relayState(failed, NOW)).toBe('账号同步超时')
+    expect(relayAvailability(failed, NOW)).toBe('fault')
+    expect(healthChecks(failed)[2].text).toBe('账号同步超时')
+    for (const patch of [
+      { failed_checks: checks, account_sync: undefined },
+      { failed_checks: [...checks, 'native_binding_mismatch'] },
+      { http_ready: false, failed_checks: checks },
+      { container_running: false, failed_checks: checks },
+    ]) {
+      const relay = relayFixture({ runtime: { ...live.runtime, ...patch } })
+      expect(relayAvailability(relay, NOW)).toBe('fault')
+    }
+    expect(relayState({ ...live, authorization_latched: true }, NOW)).toBe(
+      '授权锁存'
+    )
+    expect(relayState({ ...live, sub: { schedulable: false } }, NOW)).toBe(
+      '已暂停'
+    )
+  })
+
   it('recognises the swap from the failed checks alone on an older manager', () => {
     for (const check of [
       'native_account_needs_review',

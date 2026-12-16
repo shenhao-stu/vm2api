@@ -163,6 +163,7 @@ export type NativeRelay = {
     revoked: boolean
     auth_latched: boolean
     failed_checks: string[]
+    account_sync?: 'retrying' | 'unanswered'
   }
   sub: {
     schedulable: boolean | null
@@ -245,6 +246,24 @@ type Verdict = {
   availability: RelayAvailability
 }
 
+// Only the running worker can keep serving during a missed sync. Preserve
+// failed_checks for start/resume controls and for managers without this signal.
+export function syncWarning(runtime: NativeRelay['runtime']) {
+  const checks = runtime.failed_checks
+  if (
+    !runtime.container_running ||
+    !runtime.http_active ||
+    !checks.includes('native_identity_error') ||
+    checks.some(
+      (k) => k !== 'native_identity_error' && k !== 'native_unavailable'
+    )
+  )
+    return null
+  if (runtime.account_sync === 'retrying' && runtime.http_ready)
+    return '账号同步重试中'
+  return runtime.account_sync === 'unanswered' ? '账号同步超时' : null
+}
+
 function verdict(relay: NativeRelay, now: number): Verdict {
   const runtime = relay.runtime
   if (relay.management_unavailable)
@@ -258,7 +277,10 @@ function verdict(relay: NativeRelay, now: number): Verdict {
   // 换号保护期间相关检查项也会失败：说清楚是换号，不笼统报「原生环境待检查」。
   if (upstreamSwapActive(relay))
     return { text: '上游换号保护', cls: 'warn', availability: 'swap' }
-  if (runtime.failed_checks.length || !runtime.container_running)
+  const warning = syncWarning(runtime)
+  if (warning === '账号同步超时')
+    return { text: warning, cls: 'warn', availability: 'fault' }
+  if ((runtime.failed_checks.length && !warning) || !runtime.container_running)
     return { text: '原生环境待检查', cls: 'warn', availability: 'fault' }
   if (relay.sub.schedulable == null)
     return { text: '调度状态未知', cls: 'none', availability: 'unknown' }
@@ -286,6 +308,7 @@ function verdict(relay: NativeRelay, now: number): Verdict {
       // 模型专属窗口满了，其余模型照常接请求。
       availability: full.scoped ? 'partial' : 'cooling',
     }
+  if (warning) return { text: warning, cls: 'caution', availability: 'serving' }
   return { text: '运行中', cls: 'ok', availability: 'serving' }
 }
 

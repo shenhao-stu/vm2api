@@ -81,6 +81,25 @@ describe('plan usage windows', () => {
     expect(planRemaining(view, 'seven_day_opus')).toBeNull()
   })
 
+  it('uses a weekly-only report even with legacy 5H data', () => {
+    const relay = withPlan(
+      planFixture([
+        planWindow('seven_day', 8, NOW + DAY),
+        planWindow('seven_day_fable', 100, NOW + DAY, { scope: 'Fable' }),
+      ]),
+      { official_windows: legacy }
+    )
+    const view = planUsageView(relay, NOW)
+    expect(view.freshness).toBe('fresh')
+    expect(view.windows.map((w) => w.key)).toEqual([
+      'seven_day',
+      'seven_day_fable',
+    ])
+    expect(planRemaining(view, 'five_hour')).toBeNull()
+    expect(planRemaining(view, 'seven_day')).toBe(92)
+    expect(relayAvailability(relay, NOW)).toBe('partial')
+  })
+
   it('shows a reading the backend calls stale only as the last reading', () => {
     const seen = NOW - 52 * MINUTE
     const view = planUsageView(
