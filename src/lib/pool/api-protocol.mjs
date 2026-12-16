@@ -318,6 +318,41 @@ export function nativeFieldRefusal(endpointId, body) {
   )
 }
 
+/**
+ * A native relay is reached over a link that is started again whenever the line
+ * under it stalls. For the seconds in between nothing listens on the link, and
+ * the other relays of the pool are behind that same line, so a caller sent to
+ * another one gains nothing and loses the conversation's place on this one. A
+ * refused connection has sent nothing: the request waits for the link here.
+ */
+const LINK_WAIT_MS = 20_000
+const LINK_RETRY_MS = 1_000
+const LINK_DOWN = Object.freeze({
+  error: Object.freeze({
+    code: 'native_link_down',
+    message:
+      'native_link_down: the link to this relay is reconnecting. Nothing was sent; the request can be repeated as it is.',
+  }),
+})
+
+/** Whether the kernel's own 502 says that nothing accepted its connection to the relay. */
+export function nativeLinkRefused(payload) {
+  const message = payload?.error?.code === 'upstream_transport' ? payload.error.message : null
+  return (
+    typeof message === 'string' &&
+    !message.includes('proxyconnect') &&
+    /dial tcp \S+: connect: connection refused$/.test(message)
+  )
+}
+
+function linkWait(cfg) {
+  const number = (value, fallback) => (Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) : fallback)
+  return {
+    total: number(cfg?.native_link_wait_ms ?? undefined, LINK_WAIT_MS),
+    every: Math.max(1, number(cfg?.native_link_retry_ms ?? undefined, LINK_RETRY_MS)),
+  }
+}
+
 export async function runApiInference({
   req,
   res,
@@ -422,7 +457,7 @@ export async function runApiInference({
   } catch {
     wire = null
   }
-  const send = () =>
+  const sendOnce = () =>
     forwardApi({
       cfg,
       url: isOpenAI ? responsesUrl(preset.base_url) : messagesUrl(preset.base_url),
@@ -434,10 +469,32 @@ export async function runApiInference({
       signal: drainOnCancel ? undefined : signal,
       timeoutMs,
     })
+  // The kernel's 502 is read here, once, and kept with the answer as `payload`.
+  const send = async () => {
+    const wait = isNativeRelay ? linkWait(cfg) : null
+    const until = Date.now() + (wait ? wait.total : 0)
+    for (;;) {
+      const answer = await sendOnce()
+      if (!wait || Number(answer.statusCode) !== 502) return answer
+      answer.payload = await readApiJson(answer).catch(() => ({}))
+      if (!nativeLinkRefused(answer.payload)) return answer
+      if (signal?.aborted || Date.now() + wait.every > until) {
+        answer.payload = LINK_DOWN
+        return answer
+      }
+      await new Promise((resolve) => setTimeout(resolve, wait.every))
+    }
+  }
   let upstream
   try {
     upstream = await send()
-    if (wire?.base && Number(upstream.statusCode) >= 400 && !upstream.headers?.['x-native-relay-body-stored']) {
+    if (
+      wire?.base &&
+      Number(upstream.statusCode) >= 400 &&
+      !upstream.headers?.['x-native-relay-body-stored'] &&
+      // The relay did not see a request the link refused: it still has the base.
+      upstream.payload !== LINK_DOWN
+    ) {
       // A relay that took the body in says so with the handle it kept it under,
       // before it starts anything. Without one the relay no longer has the base
       // (409), rebuilt a different body, or is a version that read the shortened
@@ -495,7 +552,7 @@ export async function runApiInference({
   }
 
   if (status >= 400) {
-    const payload = await readApiJson(upstream).catch(() => ({}))
+    const payload = upstream.payload ?? (await readApiJson(upstream).catch(() => ({})))
     // A proved, unbilled refusal for one model leaves the key usable for its other models.
     if (
       inspectAdmission &&
