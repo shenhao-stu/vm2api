@@ -60,7 +60,7 @@ func serveAPIProvider(listen, raw, directory, session string) {
 	if err != nil || addressErr != nil || host != "127.0.0.1" || !uuidPattern.MatchString(session) || directory == "" {
 		log.Fatal("invalid_private_api_provider_configuration")
 	}
-	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, DisableCompression: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 120 * time.Second}
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, DisableCompression: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: responseHeaderWait}
 	gate := &Gate{Directory: directory, Session: session, APIBase: base, Transport: transport}
 	server := &http.Server{Handler: gate, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 65536, ErrorLog: log.New(io.Discard, "", 0)}
 	listener, err := net.Listen("tcp", listen)

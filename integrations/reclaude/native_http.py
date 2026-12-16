@@ -19,7 +19,8 @@ import time
 from urllib.parse import urlsplit
 
 from adapter import Limits, Rejection, RelayHandler, RelayServer, load_relay_key, request_trace, validate_body
-from native_bridge_session import ContractError, NativeProviderError, NativeRateLimit, RequestRejected, Session, Turn
+from native_bridge_session import (ContractError, NativeProviderError, NativeRateLimit, PromptTooLong, RequestRejected,
+                                   Session, Turn)
 from native_bridge_session import ProviderRefusal
 from native_closed_sessions import CODE as SESSION_CLOSED, ClosedSessions
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
@@ -32,6 +33,7 @@ from native_refusal_hold import FAILED_CHECK as REFUSAL_HOLD, RefusalHold
 from native_terminal_error import unbilled_gateway_failure
 from native_quota_rejection import refused_before_reset
 from native_performance import PerformanceWindow
+from native_prompt_limit import CODE as PROMPT_TOO_LONG, LongPrompts
 from native_body_delta import HEADER as BODY_HEADER, KEPT as BODY_KEPT, STORED as BODY_STORED, BodyStore
 from native_retention import Retention
 from native_usage import UsageStore, UsageSync, probe as usage_probe
@@ -147,6 +149,7 @@ class NativeServer(RelayServer):
         self.replies = ReplyCache(root / "replies")
         self.closed = ClosedSessions(root / "closed-sessions.json")
         self.refusals = RefusalHold()
+        self.long_prompts = LongPrompts()
         self.launches = LaunchBackoff()
         self.performance = PerformanceWindow()
         self.performance.seed(root / "audit.jsonl")
@@ -570,6 +573,19 @@ class NativeHandler(RelayHandler):
             if waited_from is not None:
                 record["admission_wait_ms"] = round((time.monotonic() - waited_from) * 1000)
 
+    def prompt_refusal(self, exc, body, record, code):
+        """The provider's words when this request is longer than the model takes, else None."""
+        long_prompts = self.server.long_prompts
+        if not isinstance(exc, PromptTooLong) and (code not in REPLAYABLE or not long_prompts.said):
+            return None
+        try:
+            key = record["session_pool_key"], body["model"], signature(history_shape(body["messages"]))
+        except (KeyError, TypeError, ContractError):
+            return exc.words if isinstance(exc, PromptTooLong) else None
+        if isinstance(exc, PromptTooLong):
+            long_prompts.remember(*key, exc.words)
+        return long_prompts.get(*key)
+
     def serve_replay(self, body, record, code, started):
         """Answer an identical repeat from the completed turn. Never dispatches."""
         try:
@@ -927,6 +943,7 @@ class NativeHandler(RelayHandler):
                 error_details = {"no_replay": True}
                 record["no_replay"] = True
             refused = None if committed else provider_refusal(exc)
+            too_long = None if committed or prewarm else self.prompt_refusal(exc, body, record, code)
             if isinstance(exc, SessionClosed):
                 record["session_closed"] = True
             if refused is not None:
@@ -940,6 +957,13 @@ class NativeHandler(RelayHandler):
                 record["session_closed"] = True
                 # And take nothing new for now: the next conversations would meet the same answer.
                 record["refusal_hold_seconds"] = self.server.refusals.refused()
+            elif too_long is not None:
+                # The provider refused the input for its length: nothing ran and nothing
+                # was counted. Its own words make the caller's client compact the
+                # conversation and go on; the next request is another, shorter one.
+                status, code, error_details = 400, PROMPT_TOO_LONG, None
+                record.pop("no_replay", None)
+                record["prompt_limit"] = too_long
             elif not committed and consumed:
                 # A 5xx can make an upstream pool redispatch this paid turn.
                 # An inadmissible turn must not be retried by a pool or SDK.
@@ -983,7 +1007,7 @@ class NativeHandler(RelayHandler):
             record.update({"error": code, "status": 499 if disconnected else status})
             if not committed:
                 try:
-                    self.send_error_json(status, code, error_details, message=(
+                    self.send_error_json(status, code, error_details, message=too_long or (
                         unknown_field_message(body) if code == "unsupported_request_parameter" else None))
                 except OSError:
                     record["status"] = 499

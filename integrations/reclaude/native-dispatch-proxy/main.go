@@ -30,6 +30,13 @@ import (
 	"time"
 )
 
+// How long a dispatched request may wait for the provider's response headers.
+// The turn is spent once it is sent: giving up early loses an answer the provider
+// may already be producing. Half of the longest conversations on a slow line wait
+// over 80 seconds; the 120 allowed before cut off two turns in an hour (2026-12-16).
+// Everything in front of this proxy waits ten minutes or more.
+const responseHeaderWait = 5 * time.Minute
+
 type Grant struct {
 	ID      string `json:"id"`
 	Session string `json:"session_id"`
@@ -393,7 +400,7 @@ func main() {
 		log.Fatal("cannot load own native CA")
 	}
 	proxy, _ := url.Parse("http://" + *upstream)
-	transport := &http.Transport{Proxy: http.ProxyURL(proxy), TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, DisableKeepAlives: true, DisableCompression: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 120 * time.Second}
+	transport := &http.Transport{Proxy: http.ProxyURL(proxy), TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, DisableKeepAlives: true, DisableCompression: true, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: responseHeaderWait}
 	renew := func() (tls.Certificate, error) { next, _, err := certificate(*ca, *key); return next, err }
 	gate := &Gate{Directory: *directory, Session: *session, Upstream: *upstream, GetCertificate: rotatingCertificate(cert, renew, time.Now), Transport: transport}
 	server := &http.Server{Addr: *listen, Handler: gate, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 65536, ErrorLog: log.New(io.Discard, "", 0)}

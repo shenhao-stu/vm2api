@@ -27,6 +27,7 @@ from native_history import (HistoryError, active_efforts, answer_message, import
                             without_foreign_thinking, write_transcript)
 import native_history_boundary as boundary
 from native_closed_sessions import CODE as SESSION_CLOSED, details as closed_details, refusal_confirmed, refusal_reason
+from native_prompt_limit import CODE as PROMPT_TOO_LONG, prompt_refused, provider_words
 
 
 STRUCTURED_RESPONSE_LIMIT = 16 * 1024 * 1024
@@ -87,6 +88,14 @@ class ProviderRefusal(ContractError):
     def __init__(self, reason):
         super().__init__(SESSION_CLOSED)
         self.details = closed_details(reason)
+
+
+class PromptTooLong(ContractError):
+    """The provider refused this turn's input for its length. Nothing ran."""
+
+    def __init__(self, words):
+        super().__init__(PROMPT_TOO_LONG)
+        self.words = words
 
 
 class NativeRateLimit(ContractError):
@@ -1736,6 +1745,7 @@ class Session:
         rate_limit_error = None
         api_error = None
         refusal = None
+        too_long = False
         try:
             with self.process.stdout as stream, (
                 self.directory / "stdout.private.jsonl"
@@ -1772,6 +1782,7 @@ class Session:
                             # result. Drain that terminal instead of killing it early.
                             api_error = error
                             refusal = refusal_reason(event)
+                            too_long = prompt_refused(event)
                     elif event.get("type") == "assistant" and event.get("uuid"):
                         with self.assistant_ready:
                             self.last_native_message_id = event["message"]["id"]
@@ -1790,8 +1801,11 @@ class Session:
                             rate_limit_error = None
                         elif api_error is not None:
                             # A 403 that the result repeats is the provider refusing outright.
-                            self.events.put(ProviderRefusal(refusal)
-                                            if refusal and refusal_confirmed(event) else api_error)
+                            if refusal and refusal_confirmed(event):
+                                api_error = ProviderRefusal(refusal)
+                            elif too_long and event.get("is_error") is True:
+                                api_error = PromptTooLong(provider_words(getattr(self, "policy_log", None)))
+                            self.events.put(api_error)
                             api_error = refusal = None
                         elif event.get("is_error"):
                             self.events.put(ContractError("native_cli_error"))
@@ -2069,7 +2083,7 @@ class Session:
                         self.close()
                         if isinstance(event, NativeRateLimit) and self.guard_denied_retry(event):
                             raise ContractError('native_dispatch_retry_denied_no_replay')
-                        if isinstance(event, (NativeRateLimit, NativeProviderError, ProviderRefusal)):
+                        if isinstance(event, (NativeRateLimit, NativeProviderError, ProviderRefusal, PromptTooLong)):
                             raise event
                         if isinstance(event, ContractError) and str(event) == 'native_api_error':
                             raise ContractError('native_upstream_error_no_replay')
