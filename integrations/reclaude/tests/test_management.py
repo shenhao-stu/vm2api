@@ -7,9 +7,11 @@ import tempfile
 import threading
 import unittest
 import uuid
+from unittest.mock import patch
 
-from management import ManagementError, Manager, guard_status
-from management_server import Server
+import management
+from management import UNREAD, ManagementError, Manager, guard_status
+from management_server import READ_EVERY, Server, read_relay
 
 
 class ManagementTests(unittest.TestCase):
@@ -71,6 +73,61 @@ class ManagementTests(unittest.TestCase):
             with self.assertRaises(ManagementError):
                 self.action("resume_schedule")
         self.assertNotIn(("sub", "resume"), self.calls)
+
+    def failing(self, code, kind="runtime"):
+        def call(argv, action):
+            if argv == [kind]:
+                raise ManagementError(code, 503)
+            return self.call(argv, action)
+        self.manager.call = call
+
+    def test_a_failed_read_keeps_the_last_reading_and_is_tried_again_soon(self):
+        self.assertEqual(read_relay(self.manager), (0, READ_EVERY))
+        reading = self.manager.cached
+        for kind in ("runtime", "sub"):
+            for code in UNREAD:
+                self.failing(code, kind)
+                failures, waits = 0, []
+                for _ in range(5):
+                    failures, wait = read_relay(self.manager, failures)
+                    waits.append(wait)
+                self.assertEqual((failures, waits), (5, [5, 10, 15, 15, 15]))
+                self.assertIs(self.manager.cached, reading)
+        self.manager.call = self.call
+        self.assertEqual(read_relay(self.manager, failures), (0, READ_EVERY))
+        self.assertIsNot(self.manager.cached, reading)
+        self.assertFalse((self.manager.root / "audit.jsonl").exists())
+
+    def test_a_relay_that_was_reached_and_is_wrong_does_not_keep_an_old_reading(self):
+        read_relay(self.manager)
+        self.failing("sub_pause_unconfirmed")
+        self.assertEqual(read_relay(self.manager), (1, 5))
+        self.assertIsNone(self.manager.cached)
+
+    def test_a_relay_never_read_stays_unknown(self):
+        self.failing(UNREAD[0])
+        read_relay(self.manager)
+        self.assertIsNone(self.manager.cached)
+
+    def test_an_outage_long_enough_to_be_seen_is_recorded_once_with_its_length(self):
+        read_relay(self.manager)
+        self.manager.cached["observed_at"] -= 240
+        read_relay(self.manager, 12)
+        read_relay(self.manager)
+        row, = [json.loads(line) for line in (self.manager.root / "audit.jsonl").read_text().splitlines()]
+        self.assertEqual((row["event"], row["seconds"], row["failures"]), ("status_readable_again", 240, 12))
+
+    def test_a_status_read_is_given_up_sooner_than_an_action(self):
+        waits = {}
+        def run(argv, input, timeout, **_):
+            waits[json.loads(input)["action"]] = timeout
+            raise management.subprocess.TimeoutExpired(argv, timeout)
+        with patch.object(management.subprocess, "run", run):
+            for action in ("status", "stop", "verify_exit"):
+                with self.assertRaises(ManagementError) as caught:
+                    management.command(["relay"], action)
+                self.assertIn(caught.exception.code, UNREAD)
+        self.assertEqual(waits, {"status": 30, "stop": 85, "verify_exit": 85})
 
     def test_schedule_pause_preserves_inflight_and_worker(self):
         self.r.update(active_requests=3, pending_tools_sessions=2)

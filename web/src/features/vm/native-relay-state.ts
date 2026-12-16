@@ -127,7 +127,10 @@ export type NativeRelay = {
   upstream_swap?: UpstreamSwap | null
   /** 席位额度用尽后由管理端自动暂停调度，额度恢复后自动恢复。 */
   seat_quota_paused?: boolean
+  /** 超过十分钟读不到才有；在那之前给的是最近一次读数。 */
   management_unavailable?: boolean
+  /** 管理连接正中断、下面都是旧读数时才有：读数距今多少秒。 */
+  reading_age_seconds?: number
   observed_at: number
   authorization_latched: boolean
   guard: {

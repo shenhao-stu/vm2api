@@ -21,10 +21,17 @@ class ManagementError(Exception):
         super().__init__(code)
 
 
+# A status read answers in about five seconds over a slow line. One that hangs is given
+# up sooner than an action, which may be waiting for turns to finish.
+STATUS_SECONDS, ACTION_SECONDS = 30, 85
+# What `command` raises when nothing was learned, as opposed to something being wrong.
+UNREAD = ("management_command_failed", "management_command_rejected", "management_command_unavailable")
+
+
 def command(argv, action):
     try:
-        p = subprocess.run(argv, input=json.dumps({"action": action}),
-                           capture_output=True, text=True, timeout=85)
+        p = subprocess.run(argv, input=json.dumps({"action": action}), capture_output=True, text=True,
+                           timeout=STATUS_SECONDS if action == "status" else ACTION_SECONDS)
         if p.returncode:
             raise ManagementError("management_command_failed", 503)
         result = json.loads(p.stdout)

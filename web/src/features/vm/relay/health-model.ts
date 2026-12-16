@@ -202,6 +202,12 @@ export function seatNotices(relay: NativeRelay, now: number): SeatNotice[] {
     })
     return notices
   }
+  if (relay.reading_age_seconds)
+    notices.push({
+      key: 'management',
+      cls: 'none',
+      text: `管理连接暂时中断，显示的是 ${Math.max(1, Math.floor(relay.reading_age_seconds / 60))} 分钟前的读数，恢复后自动更新`,
+    })
   const swap = upstreamSwap(relay, now)
   const times = (parts: (string | null)[]) =>
     parts.filter(Boolean).join('，') || undefined

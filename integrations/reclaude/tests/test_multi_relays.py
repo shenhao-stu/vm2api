@@ -9,7 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 from management_agent import account_windows
-from management_server import Server
+from management_server import CURRENT_SECONDS, STANDS_SECONDS, Server
 
 
 class RelayRegistryTests(unittest.TestCase):
@@ -96,6 +96,24 @@ class RelayRegistryTests(unittest.TestCase):
         b.action.assert_called_once_with("stop", "op")
         a.action.assert_not_called()
         a.logs.assert_not_called()
+
+    def test_a_reading_stands_with_its_age_until_it_is_too_old_to_say_anything(self):
+        a, b = self.managers
+        server = Server(("127.0.0.1", 0), [a, b], lambda _: True)
+        self.addCleanup(server.server_close)
+        for age, shown in ((0, None), (CURRENT_SECONDS - 2, None), (CURRENT_SECONDS + 1, CURRENT_SECONDS + 1),
+                           (STANDS_SECONDS - 2, STANDS_SECONDS - 2)):
+            a.cached = {"id": "relay-1", "observed_at": time.time() - age, "runtime": {"http_ready": True}}
+            item = server.statuses()[0]
+            self.assertEqual(item.get("reading_age_seconds"), shown, age)
+            self.assertNotIn("management_unavailable", item)
+            self.assertTrue(item["runtime"]["http_ready"])
+            # What is kept is not changed by being shown.
+            self.assertNotIn("reading_age_seconds", a.cached)
+        a.cached["observed_at"] = time.time() - STANDS_SECONDS - 1
+        item = server.statuses()[0]
+        self.assertTrue(item["management_unavailable"])
+        self.assertFalse(item["runtime"]["http_ready"])
 
     def test_window_owner_and_unit(self):
         path = Path(self.temp.name) / "quota.json"

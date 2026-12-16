@@ -213,6 +213,17 @@ describe('seat blade', () => {
     expect(blade.textContent).toContain('在途—/10')
   })
 
+  it('keeps showing the last reading while the management link is down, and says how old it is', async () => {
+    const { blade } = await mount({ ...healthy(), reading_age_seconds: 200 })
+    expect(blade.querySelector('[role=status]')?.textContent).toBe(
+      '管理连接暂时中断，显示的是 3 分钟前的读数，恢复后自动更新'
+    )
+    expect(blade.querySelectorAll('[role=meter]').length).toBeGreaterThan(0)
+    await cleanup()
+    const current = await mount(healthy())
+    expect(current.blade.textContent).not.toContain('管理连接')
+  })
+
   it('offers the sync button only where the backend can read /usage', async () => {
     const old = await mount(relayFixture(), { syncSupported: false })
     expect(old.blade.querySelector('button[aria-label="同步额度"]')).toBeNull()

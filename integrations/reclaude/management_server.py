@@ -10,12 +10,17 @@ import threading
 import urllib.error
 import urllib.request
 
-from management import ManagementError, Manager
+from management import UNREAD, ManagementError, Manager
 from enrolled_device import EnrolledDevice
 from onboarding_store import OnboardingError, Store
 
 PREFIX = "/api/panel/native-relays"
 ONBOARDING = PREFIX + "/onboarding"
+# A relay is read every half minute over the line to its machine, and one read in a few dozen
+# fails there. The last reading stands meanwhile: shown as current, then with its age, and
+# only after ten minutes as not known.
+READ_EVERY, READ_AGAIN = 30, (5, 10, 15)
+CURRENT_SECONDS, STANDS_SECONDS = 90, 600
 
 
 def panel_admin(url, authorization):
@@ -31,6 +36,22 @@ def panel_admin(url, authorization):
         raise ManagementError("panel_login_required", 401 if exc.code == 401 else 403) from None
     except (OSError, ValueError):
         raise ManagementError("panel_auth_unavailable", 503) from None
+
+
+def read_relay(manager, failures=0):
+    """One reading of a relay. Returns how many have failed in a row, and when to read again."""
+    before = manager.cached
+    try:
+        manager.refresh()
+    except Exception as error:
+        if getattr(error, "code", None) not in UNREAD:
+            manager.cached = None  # it was reached, and something is wrong there
+        return failures + 1, READ_AGAIN[min(failures, len(READ_AGAIN) - 1)]
+    if failures and before:
+        seconds = round(time.time() - before["observed_at"])
+        if seconds >= CURRENT_SECONDS:
+            manager.record("status_readable_again", seconds=seconds, failures=failures)
+    return 0, READ_EVERY
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -186,8 +207,9 @@ class Server(http.server.ThreadingHTTPServer):
         items = []
         for manager in self.managers.values():
             cached = manager.cached
-            if cached and time.time() - cached["observed_at"] < 90:
-                items.append(cached)
+            age = time.time() - cached["observed_at"] if cached else STANDS_SECONDS
+            if age < STANDS_SECONDS:
+                items.append(cached if age < CURRENT_SECONDS else {**cached, "reading_age_seconds": round(age)})
                 continue
             item = {key: manager.config[key] for key in
                     ("id", "name", "node", "binding", "sub_account", "concurrency", "models")}
@@ -229,12 +251,10 @@ def main():
 
     def monitor(manager):
         # Stops by itself once the relay is no longer served.
+        failures = 0
         while not stopped.is_set() and server.managers.get(manager.config["id"]) is manager:
-            try:
-                manager.refresh()
-            except Exception:
-                manager.cached = None
-            stopped.wait(30)
+            failures, wait = read_relay(manager, failures)
+            stopped.wait(wait)
 
     def follow():
         while not stopped.is_set():
