@@ -199,3 +199,28 @@ test('the closed-conversation code is a 400 only', () => {
     assert.equal(safeNativeRelayError(status, { code: 'upstream_refused_session_closed' }, 'claude-opus-5-5'), null)
   }
 })
+
+test('a used-up Fable window names only the Fable model, for both ways the seat learns of it', () => {
+  const reset = { reset_at: 1797512400, reset_seconds: 108000 }
+  const refusals = {
+    // The provider refused a dispatched turn at the Fable window, unbilled.
+    dispatched: {
+      rate_limit_type: 'seven_day_overage_included', api_error: 'model_requires_usage_credits',
+      quota_scope: 'model', quota_family: 'fable',
+    },
+    // The seat already knew the window was closed and dispatched nothing.
+    admission: { rate_limit_type: 'seven_day_fable', local_admission: true },
+  }
+  for (const [name, kind] of Object.entries(refusals)) {
+    const error = {
+      code: 'native_rate_limit',
+      details: { upstream_type: 'rate_limit_error', model: 'claude-fable-5-2', unbilled: true, ...reset, ...kind },
+    }
+    const out = safeNativeRelayError(429, error, 'claude-fable-5-2')
+    assert.deepEqual([out.type, out.code, out.model, out.reset_seconds],
+      ['rate_limit_error', 'model_cooldown', 'claude-fable-5-2', 108000], name)
+    assert.equal(out.details.unbilled, true, name)
+    assert.equal(isUnbilledModelQuotaRefusal(error, 'claude-fable-5-2'), true, name)
+    assert.equal(isUnbilledModelQuotaRefusal(error, 'claude-opus-5-5'), false, name)
+  }
+})
