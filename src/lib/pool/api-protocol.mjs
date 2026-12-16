@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { officialMessagesBody } from '../protocol/anthropic-messages.mjs'
 import { prepareClassifierBody } from '../protocol/request-purpose.mjs'
 import { isUnbilledModelQuotaRefusal, safeNativeRelayError } from '../protocol/native-relay-error.mjs'
@@ -457,6 +458,10 @@ export async function runApiInference({
   } catch {
     wire = null
   }
+  const wait = isNativeRelay ? linkWait(cfg) : null
+  const start = performance.now()
+  const deadline = start + (Number.isFinite(timeoutMs) ? timeoutMs : 300_000)
+  const until = wait ? Math.min(start + wait.total, deadline) : start
   const sendOnce = () =>
     forwardApi({
       cfg,
@@ -467,42 +472,50 @@ export async function runApiInference({
       // A native backend finishes its accepted turn after caller disconnect.
       // Keep that response until final usage or the existing upstream deadline.
       signal: drainOnCancel ? undefined : signal,
-      timeoutMs,
+      timeoutMs: wait ? Math.max(1, Math.ceil(deadline - performance.now())) : timeoutMs,
     })
-  // The kernel's 502 is read here, once, and kept with the answer as `payload`.
+  // Both the initial body and any confirmed cache miss share the same budget.
+  // Only a refused connection proves that no request reached the relay.
   const send = async () => {
-    const wait = isNativeRelay ? linkWait(cfg) : null
-    const until = Date.now() + (wait ? wait.total : 0)
     for (;;) {
       const answer = await sendOnce()
       if (!wait || Number(answer.statusCode) !== 502) return answer
-      answer.payload = await readApiJson(answer).catch(() => ({}))
+      answer.payload = (await readApiJson(answer).catch(() => null)) ?? {}
       if (!nativeLinkRefused(answer.payload)) return answer
-      if (signal?.aborted || Date.now() + wait.every > until) {
-        answer.payload = LINK_DOWN
-        return answer
+      if (!signal?.aborted && performance.now() + wait.every < until) {
+        try {
+          await sleep(wait.every, undefined, { signal: signal ?? undefined })
+        } catch (error) {
+          if (!signal?.aborted) throw error
+        }
+        if (!signal?.aborted && performance.now() < until) continue
       }
-      await new Promise((resolve) => setTimeout(resolve, wait.every))
+      answer.payload = LINK_DOWN
+      return answer
     }
   }
   let upstream
   try {
     upstream = await send()
-    if (
-      wire?.base &&
-      Number(upstream.statusCode) >= 400 &&
-      !upstream.headers?.['x-native-relay-body-stored'] &&
-      // The relay did not see a request the link refused: it still has the base.
-      upstream.payload !== LINK_DOWN
-    ) {
-      // A relay that took the body in says so with the handle it kept it under,
-      // before it starts anything. Without one the relay no longer has the base
-      // (409), rebuilt a different body, or is a version that read the shortened
-      // body as the request itself. Nothing was started: send this body whole.
-      upstream.resume?.()
-      forgetNativeBase(bodyKey, wire, upstream.headers)
-      wire = { text: bodyText, headers: { 'x-native-relay-body': 'full' }, record: wire.record }
-      upstream = await send()
+    if (wire?.base && !upstream.headers?.['x-native-relay-body-stored'] && [400, 409].includes(upstream.statusCode)) {
+      // Missing headers alone do not prove a miss. A reset, refusal or lost
+      // response can follow an accepted turn. Never replay it or evict its base.
+      upstream.payload = (await readApiJson(upstream).catch(() => null)) ?? {}
+      const code = upstream.payload?.error?.code
+      const missing =
+        upstream.statusCode === 409 && (code === 'native_body_base_unknown' || code === 'native_body_delta_mismatch')
+      const legacy = upstream.statusCode === 400 && (code === 'model_not_supported' || code === 'invalid_body_delta')
+      if (missing || legacy) {
+        forgetNativeBase(bodyKey, wire, upstream.headers)
+        if (signal?.aborted) return settle({ ok: false, status: 499, terminalState: 'cancelled', attemptCount: 0 })
+        if (performance.now() < deadline) {
+          wire = { text: bodyText, headers: { 'x-native-relay-body': 'full' }, record: wire.record }
+          upstream = await send()
+        }
+      }
+    }
+    if (upstream.payload === LINK_DOWN && signal?.aborted) {
+      return settle({ ok: false, status: 499, terminalState: 'cancelled', attemptCount: 0 })
     }
     if (isNativeRelay) rememberNativeFields(picked.endpoint.id, upstream.headers)
     try {

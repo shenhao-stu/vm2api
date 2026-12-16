@@ -227,3 +227,62 @@ test('a shortened body the link refused: the relay still has its base, and nothi
   assert.equal(seen.at(-1).mode, 'delta')
   assert.ok(seen.at(-1).body.length < seen[0].body.length / 20, `${seen.at(-1).body.length} of ${seen[0].body.length}`)
 })
+
+test('cancelling in a reconnect sleep cannot start a paid turn when the link comes back', async (t) => {
+  forgetNativeBodies()
+  const gone = new AbortController()
+  const { seen, turn } = await gateway(t, ({ count }) => {
+    if (count !== 1) return { status: 200, headers: {} }
+    setTimeout(() => gone.abort(), 30)
+    return { kernel: REFUSED }
+  })
+  const result = await turn(
+    { native_link_wait_ms: 3000, native_link_retry_ms: 400 },
+    { signal: gone.signal, drainOnCancel: true },
+  )
+  assert.equal(seen.length, 1)
+  assert.equal(result.status, 499)
+  assert.equal(result.usageComplete, true)
+})
+
+test('a reconnect cannot renew the upstream timeout', async (t) => {
+  const { seen, turn } = await gateway(t, ({ count }) => (count === 1 ? { kernel: REFUSED } : { status: 200 }))
+  const result = await turn({ native_link_retry_ms: 300, native_link_wait_ms: 3000 }, { timeoutMs: 140 })
+  assert.equal(seen.length, 1)
+  assert.equal(result.status, 502)
+  assert.match(result.body.error.message, /^native_link_down:/)
+})
+
+for (const [kind, failure] of [
+  ['EOF', { kernel: DROPPED }],
+  ['timeout', { kernel: 'context deadline exceeded' }],
+  ['busy', { status: 429, code: 'relay_concurrency_limit' }],
+  ['unready', { status: 503, code: 'native_not_ready' }],
+  ['different conflict', { status: 409, code: 'session_busy' }],
+  ['request refusal', { status: 400, code: 'tool_result_set_mismatch' }],
+  ['upstream refusal', { status: 403, code: 'permission_error' }],
+]) {
+  test(`a delta met with ${kind} is never replayed whole or evicted`, async (t) => {
+    forgetNativeBodies()
+    const { seen, turn } = await gateway(t, ({ count, wire }) => {
+      if (count === 2) return failure
+      return { status: 200, headers: { 'x-native-relay-body-stored': `${'d'.repeat(64)}/${sha(wire)}` } }
+    })
+    const messages = [{ role: 'user', content: 'test fixture '.repeat(9000) }]
+    const ask = () =>
+      turn(
+        {},
+        { convertedBody: { model: 'claude-test', max_tokens: 32, metadata: { user_id: 'session-link' }, messages } },
+      )
+    assert.equal((await ask()).status, 200)
+    messages.push({ role: 'assistant', content: 'A' }, { role: 'user', content: 'B' })
+    const failureResult = await ask()
+    assert.deepEqual(
+      seen.map((s) => s.mode),
+      ['full', 'delta'],
+    )
+    assert.equal(failureResult.status, failure.status ?? 502)
+    assert.equal((await ask()).status, 200)
+    assert.equal(seen.at(-1).mode, 'delta')
+  })
+}
