@@ -114,7 +114,10 @@ def windows_from_report(report, now_ms):
             reset = int(date.timestamp() * 1000)
         found.append({'key': key, 'scope': scope, 'used_percent': _percent(row['percent']),
                       'resets_at_ms': reset, 'observed_at_ms': now_ms, 'source': 'cli_usage'})
-    if not {'five_hour', 'seven_day'} <= seen:
+    # Plans without a five-hour limit omit the session row entirely. The
+    # account-wide weekly window is still required. A report replaces the
+    # previous set, so an obsolete session limit cannot block this plan.
+    if 'seven_day' not in seen:
         raise ValueError('incomplete_report')
     extra = report['rate_limits'].get('extra_usage')
     overage = extra.get('is_enabled') if isinstance(extra, dict) else None

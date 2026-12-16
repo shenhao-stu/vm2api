@@ -303,6 +303,55 @@ class Sync(unittest.TestCase):
         self.assertFalse((self.root / "usage-sync.request").exists())
         self.assertEqual(len(self.calls), 1)
 
+    def test_weekly_only_plan_is_a_successful_sync_with_normal_cadence(self):
+        sync = self.sync()
+        del self.result['rate_limits']['limits'][0]
+        self.assertIsNone(sync.run_once())
+        snap = self.store.snapshot()
+        self.assertEqual([w['key'] for w in snap['windows']], ['seven_day', 'seven_day_fable'])
+        self.assertIsNotNone(snap['sync']['last_success_at_ms'])
+        self.assertFalse(snap['stale'])
+        self.assertIsNone(snap['sync']['last_error'])
+        self.assertIsNone(self.store.closed_window('claude-opus-5-5'))
+        self.advance(151)
+        self.assertFalse(sync.due())
+        self.advance(450)
+        self.assertTrue(sync.due())
+        self.result = report()
+        self.assertIsNone(sync.run_once())
+        self.assertEqual(self.store.snapshot()['windows'][0]['key'], 'five_hour')
+
+    def test_weekly_only_plan_replaces_old_session_and_keeps_scoped_cooldown(self):
+        sync = self.sync()
+        self.result = report(session=100)
+        self.assertIsNone(sync.run_once())
+        self.assertEqual(self.store.closed_window('claude-opus-5-5')[0], 'five_hour')
+        self.advance(65)
+        self.result = report(weekly=55, fable=100)
+        del self.result['rate_limits']['limits'][0]
+        self.assertIsNone(sync.run_once())
+        self.assertEqual(self.store.snapshot()['windows'][0]['used_percent'], 55)
+        self.assertIsNone(self.store.closed_window('claude-opus-5-5'))
+        self.assertEqual(self.store.closed_window('claude-fable-5-5')[0], 'seven_day_fable')
+        restored = UsageStore(self.root / 'usage.json', 600, clock=self.wall)
+        self.assertEqual(restored.snapshot()['windows'], self.store.snapshot()['windows'])
+        self.assertIsNone(restored.closed_window('claude-sonnet-5-5'))
+
+    def test_weekly_only_plan_still_honors_an_exhausted_week(self):
+        self.result = report(weekly=100)
+        self.result['rate_limits']['limits'] = self.result['rate_limits']['limits'][1:2]
+        self.assertIsNone(self.sync().run_once())
+        self.assertEqual(self.store.closed_window('claude-opus-5-5')[0], 'seven_day')
+
+    def test_invalid_weekly_only_report_changes_nothing(self):
+        sync = self.sync()
+        self.assertIsNone(sync.run_once())
+        before = self.store.snapshot()['windows']
+        self.result = report(weekly=90, fable='bad')
+        del self.result['rate_limits']['limits'][0]
+        self.assertEqual(sync.run_once(), 'usage_probe_invalid_report')
+        self.assertEqual(self.store.snapshot()['windows'], before)
+
     def test_a_failed_reading_keeps_the_last_windows_and_retries_sooner(self):
         sync = self.sync()
         self.advance(21)
