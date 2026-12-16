@@ -4,6 +4,9 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import re
+import threading
+import time
 
 
 # The provider took the account behind this seat out of service and replaces it
@@ -32,13 +35,52 @@ def current_account_refusal(error, daemon_started_at):
     return ACCOUNT_REFUSALS.get(code) if isinstance(code, str) else None
 
 
+# A sync the provider never answered: Go reports the request it could not finish as
+# `Get "<url>": <cause>`. An answer of any status is reported as "unexpected status".
+UNANSWERED_SYNC = re.compile(r'(?:Get|Post) "https://[^"\s]+": \S')
+# The daemon syncs about once a minute and calls its gateway unhealthy after one
+# sync that got no answer. On 2026-12-16 five seats left service 87 times in under
+# three hours that way; 78 of the 80 unanswered ones answered again within 180 s,
+# and each time the conversations of the seat were moved to another account.
+UNANSWERED_SYNC_GRACE_SECONDS = 180
+
+
+def unanswered_sync(error):
+    """Whether the last account sync ended without any answer from the provider.
+
+    Such a sync says nothing about the account: not that it is refused, replaced
+    or revoked, and not that it is in order.
+    """
+    if not isinstance(error, dict) or error.get("kind") != "account_sync_failed":
+        return False
+    detail = error.get("detail")
+    return (isinstance(detail, str) and "unexpected status" not in detail
+            and UNANSWERED_SYNC.search(detail) is not None)
+
+
 def current_account_needs_review(error, daemon_started_at):
     return current_account_refusal(error, daemon_started_at) == "native_account_needs_review"
 
 
 class NativeHealth:
-    def __init__(self, home, binding):
+    def __init__(self, home, binding, unanswered_grace_seconds=0, clock=time.monotonic):
+        """`unanswered_grace_seconds` is how long syncs may go unanswered before the seat is
+        unready. It needs a process that keeps reading: one reading alone allows none."""
         self.home, self.binding = Path(home), str(binding)
+        self.unanswered_grace_seconds, self.clock = unanswered_grace_seconds, clock
+        self.unanswered_since = None
+        self.lock = threading.Lock()
+
+    def awaiting_answer(self, error):
+        """Whether the syncs since the last answered one are all unanswered and still recent."""
+        with self.lock:
+            if not unanswered_sync(error):
+                self.unanswered_since = None
+                return False
+            now = self.clock()
+            if self.unanswered_since is None:
+                self.unanswered_since = now
+            return now - self.unanswered_since < self.unanswered_grace_seconds
 
     def state(self):
         return json.loads((self.home / ".rec/state.json").read_text())
@@ -93,7 +135,10 @@ class NativeHealth:
                 )
             )
             failed = []
-            if not state["daemon"]["running"] or not identity["gateway"]["healthy"]:
+            # The daemon reports an unanswered sync twice: as this error and as an
+            # unhealthy gateway. Both wait together.
+            awaiting = self.awaiting_answer(identity.get("last_error"))
+            if not state["daemon"]["running"] or not (identity["gateway"]["healthy"] or awaiting):
                 failed.append("native_unavailable")
             if not state["daemon"].get("leak_report"):
                 failed.append("native_reporting_unavailable")
@@ -109,7 +154,7 @@ class NativeHealth:
                 identity.get("last_error"), state["daemon"].get("started_at_ms")
             )):
                 failed.append(refusal)
-            elif identity.get("last_error"):
+            elif identity.get("last_error") and not awaiting:
                 failed.append("native_identity_error")
             return failed
         except (OSError, ValueError, KeyError, TypeError):

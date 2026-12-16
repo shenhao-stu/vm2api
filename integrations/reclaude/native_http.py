@@ -25,7 +25,7 @@ from native_bridge_session import ProviderRefusal
 from native_closed_sessions import CODE as SESSION_CLOSED, ClosedSessions
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
-from native_health import NativeHealth, validate_official
+from native_health import NativeHealth, UNANSWERED_SYNC_GRACE_SECONDS, validate_official
 from native_bridge_session import REQUEST_FIELDS, history_shape, signature, unknown_field_message, with_inline_tools
 from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
 from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
@@ -1140,7 +1140,7 @@ def main():
         p.error("configuration channels require an account budget, not a per-CLI session budget")
     limits = Limits(models=tuple(args.model), concurrency=args.concurrency,
                     body_bytes=args.max_body_mib * 1024 * 1024)
-    health = NativeHealth(args.home, args.binding)
+    health = NativeHealth(args.home, args.binding, UNANSWERED_SYNC_GRACE_SECONDS)
     env = {
         "HOME": str(args.home),
         "USER": "reclaude",
