@@ -22,9 +22,10 @@ import threading
 import time
 import uuid
 import urllib.request
-from native_history import (HistoryError, active_efforts, answer_message, import_plan, native_prefix, results_first,
-                            trailing_system_text, transcript_path, validate_system_messages,
-                            without_empty_answers, without_foreign_thinking, write_transcript)
+from native_history import (HistoryError, active_efforts, answer_message, drop_unsent_results, import_plan,
+                            native_prefix, results_first, trailing_system_text, transcript_path,
+                            validate_system_messages, without_empty_answers, without_foreign_thinking,
+                            write_transcript)
 import native_history_boundary as boundary
 from native_closed_sessions import CODE as SESSION_CLOSED, details as closed_details, refusal_confirmed, refusal_reason
 from native_prompt_limit import CODE as PROMPT_TOO_LONG, prompt_refused, provider_words
@@ -1008,6 +1009,8 @@ class Session:
         self.cold_reason = self.launch_ms = None
         # Why a channel that could have started from another channel's transcript did not.
         self.branch_note = None
+        # How many results a stopped CLI had recorded for calls still out were removed, or why none could be.
+        self.unsent_results = None
         self.usage_observer = None
         self.policy_wait_seconds = POLICY_WAIT_SECONDS
         # The organization that produced this conversation's turns here.
@@ -1576,7 +1579,26 @@ class Session:
                 and all(type(stats.get(k)) is int and stats[k] == 0
                         for k in ("upstream_attempts", "denied")))
 
+    def forget_unsent_results(self):
+        """Before a CLI takes over calls that are out, remove what the stopped one recorded as their results.
+
+        See drop_unsent_results(). This never refuses a request: a transcript
+        that cannot be read, or is not as expected, is left as it is.
+        """
+        if not (self.resume_uuid and self.pending_ids and self.history_profile is not None):
+            return
+        try:
+            removed = drop_unsent_results(
+                transcript_path(self.history_profile, self.directory, self.native_id),
+                self.resume_uuid, self.pending_ids)
+        except (HistoryError, OSError, ValueError) as error:
+            self.unsent_results = str(error) if isinstance(error, HistoryError) else type(error).__name__
+            return
+        if removed:
+            self.unsent_results = removed
+
     def launch(self):
+        self.forget_unsent_results()
         config = {
             "mcpServers": {
                 "caller": {
@@ -1957,7 +1979,7 @@ class Session:
         mutation_started = False
         initialization_boundary = None
         self.abort_terminal_reason = None
-        self.cold_reason = self.launch_ms = self.branch_note = None
+        self.cold_reason = self.launch_ms = self.branch_note = self.unsent_results = None
         self.streaming_tools = frozenset()
         # Set when this turn is the first of a channel started from another's transcript.
         branch, branch_outcome = None, 'failed'

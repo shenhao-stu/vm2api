@@ -1041,7 +1041,8 @@ class NativeHandler(RelayHandler):
                         (session.directory / "dispatch").glob("*.consumed.json")
                     )
                     record["attempts"] = len(consumed - before)
-                    for field in ("cold_reason", "launch_ms", "stop_sequence", "branch_note", "search"):
+                    for field in ("cold_reason", "launch_ms", "stop_sequence", "branch_note", "unsent_results",
+                                  "search"):
                         value = getattr(session, field, None)
                         if value is not None:
                             record[field] = value

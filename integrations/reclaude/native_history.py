@@ -416,6 +416,112 @@ def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd, 
     raise HistoryError('native_prefix_answer_missing')
 
 
+# How much of a transcript's end is read for what a stopped CLI wrote after its last answer.
+UNSENT_TAIL_BYTES = 4 * 1024 * 1024
+
+
+def drop_unsent_results(path, assistant_uuid, tool_ids):
+    """Remove from a native transcript the results recorded for calls no caller has answered yet.
+
+    A CLI that is stopped while its tool calls are out records them as failed on
+    its way out: a result of its own, "Connection closed". The process that
+    takes the conversation over is given the caller's results and sends those.
+    The process after that one reads the transcript, finds two results for the
+    call, and sends the first. The provider is shown a failed call where it had
+    been shown the caller's result, drops every thinking block issued since as
+    no longer following what it followed, and the conversation is written to
+    its cache again from that message on: seven of eight restarts of one
+    conversation, 314k tokens for one of them (2026-12-16).
+
+    `assistant_uuid` is the line the calls end at. Nothing written before it is
+    looked at, and of what follows only results for `tool_ids` alone and the
+    lines hanging from them go: when this is called no caller's result for
+    those calls has been given to a CLI. Returns how many lines went.
+
+    Such a record is the last thing a stopped CLI writes, so the file is
+    usually only cut there. When other lines follow, it is replaced in one
+    step. Only the end of the file is read: transcripts run to tens of
+    megabytes and this is done before every such restart.
+    """
+    wanted = set(tool_ids)
+    if not wanted:
+        return 0
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise HistoryError('native_transcript_unavailable')
+    start = max(0, path.stat().st_size - UNSENT_TAIL_BYTES)
+    with path.open('rb') as stream:
+        stream.seek(start)
+        data = stream.read()
+    # What was read may begin inside a line; that piece does not parse, and is passed over as such.
+    spans, at = [], start
+    for raw in data.split(b'\n'):
+        spans.append((at, raw))
+        at += len(raw) + 1
+    tail = []
+    for at, raw in reversed(spans):
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            entry = None
+        if isinstance(entry, dict) and entry.get('uuid') == assistant_uuid:
+            break
+        tail.append((at, raw, entry))
+    else:
+        raise HistoryError('native_transcript_answer_missing')
+    tail.reverse()
+    removed, gone = [], set()
+    for position, (at, raw, entry) in enumerate(tail):
+        if not isinstance(entry, dict):
+            continue
+        message = entry.get('message')
+        content = message.get('content') if isinstance(message, dict) else None
+        unsent = (entry.get('type') == 'user' and isinstance(content, list) and bool(content) and all(
+            isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('tool_use_id') in wanted
+            for b in content))
+        if not unsent and entry.get('parentUuid') not in gone and entry.get('leafUuid') not in gone:
+            continue
+        if entry.get('type') == 'assistant':
+            # A request that held such a result was answered: it is the conversation now.
+            raise HistoryError('native_unsent_result_answered')
+        removed.append(position)
+        if isinstance(entry.get('uuid'), str):
+            gone.add(entry['uuid'])
+    if not removed:
+        return 0
+    cut = tail[removed[0]][0]
+    rest = b'\n'.join(raw for position, (at, raw, entry) in enumerate(tail)
+                      if position > removed[0] and position not in removed)
+    if not rest:
+        with path.open('r+b') as out:
+            out.truncate(cut)
+            os.fsync(out.fileno())
+        return len(removed)
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        with path.open('rb') as source, os.fdopen(
+                os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as out:
+            os.fchmod(out.fileno(), path.stat().st_mode & 0o777)
+            left = cut
+            while left:
+                block = source.read(min(left, 1024 * 1024))
+                if not block:
+                    raise HistoryError('native_transcript_unavailable')
+                out.write(block)
+                left -= len(block)
+            out.write(rest)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    except (OSError, HistoryError):
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return len(removed)
+
+
 def write_transcript(profile, directory, native_id, messages, initial_effort=None, prefix=None):
     """Use CLI 2.1.304's native JSONL resume format, with our own UUIDs and cwd.
 
