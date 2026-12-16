@@ -66,6 +66,40 @@ class UnsentResults(unittest.TestCase):
     def drop(self, ids=('a', 'b')):
         return drop_unsent_results(self.path, self.b['uuid'], set(ids))
 
+    def test_real_result_is_never_treated_as_the_cli_shutdown_placeholder(self):
+        for update in ({"content": "ok", "is_error": False}, {"content": "tool error"},
+                       {"content": "Connection closed", "is_error": False}):
+            real = failed('a', self.a['uuid'])
+            real['message']['content'][0].update(update)
+            written = self.write(real)
+            self.assertEqual(self.drop(), 0)
+            self.assertEqual(self.entries(), written)
+
+    def test_preserve_results_without_the_shutdown_marker_or_from_another_session(self):
+        for key, value in (('toolUseResult', None), ('sessionId', 'other'), ('isSidechain', True)):
+            row = failed('a', self.a['uuid'])
+            row[key] = value
+            written = self.write(row)
+            self.assertEqual(self.drop(), 0)
+            self.assertEqual(self.entries(), written)
+
+    def test_never_drop_a_real_message_descended_from_a_placeholder(self):
+        record = failed('a', self.a['uuid'])
+        real = line('user', record['uuid'], [{'type': 'text', 'text': 'new message'}])
+        written = self.write(record, real)
+        with self.assertRaisesRegex(HistoryError, 'native_unsent_result_ambiguous'):
+            self.drop()
+        self.assertEqual(self.entries(), written)
+
+    def test_non_string_reference_leaves_the_record_untouched(self):
+        for name in ('parentUuid', 'leafUuid'):
+            tail = line('attachment')
+            tail[name] = {}
+            written = self.write(failed('a', self.a['uuid']), tail)
+            with self.assertRaisesRegex(HistoryError, 'native_unsent_result_ambiguous'):
+                self.drop()
+            self.assertEqual(self.entries(), written)
+
     def test_the_failure_a_stopped_cli_recorded_is_removed_and_nothing_else(self):
         record = failed('a', self.a['uuid'])
         written = self.write(record)
@@ -78,6 +112,22 @@ class UnsentResults(unittest.TestCase):
         # The last thing in the file is cut off it: the same file, nothing copied.
         self.assertEqual((self.path.stat().st_ino, stat.S_IMODE(self.path.stat().st_mode)), (file, 0o640))
         self.assertEqual(os.listdir(self.root), ['transcript.jsonl'])
+
+    def test_concurrent_append_aborts_both_truncate_and_replace(self):
+        for keep in ([], [{'type': 'mode', 'sessionId': 'session'}]):
+            self.write(failed('a', self.a['uuid']), *keep)
+            was = self.path.read_bytes()
+            original = json.loads
+            def append_once(raw):
+                if self.path.stat().st_size == len(was):
+                    with self.path.open('ab') as out:
+                        out.write(b'{"type":"user"}\n')
+                return original(raw)
+            with patch.object(native_history.json, 'loads', side_effect=append_once):
+                with self.assertRaisesRegex(HistoryError, 'native_transcript_changed'):
+                    self.drop()
+            self.assertEqual(self.path.read_bytes(), was + b'{"type":"user"}\n')
+            self.assertEqual(os.listdir(self.root), ['transcript.jsonl'])
 
     def test_one_record_for_every_call_that_was_out(self):
         self.write(failed('a', self.a['uuid']), failed('b', self.b['uuid']))

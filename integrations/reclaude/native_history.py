@@ -449,10 +449,11 @@ def drop_unsent_results(path, assistant_uuid, tool_ids):
     path = Path(path)
     if path.is_symlink() or not path.is_file():
         raise HistoryError('native_transcript_unavailable')
-    start = max(0, path.stat().st_size - UNSENT_TAIL_BYTES)
+    original = path.stat()
+    start = max(0, original.st_size - UNSENT_TAIL_BYTES)
     with path.open('rb') as stream:
         stream.seek(start)
-        data = stream.read()
+        data = stream.read(UNSENT_TAIL_BYTES)
     # What was read may begin inside a line; that piece does not parse, and is passed over as such.
     spans, at = [], start
     for raw in data.split(b'\n'):
@@ -469,6 +470,9 @@ def drop_unsent_results(path, assistant_uuid, tool_ids):
         tail.append((at, raw, entry))
     else:
         raise HistoryError('native_transcript_answer_missing')
+    session = entry.get('sessionId')
+    if entry.get('type') != 'assistant' or not isinstance(session, str) or not session:
+        raise HistoryError('native_unsent_result_ambiguous')
     tail.reverse()
     removed, gone = [], set()
     for position, (at, raw, entry) in enumerate(tail):
@@ -476,24 +480,44 @@ def drop_unsent_results(path, assistant_uuid, tool_ids):
             continue
         message = entry.get('message')
         content = message.get('content') if isinstance(message, dict) else None
-        unsent = (entry.get('type') == 'user' and isinstance(content, list) and bool(content) and all(
-            isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('tool_use_id') in wanted
-            for b in content))
-        if not unsent and entry.get('parentUuid') not in gone and entry.get('leafUuid') not in gone:
-            continue
-        if entry.get('type') == 'assistant':
-            # A request that held such a result was answered: it is the conversation now.
-            raise HistoryError('native_unsent_result_answered')
+        parent, leaf = entry.get('parentUuid'), entry.get('leafUuid')
+        if any(ref is not None and not isinstance(ref, str) for ref in (parent, leaf)):
+            raise HistoryError('native_unsent_result_ambiguous')
+        # An ID alone is not evidence that the old process wrote the result.
+        # Require the CLI shutdown marker and its matching error payload.
+        unsent = (entry.get('type') == 'user' and entry.get('isSidechain') is False
+                  and entry.get('sessionId') == session and entry.get('toolUseResult') == 'Error: Connection closed'
+                  and isinstance(parent, str) and entry.get('sourceToolAssistantUUID') == parent
+                  and isinstance(content, list) and bool(content) and all(
+                      isinstance(b, dict) and b.get('type') == 'tool_result'
+                      and b.get('is_error') is True and b.get('content') == 'Connection closed'
+                      and isinstance(b.get('tool_use_id'), str) and b['tool_use_id'] in wanted
+                      for b in content))
+        if not unsent:
+            if parent not in gone and leaf not in gone:
+                continue
+            if entry.get('type') == 'assistant':
+                raise HistoryError('native_unsent_result_answered')
+            if (entry.get('type') not in ('attachment', 'last-prompt') or 'message' in entry
+                    or entry.get('sessionId') != session):
+                raise HistoryError('native_unsent_result_ambiguous')
         removed.append(position)
         if isinstance(entry.get('uuid'), str):
             gone.add(entry['uuid'])
     if not removed:
         return 0
+
+    def unchanged(current):
+        if (not os.path.samestat(original, current) or original.st_size != current.st_size
+                or original.st_mtime_ns != current.st_mtime_ns):
+            raise HistoryError('native_transcript_changed')
+
     cut = tail[removed[0]][0]
     rest = b'\n'.join(raw for position, (at, raw, entry) in enumerate(tail)
                       if position > removed[0] and position not in removed)
     if not rest:
         with path.open('r+b') as out:
+            unchanged(os.fstat(out.fileno()))
             out.truncate(cut)
             os.fsync(out.fileno())
         return len(removed)
@@ -512,6 +536,7 @@ def drop_unsent_results(path, assistant_uuid, tool_ids):
             out.write(rest)
             out.flush()
             os.fsync(out.fileno())
+        unchanged(path.lstat())
         os.replace(temporary, path)
     except (OSError, HistoryError):
         try:
