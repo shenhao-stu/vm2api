@@ -9,6 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 from management_agent import account_windows
+from management import ACTIONS
 from management_server import CURRENT_SECONDS, STANDS_SECONDS, Server
 
 
@@ -95,6 +96,13 @@ class RelayRegistryTests(unittest.TestCase):
         )
         b.action.assert_called_once_with("stop", "op")
         a.action.assert_not_called()
+        # Every action a relay knows can be reached over HTTP, and nothing else.
+        b.action.reset_mock()
+        for action in (*ACTIONS, "restart"):
+            status, _ = fetch(f"/relay-2/{action}", "POST", '{"operation_id":"op"}')
+            self.assertEqual(status, 404 if action == "restart" else 200, action)
+        self.assertEqual([call.args[0] for call in b.action.call_args_list], list(ACTIONS))
+        self.assertIn("sync_usage", ACTIONS)
         a.logs.assert_not_called()
 
     def test_a_reading_stands_with_its_age_until_it_is_too_old_to_say_anything(self):

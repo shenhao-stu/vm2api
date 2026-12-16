@@ -10,7 +10,7 @@ import threading
 import urllib.error
 import urllib.request
 
-from management import UNREAD, ManagementError, Manager
+from management import ACTIONS, UNREAD, ManagementError, Manager
 from enrolled_device import EnrolledDevice
 from onboarding_store import OnboardingError, Store
 
@@ -121,7 +121,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             operation = parts[1]
             if self.command == "GET" and operation == "logs":
                 return self.send(200, {"ok": True, "data": manager.logs()})
-            if self.command == "POST" and operation in ("start", "stop", "pause_schedule", "resume_schedule"):
+            if self.command == "POST" and operation in ACTIONS:
                 body = self.body(manager.config["origin"], ("operation_id",))
                 value = manager.action(operation, body["operation_id"])
                 return self.send(200, {"ok": True, "data": value})

@@ -24,6 +24,8 @@ class ManagementError(Exception):
 # A status read answers in about five seconds over a slow line. One that hangs is given
 # up sooner than an action, which may be waiting for turns to finish.
 STATUS_SECONDS, ACTION_SECONDS = 30, 85
+# What the console may ask of a relay.
+ACTIONS = ("start", "stop", "pause_schedule", "resume_schedule", "sync_usage")
 # What `command` raises when nothing was learned, as opposed to something being wrong.
 UNREAD = ("management_command_failed", "management_command_rejected", "management_command_unavailable")
 
@@ -423,7 +425,7 @@ class Manager:
             raise ManagementError("schedule_requires_healthy_running_relay")
 
     def action(self, action, operation_id):
-        if action not in ("start", "stop", "pause_schedule", "resume_schedule", "sync_usage"):
+        if action not in ACTIONS:
             raise ManagementError("unknown_action", 404)
         try:
             if str(uuid.UUID(operation_id)) != operation_id:
