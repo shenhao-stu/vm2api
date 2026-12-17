@@ -574,6 +574,21 @@ handle (`X-Native-Relay-Body-Stored`). Its next body may come as
 to keep, the rest, and the length and SHA-256 of the whole body
 (`native_body_delta.py`; the gateway's side is in `src/lib/pool/api-protocol.mjs`).
 
+For a body of at least 512 KiB, a gateway can also reuse unchanged attachments
+after a tool list or earlier message changes. It remembers only offsets, sizes
+and SHA-256 digests of up to 64 large data fields per base. A stored handle
+with `X-Native-Relay-Body-Parts: 1` and sufficient advertised lifetime enables
+this form for that endpoint and session. When it saves more than 64 KiB over
+the ordinary prefix or full body, the delta carries alternating literal strings
+and ordered non-overlapping byte ranges from one base. The receiver checks
+bounds before reading, verifies the full length and SHA-256, and checks the
+reconstructed tenant and session against the base before storing or dispatching.
+The audit marks successful reconstruction with `body_attachments_reused`.
+The original bytes, cache annotations and tool order remain unchanged.
+An older gateway continues to use the prefix form. An older worker advertises
+no attachment capability. If rolled back after advertising it, the old decoder
+rejects the unfamiliar envelope before dispatch.
+
 Every answer also says which request fields the relay takes
 (`X-Native-Relay-Fields`). A gateway that has read it refuses a request with
 any other field where it is, in the relay's own words, without sending the body
@@ -586,11 +601,10 @@ The relay interprets nothing and trusts nothing: the rebuilt bytes must have
 that length and that SHA-256. A handle it no longer has is
 `409 native_body_base_unknown`, any other body than the one meant is
 `409 native_body_delta_mismatch`, and the gateway then sends the body whole.
-The gateway does the same after any refusal that carries no handle, which is
-what a relay answers that never took the body in: one that is paused or
-latched, or one rolled back to a version that reads the shortened body as the
-request itself. A relay names the handle before it starts anything, so a body
-is never sent a second time for a turn that ran.
+A 400 from a legacy receiver with `invalid_body_delta` or `model_not_supported`
+and no stored handle also permits one full send. A missing handle alone does
+not establish that the request was refused. A lost response or a reset after
+acceptance never permits replay.
 
 A conversation that runs subagents is several threads at once under one
 name, each sending its own growing history. Until 2026-12-15 the relay kept a

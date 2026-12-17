@@ -176,6 +176,68 @@ function relayKeepsByTime(headers) {
   return Number.isInteger(seconds) && seconds * 1000 >= BODY_BASE_TTL_MS + BODY_KEPT_MARGIN_MS
 }
 
+// A tool change near the front can hide megabytes of identical attachments
+// from a prefix match. Index only offsets and digests, never the data itself.
+// JSON.stringify puts a quote at either end of a base64 value. Even a false
+// boundary is a safe byte cut: it can only save an exact run of bytes.
+function attachmentIndex(bytes) {
+  if (bytes.length < 512 * 1024) return []
+  const marker = '"data":"'
+  const index = []
+  let cursor = 0
+  for (let n = 0; n < 1024 && index.length < 64; n++) {
+    const found = bytes.indexOf(marker, cursor)
+    if (found < 0) break
+    const start = found + marker.length
+    const end = bytes.indexOf(34, start)
+    if (end < 0) break
+    cursor = end + 1
+    if (end - start >= 2 * BODY_BLOCK) {
+      index.push({
+        start,
+        size: end - start,
+        hash: crypto.createHash('sha256').update(bytes.subarray(start, end)).digest('hex'),
+      })
+    }
+  }
+  return index
+}
+
+function attachmentDelta(bytes, record, candidates, key, keep, now) {
+  if (!record.attachments?.length || bytes.length - keep < 8 * BODY_BLOCK) return null
+  let best = keep + 4 * BODY_BLOCK
+  let winner = null
+  for (const item of candidates) {
+    if (item.key !== key || !item.attachments?.length || now - item.at >= BODY_BASE_TTL_MS) continue
+    let offset = 0
+    let saved = 0
+    const matches = []
+    for (const target of record.attachments) {
+      const source = item.attachments.find((a) => a.start >= offset && a.size === target.size && a.hash === target.hash)
+      if (!source) continue
+      matches.push([target.start, source.start, source.size])
+      offset = source.start + source.size
+      saved += source.size
+    }
+    if (saved > best) {
+      best = saved
+      winner = { base: item.handle, matches }
+    }
+  }
+  if (!winner) return null
+  const parts = []
+  let cursor = 0
+  for (const [to, from, size] of winner.matches) {
+    parts.push(bytes.toString('utf8', cursor, to), [from, size])
+    cursor = to + size
+  }
+  parts.push(bytes.toString('utf8', cursor))
+  const text = JSON.stringify({ base: winner.base, sha256: record.sha256, length: bytes.length, parts })
+  // The old delta must at least carry the entire unescaped suffix.
+  if (Buffer.byteLength(text) + 4 * BODY_BLOCK >= bytes.length - keep) return null
+  return { text, headers: { 'x-native-relay-body': 'delta' }, record, base: winner.base, baseKey: key }
+}
+
 export function encodeNativeBody(key, text, now = Date.now()) {
   const bytes = Buffer.from(text, 'utf8')
   if (!key || bytes.length < BODY_MIN) return { text, headers: {}, record: null }
@@ -190,6 +252,8 @@ export function encodeNativeBody(key, text, now = Date.now()) {
   const record = { sha256: crypto.createHash('sha256').update(bytes).digest('hex'), length: bytes.length, blocks }
   const endpoint = key.slice(0, key.indexOf('\0'))
   const candidates = [...(nativeBodies.get(key) || [])]
+  const attachments = attachmentIndex(bytes)
+  if (attachments.length) record.attachments = attachments
   for (const [owner, item] of nativeShared.get(endpoint) || []) if (owner !== key) candidates.push(item)
   let base = null
   let keep = 0
@@ -201,6 +265,8 @@ export function encodeNativeBody(key, text, now = Date.now()) {
       base = candidate
     }
   }
+  const shorter = attachmentDelta(bytes, record, candidates, key, keep, now)
+  if (shorter) return shorter
   // Never between the bytes of one character: the rest travels as text.
   while (keep > 0 && keep < bytes.length && (bytes[keep] & 0xc0) === 0x80) keep--
   if (!base || keep < 2 * BODY_BLOCK) return { text, headers: { 'x-native-relay-body': 'full' }, record }
@@ -226,6 +292,8 @@ export function rememberNativeBody(key, record, headers, now = Date.now()) {
   if (!/^[0-9a-f]{64}\/[0-9a-f]{64}$/.test(handle) || !handle.endsWith(`/${record.sha256}`)) return false
   const item = { ...record, handle, key, at: now }
   const byTime = relayKeepsByTime(headers)
+  // An older worker knows only keep/tail. Its handles remain prefix-only.
+  if (!byTime || headers['x-native-relay-body-parts'] !== '1') delete item.attachments
   const bases = (nativeBodies.get(key) || []).filter(
     (old) =>
       old.sha256 !== record.sha256 &&

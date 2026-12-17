@@ -10,7 +10,9 @@ Consecutive bodies of a conversation begin with the same bytes: the earlier
 messages, serialized the same way. A gateway that says so (`X-Native-Relay-Body`)
 has each body it sends kept here for a short while, under a handle this relay
 returns. Its next body may then arrive as a handle, how many of that body's
-first bytes to keep, and the rest.
+first bytes to keep, and the rest. A gateway can also send references to unchanged large
+attachments interleaved with literal text, only for the same conversation
+and only once this relay confirms support in its response.
 
 The relay never trusts the arithmetic. The rebuilt body must have the length
 and the SHA-256 the gateway computed over the whole body it meant to send;
@@ -117,36 +119,75 @@ class BodyStore:
             held -= size
 
     def rebuild(self, envelope, limit):
-        """The whole body a delta stands for. Raises a 409 the gateway answers by sending it whole."""
+        # A caller that cannot check the session must not accept attachments.
+        raw, scope = self.rebuild_scoped(envelope, limit)
+        if scope is not None:
+            raise Rejection(400, "invalid_body_delta")
+        return raw
+
+    def rebuild_scoped(self, envelope, limit):
+        """Only the attachment format requires the caller to verify the session after decoding."""
         try:
             delta = json.loads(envelope)
-            handle, keep, digest = delta["base"], delta["keep"], delta["sha256"]
-            length, tail = delta["length"], delta["tail"]
+            handle, digest, length = delta["base"], delta["sha256"], delta["length"]
             match = HANDLE.fullmatch(handle) if isinstance(handle, str) else None
-            if (set(delta) != {"base", "keep", "sha256", "length", "tail"} or not match
-                    or type(keep) is not int or type(length) is not int or not isinstance(tail, str)
-                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                    or not 0 < keep <= length):
+            if (not match or type(length) is not int or length <= 0
+                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
                 raise ValueError
-            tail = tail.encode("utf-8")
+            if length > limit:
+                raise Rejection(413, "request_body_too_large")
+            scoped = "parts" in delta
+            if scoped:
+                parts = delta["parts"]
+                if (set(delta) != {"base", "sha256", "length", "parts"} or not isinstance(parts, list)
+                        or not 3 <= len(parts) <= 129 or len(parts) % 2 != 1):
+                    raise ValueError
+            else:
+                keep = delta["keep"]
+                if (set(delta) != {"base", "keep", "sha256", "length", "tail"}
+                        or type(keep) is not int or not 0 < keep <= length):
+                    raise ValueError
+                parts = ["", [0, keep], delta["tail"]]
+            # Literal UTF-8 strings alternate with ordered, non-overlapping
+            # ranges in one file. Bound both the work and the result before I/O.
+            total = end = 0
+            for i, part in enumerate(parts):
+                if i % 2:
+                    if not isinstance(part, list) or len(part) != 2:
+                        raise ValueError
+                    at, size = part
+                    if (type(at) is not int or type(size) is not int or at < end
+                            or size < (32768 if scoped else 1) or at + size > limit):
+                        raise ValueError
+                    end = at + size
+                    total += size
+                else:
+                    if not isinstance(part, str):
+                        raise ValueError
+                    parts[i] = part.encode("utf-8")
+                    total += len(parts[i])
         except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
             raise Rejection(400, "invalid_body_delta") from None
-        if length > limit:
-            raise Rejection(413, "request_body_too_large")
-        if keep + len(tail) != length:
+        if total != length:
             raise Rejection(409, MISMATCH)
         path = self.root / match.group(1) / match.group(2)
         try:
-            if path.is_symlink():
+            if path.is_symlink() or path.parent.is_symlink():
                 raise OSError
             with path.open("rb") as base:
-                head = base.read(keep)
+                for i in range(1, len(parts), 2):
+                    at, size = parts[i]
+                    if at:
+                        base.seek(at)
+                    parts[i] = base.read(size)
+                    if len(parts[i]) != size:
+                        raise Rejection(409, MISMATCH)
         except OSError:
             raise Rejection(409, UNKNOWN) from None
-        raw = head + tail
-        if len(head) != keep or hashlib.sha256(raw).hexdigest() != digest:
+        raw = b"".join(parts)
+        if len(raw) != length or hashlib.sha256(raw).hexdigest() != digest:
             raise Rejection(409, MISMATCH)
-        return raw
+        return raw, match.group(1) if scoped else None
 
     def sweep(self):
         """Forget the bodies of conversations that stopped sending, and the oldest while the relay

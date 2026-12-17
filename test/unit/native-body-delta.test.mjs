@@ -499,3 +499,44 @@ test('through the gateway: a relay rolled back to a version that reads the short
   assert.equal(seen.at(-1).mode, 'full')
   assert.equal(seen.length, 4)
 })
+
+const mediaKept = (text) => ({ ...keptByTime(text), 'x-native-relay-body-parts': '1' })
+const mediaTurn = (n, data) =>
+  nativeBodyText({
+    tools: [{ name: n }],
+    messages: data.map((value, i) => ({
+      role: 'user',
+      content: [
+        { type: 'text', text: '图😀' + i },
+        { type: 'image', source: { data: value } },
+      ],
+    })),
+  })
+
+test('unchanged large attachments can survive a change before the messages, only on a confirmed same-session base', () => {
+  forgetNativeBodies()
+  const key = 'seat\0u'
+  const images = ['A', 'B', 'C'].map((c) => c.repeat(16 * BLOCK))
+  const one = mediaTurn('before', images)
+  const two = mediaTurn('after', [images[0], 'D'.repeat(16 * BLOCK), images[2]])
+  const record = encodeNativeBody(key, one).record
+  rememberNativeBody(key, record, keptByTime(one))
+  assert.equal(encodeNativeBody(key, two).base, undefined)
+  rememberNativeBody(key, record, mediaKept(one))
+  assert.equal(encodeNativeBody('seat\0v', two).base, undefined)
+  assert.equal(encodeNativeBody('other\0u', two).base, undefined)
+  const wire = encodeNativeBody(key, two)
+  assert.equal(wire.headers['x-native-relay-body'], 'delta')
+  assert.equal(wire.baseKey, key)
+  const d = JSON.parse(wire.text)
+  assert.equal(d.parts.length, 5)
+  assert.ok(Buffer.byteLength(wire.text) < Buffer.byteLength(two) / 2)
+  const src = Buffer.from(one)
+  const rebuilt = Buffer.concat(d.parts.map((p, i) => (i % 2 ? src.subarray(p[0], p[0] + p[1]) : Buffer.from(p))))
+  assert.deepEqual(rebuilt, Buffer.from(two))
+  assert.equal(sha(rebuilt), d.sha256)
+  assert.equal(JSON.parse(encodeNativeBody(key, one).text).keep, Buffer.byteLength(one))
+  assert.equal(encodeNativeBody(key, two, Date.now() + 21 * 60 * 1000).base, undefined)
+  forgetNativeBase(key, wire, mediaKept(one))
+  assert.equal(encodeNativeBody(key, two).base, undefined)
+})
