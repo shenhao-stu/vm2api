@@ -240,7 +240,7 @@ def collect(observation, event):
         block = event["content_block"]
         observation.message["content"].append(json.loads(json.dumps(block)))
         if block["type"] in ("tool_use", "server_tool_use"):
-            observation.inputs[event["index"]] = ""
+            observation.inputs[event["index"]] = []
     else:
         observation.event(event)
 

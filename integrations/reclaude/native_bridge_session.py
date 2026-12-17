@@ -834,16 +834,18 @@ class Turn:
                         raise ContractError("native_requested_an_unregistered_tool")
                     block["name"] = name
                     self.unregistered = True
-                self.inputs[event["index"]] = ""
+                self.inputs[event["index"]] = []
             elif block["type"] == "server_tool_use":
                 # A tool the provider ran itself; its input arrives the same way.
-                self.inputs[event["index"]] = ""
+                self.inputs[event["index"]] = []
             self.message["content"].append(copy.deepcopy(block))
         elif kind == "content_block_delta":
             block = self.message["content"][event["index"]]
             delta = event["delta"]
             if delta["type"] == "input_json_delta":
-                self.inputs[event["index"]] += delta["partial_json"]
+                # Keep forwarding each fragment immediately. Join once, without
+                # copying the entire prefix for every chunk of a large tool call.
+                self.inputs[event["index"]].append(delta["partial_json"])
             elif delta["type"] in {"text_delta", "thinking_delta", "signature_delta"}:
                 field = delta["type"].removesuffix("_delta")
                 block[field] = block.get(field, "") + delta[field]
@@ -851,7 +853,7 @@ class Turn:
                 raise ContractError("unsupported_stream_delta")
         elif kind == "content_block_stop" and event["index"] in self.inputs:
             self.message["content"][event["index"]]["input"] = json.loads(
-                self.inputs[event["index"]] or "{}"
+                "".join(self.inputs.pop(event["index"])) or "{}"
             )
         elif kind == "message_delta":
             self.message.update(event.get("delta", {}))
