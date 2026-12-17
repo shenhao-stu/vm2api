@@ -603,15 +603,20 @@ period still to run. The larger the result, the faster spending would have to
 be to use the balance by reset. Consider weekly deadlines within 36 hours and
 five-hour deadlines within 90 minutes. Require at least 30% left in the
 target window and a ratio of at least two. Respect tight companion windows
-and any tighter seat limit. A missing five-hour window is valid. Fable-only
+and any tighter seat limit. Keep at least 30% of each general window,
+or 80% of its time-proportional balance when that is higher. A missing five-hour window is valid. Fable-only
 limits remain model-scoped. Refresh after reset before ranking again.
 
 Use one priority step. Scores within 20% of the highest tie. Preserve a
 pinned peer's rank by moving its eligible peers one step if necessary. Retain
 the downstream sticky path and load balancing among equals. Defer boosts
 under load, for a waiting queue or when one seat already accounts for half
-of at least six recent session starts. This feedback is sampled, so the
-share is a trigger, not a hard cap. Stale metadata, upstream incidents or
+of recent session starts. At low volume, stop at two starts in ten minutes.
+At the first poll after 70 seconds of preference, restore normal ranks and
+allow at least three minutes before boosting that seat again. These are
+sampled triggers. New sessions may arrive between observations. Treat native
+gateway errors and consumed or incomplete no-replay errors as incidents even
+when returned as HTTP 400. Stale metadata, upstream incidents or
 fewer than three observed ready seats return the controller to equal ranks.
 Restore only owned values and yield to manual edits. Keep release locks and
 verify the native API and scheduler caches after each priority-only change.

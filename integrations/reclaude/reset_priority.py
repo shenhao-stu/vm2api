@@ -63,9 +63,26 @@ def pressure(row, now):
         if not (-5 <= now - at <= 2100 and 90 < left <= period + 120 and 0 <= used <= 85):
             return 0
         remaining = min(row["remaining"], (100 - used) / 100)
-        if left <= near and remaining >= 0.30:
+        # A weekly boost must not consume a scarce short window early. Reserve
+        # at least 30%, or 80% of the time-proportional balance when higher.
+        if remaining < max(0.30, 0.8 * left / period):
+            return 0
+        if left <= near:
             best = max(best, remaining * period / max(left, period / 100))
     return best if best >= 2 else 0
+
+
+def paced(goal, owned, now, *, base=10):
+    """Limit uninterrupted preference, including when there are no completed turns yet."""
+    for seat, rank in goal.items():
+        if rank == base:
+            continue
+        rec = owned[str(seat)]
+        if rec.get("flat_until", 0) > now:
+            return dict.fromkeys(goal, base)
+        if rec["rank"] != base and not 0 <= now - rec.get("boosted_at", 0) < 70:
+            return dict.fromkeys(goal, base)
+    return goal
 
 
 def priorities(seats, snapshot, traffic, now, *, fixed, base=10):
@@ -87,9 +104,11 @@ def priorities(seats, snapshot, traffic, now, *, fixed, base=10):
     high = max(scores.values())
     if high <= 0:
         return goal
-    # Do not promote a different seat simply because the best one is already busy.
+    # Never extrapolate a large share from a tiny sample into a long burst.
     winners = {s for s in available if scores[s] >= 0.8 * high and traffic[s]["active"] < 4
-               and not traffic[s]["waiting"] and (total < 6 or 2 * traffic[s]["new"] < total)}
+               and not traffic[s]["waiting"]
+               and (traffic[s]["new"] == 0 or 2 * traffic[s]["new"] < total)
+               and (total >= 6 or traffic[s]["new"] < 2)}
     if not winners or len(winners) == len(available):
         return goal
     if fixed in winners:

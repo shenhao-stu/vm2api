@@ -1,5 +1,5 @@
 import unittest
-from reset_priority import HOUR, WEEK, pressure, priorities, project
+from reset_priority import paced, HOUR, WEEK, pressure, priorities, project
 
 NOW = 1900000000
 
@@ -30,6 +30,34 @@ class Windows(unittest.TestCase):
         self.assertEqual(self.rank(), self.flat)
         self.rows["2"] = dict(quota(), remaining=.01)
         self.assertEqual(self.rank(), self.flat)
+
+    def test_short_balance_protected_despite_urgent_week(self):
+        self.rows["2"]["five_hour"] = [61, NOW, NOW + 3.5 * HOUR]
+        self.assertEqual(self.rank(), self.flat)
+        self.rows["2"]["five_hour"] = [20, NOW, NOW + 3.5 * HOUR]
+        self.assertEqual(self.rank()[2], 9)
+        self.rows["2"]["five_hour"] = [78, NOW, NOW + HOUR]
+        self.assertEqual(self.rank(), self.flat)
+
+    def test_small_sample_limit(self):
+        self.flow[2]["new"] = 2
+        self.assertEqual(self.rank(), self.flat)
+        for row in self.flow.values():
+            row["new"] = 0
+        self.assertEqual(self.rank()[2], 9)
+        self.flow[2]["new"] = 1
+        self.assertEqual(self.rank(), self.flat)
+
+    def test_stop_and_rearm(self):
+        goal = self.rank()
+        rec = {"2": {"rank": 9, "boosted_at": NOW}}
+        self.assertEqual(paced(goal, rec, NOW + 69), goal)
+        self.assertEqual(paced(goal, rec, NOW + 70), self.flat)
+        rec["2"] = {"rank": 10, "flat_until": NOW + 250}
+        self.assertEqual(paced(goal, rec, NOW + 249), self.flat)
+        self.assertEqual(paced(goal, rec, NOW + 250), goal)
+        rec["2"] = {"rank": 9}
+        self.assertEqual(paced(goal, rec, NOW), self.flat)
 
     def test_short_window(self):
         self.rows["2"] = quota(50, 80)
