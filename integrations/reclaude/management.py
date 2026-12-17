@@ -309,7 +309,12 @@ class Manager:
                 swap.update(active=True, since_ms=now_ms, count=swap["count"] + 1,
                             organization_before=organization)
             swap["last_seen_ms"] = now_ms
-        elif swap["active"]:
+        elif (swap["active"] and runtime.get("failed_checks") == []
+              and all(runtime.get(k) is True for k in ("ok", "container_running", "http_active", "http_ready"))
+              and not any(runtime.get(k) for k in ("account_sync", "revoked", "auth_latched"))):
+            # A missed sync may briefly replace the provider's refusal with an
+            # identity error while the worker still serves during its grace period.
+            # Keep the original incident open until an unambiguous healthy read.
             swap.update(active=False, cleared_ms=now_ms)
             swap["replaced"] = (organization != swap.get("organization_before")
                                 if organization and swap.get("organization_before") else None)

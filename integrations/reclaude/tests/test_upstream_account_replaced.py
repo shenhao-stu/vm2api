@@ -168,6 +168,37 @@ class Scheduling(unittest.TestCase):
         again = self.manager.refresh()["upstream_swap"]
         self.assertEqual((again["since_ms"], again["count"]), (since, 1))  # one event, not one per look
 
+    def test_an_unanswered_sync_cannot_end_an_account_hold(self):
+        self.f.config["auto_resume_after_swap"] = True
+        self.f.r.update(failed_checks=["native_account_unavailable"], http_ready=False)
+        first = self.manager.refresh()["upstream_swap"]
+        self.healthy(reading_ms=int(time.time() * 1000) + 60000)
+        self.f.r.update(failed_checks=["native_unavailable", "native_identity_error"], account_sync="retrying")
+        fresh = management_fixtures.Manager(self.f.config, self.f.call)
+        self.assertEqual(fresh.refresh()["upstream_swap"], first)
+        self.f.r.pop("account_sync")  # Some agents report only the failed checks.
+        self.assertEqual(fresh.refresh()["upstream_swap"], first)
+        self.f.r.update(failed_checks=["native_account_unavailable"], http_ready=False)
+        again = fresh.refresh()["upstream_swap"]
+        self.assertEqual(again["since_ms"], first["since_ms"])
+        self.assertEqual(again["count"], 1)
+        self.assertNotIn(("sub", "resume"), self.f.calls)
+        self.assertNotIn("upstream_account_available", (self.manager.root / "audit.jsonl").read_text())
+
+    def test_uncertain_or_inactive_runtime_does_not_report_recovery(self):
+        self.f.r.update(failed_checks=["native_account_needs_review"], http_ready=False)
+        first = self.manager.refresh()["upstream_swap"]
+        original = dict(self.f.r, failed_checks=[], http_ready=True)
+        for change in (dict(http_ready=False), dict(failed_checks=None), dict(ok=False),
+                       dict(revoked=True), dict(auth_latched=True), dict(container_running=False),
+                       dict(http_active=False), dict(account_sync="unanswered")):
+            with self.subTest(change=change):
+                self.f.r.update(original, **change)
+                self.assertEqual(self.manager.refresh()["upstream_swap"], first)
+        self.f.r.pop("account_sync")
+        self.f.r.update(original)
+        self.assertFalse(self.manager.refresh()["upstream_swap"]["active"])
+
     def test_the_end_of_a_replacement_is_recorded_and_scheduling_stays_paused_by_default(self):
         self.f.r.update(failed_checks=["native_account_needs_review"], http_ready=False, account={"org": "a" * 16})
         self.manager.refresh()
