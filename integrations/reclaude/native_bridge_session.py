@@ -51,6 +51,8 @@ POLICY_PROBE_SECONDS = 15
 
 
 # Why a new channel has no branch point: it simply is not a branch of a turn this relay ran.
+# A rolling update may briefly have just one of the two modules installed.
+SUPPORTS_HANDOFF_PREFIX = True
 BRANCH_NOT_APPLICABLE = frozenset({'off', 'unregistered', 'no_answer', 'no_results', 'no_turn'})
 # How often a branch reads its parent's transcript for the answer, a tenth of a second apart.
 BRANCH_TRANSCRIPT_READS = 10
@@ -1339,6 +1341,12 @@ class Session:
                 if why not in BRANCH_NOT_APPLICABLE:
                     self.branch_note = why
                 return None
+            if getattr(point, 'rewrite_tail', 0):
+                # Both answers carry tool calls, so neither can be removed by
+                # import normalization. Rebuild both and everything in between.
+                count -= point.rewrite_tail
+                if count < 1:
+                    return None
             source = transcript_path(self.history_profile, point.directory, point.native_id)
             for attempt in range(BRANCH_TRANSCRIPT_READS):
                 try:

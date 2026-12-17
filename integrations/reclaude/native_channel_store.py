@@ -1,5 +1,5 @@
 """Durable configuration channels within one authenticated logical session."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import fcntl
 import hashlib
 import json
@@ -44,6 +44,8 @@ class BranchPoint:
     # The answer as it was issued, in the bridge's history shape; None when no witness is kept.
     answer: dict | None
     tool_ids: frozenset = frozenset()
+    # Additional messages the caller supplies between this answer and its last one.
+    rewrite_tail: int = 0
 
 
 def quiet_seconds(directory, now):
@@ -528,8 +530,58 @@ class ChannelStore:
         if not answered:
             return None, 'no_results'
         request = native.signature(messages[:position])
+        channels = document['channels']
+        point, why = self._issued_turn(session, channels, request, answered)
+        if why == 'no_turn' and getattr(native, 'SUPPORTS_HANDOFF_PREFIX', False):
+            # A caller may correct the last historical system control when
+            # returning tool results. Keep only an earlier, proven prefix.
+            transfer = channels.get(session.directory.name, {}).get('tool_handoff')
+            if transfer:
+                point = self._before_control_edit(session, channels, transfer, messages, position, answered)
+                if point:
+                    return point, None
+        return point, why
+
+    def _before_control_edit(self, session, channels, transfer, messages, position, answered):
+        # Limit the search to one earlier tool answer in the handoff's own
+        # parent. The four visible entries must also be four imported entries.
+        start = position - 3
+        if start < 1 or [m['role'] for m in messages[start:position + 1]] != [
+                'assistant', 'user', 'system', 'assistant']:
+            return None
+        results = {b['tool_use_id'] for b in messages[start + 1]['content'] if b['type'] == 'tool_result'}
+        if not results:
+            return None
+        handoff = ToolHandoff(**{**transfer, 'tool_ids': tuple(transfer['tool_ids'])})
+        if (not handoff.valid(session.directory.name, native.signature)
+                or handoff.parent not in channels or set(handoff.tool_ids) != answered
+                or handoff.first_request != native.signature(messages)):
+            return None
+        parent = (handoff.parent,)
+        last, _ = self._issued_turn(session, parent, handoff.paid_input, answered)
+        if last is None or last.message_id is None:
+            return None
+        path = last.directory / 'caller-grants' / (last.request + '.json')
+        saved = read_json(path)['completed_checkpoint']
+        if saved.get('history_sha256') != handoff.paid_history or saved.get('history_length') != position + 1:
+            return None
+        controls = native.checkpoint_controls(last.directory, saved)
+        if not controls or not controls['systems']:
+            return None
+        old = controls['systems'][-1]
+        # Substitution is for proving the old digest only. Never send the old
+        # control or discard any caller changes in the rebuilt suffix.
+        if (old['index'] != position - 1
+                or native.signature(messages[:position - 1] + [old['message']]) != last.request):
+            return None
+        point, _ = self._issued_turn(session, parent, native.signature(messages[:start]), results)
+        if point is None or point.message_id is None or point.native_id != last.native_id:
+            return None
+        return replace(point, rewrite_tail=position - start)
+
+    def _issued_turn(self, session, channels, request, answered):
         why = 'no_turn'
-        for key in document['channels']:
+        for key in channels:
             directory = self.root / key
             path = directory / 'caller-grants' / (request + '.json')
             if (key == session.directory.name or len(key) != 64 or set(key) - set('0123456789abcdef')
