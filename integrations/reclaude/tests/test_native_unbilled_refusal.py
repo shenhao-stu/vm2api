@@ -3,6 +3,7 @@ import copy
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import test_native_configuration_channels as fixtures
 from native_bridge_session import ContractError, history_shape, initial_request, signature
@@ -52,6 +53,92 @@ class UnbilledRefusalTests(unittest.TestCase):
                 events[-1].update(num_turns=2, total_cost_usd=0.01)
             self.write(active, events or refusal(active.native_id))
         return active
+
+    def refused_tool_turn(self, status=502):
+        tool = 'toolu_read'
+        self.body['tools'] = [{'name': 'Read', 'input_schema': {'type': 'object'}}]
+        call = [{'type': 'tool_use', 'id': tool, 'name': 'Read', 'input': {}}]
+        with self.pool.lease('tenant-a', self.body) as active:
+            history = fixtures.ChannelTests.completed(self, active, self.body, call, pending=(tool,))
+        result = {'type': 'tool_result', 'tool_use_id': tool, 'content': 'sample'}
+        self.body['messages'] = history + [{'role': 'user', 'content': [result]}]
+        failed = self.refuse(status, final={'upstream_attempts': 2, 'denied': 0}, prior_usage=True)
+        self.pool.close()
+        self.pool = self.new_pool()
+        return failed
+
+    def peer(self, text='independent task'):
+        return {**self.body, 'messages': [{'role': 'user', 'content': text}]}
+
+    def test_witnessed_tool_retry_while_an_unrelated_channel_runs(self):
+        failed = self.refused_tool_turn()
+        self.assertTrue(refused_unbilled(failed))
+        grants = sorted((failed.directory / 'dispatch').glob('*.consumed.json'))
+        with self.pool.lease('tenant-a', self.peer()) as peer:
+            with self.pool.lease('tenant-a', self.body) as retry:
+                self.assertNotIn(retry.directory, {peer.directory, failed.directory})
+                with self.assertRaisesRegex(ContractError, '^session_busy$'):
+                    with self.pool.lease('tenant-a', self.body):
+                        self.fail('a second concurrent lease would duplicate this turn')
+        self.assertEqual(grants, sorted((failed.directory / 'dispatch').glob('*.consumed.json')))
+
+    def test_tool_retry_still_requires_the_proved_history_and_identity(self):
+        self.refused_tool_turn()
+        changed = copy.deepcopy(self.body)
+        changed['messages'][-1]['content'][0]['content'] = 'another result'
+        with self.pool.lease('tenant-a', self.peer()):
+            for body in (changed, {**self.body, 'system': 'changed system'}):
+                with self.assertRaisesRegex(ContractError, '^session_busy$'):
+                    with self.pool.lease('tenant-a', body):
+                        self.fail('a different turn has no refusal proof')
+
+    def test_timeout_never_gets_the_parallel_tool_retry(self):
+        self.refused_tool_turn(504)
+        with self.pool.lease('tenant-a', self.peer()):
+            with self.assertRaisesRegex(ContractError, '^native_request_in_flight_no_replay$'):
+                with self.pool.lease('tenant-a', self.body):
+                    self.fail('a timed out call might have run')
+
+    def test_conflicting_or_incomplete_lease_evidence_still_waits(self):
+        self.refused_tool_turn(503)
+        with self.pool.lease('tenant-a', self.peer()) as peer:
+            entry = self.pool.entries[peer.directory.name]
+            self.assertEqual(entry.result_ids, frozenset())
+            for ids in (None, frozenset({'toolu_read'})):
+                with self.subTest(ids=ids), patch.object(entry, 'result_ids', ids):
+                    with self.assertRaisesRegex(ContractError, '^session_busy$'):
+                        with self.pool.lease('tenant-a', self.body):
+                            self.fail('missing or overlapping tool ownership')
+            with patch.object(entry, 'request', None):
+                with self.assertRaisesRegex(ContractError, '^session_busy$'):
+                    with self.pool.lease('tenant-a', self.body):
+                        self.fail('the active history must be known')
+            with self.pool.lease('tenant-a', self.body) as retry:
+                retry_entry = self.pool.entries[retry.directory.name]
+                self.assertEqual(retry_entry.result_ids, frozenset({'toolu_read'}))
+            self.assertIsNone(retry_entry.result_ids)
+
+    def test_same_anchor_still_waits_even_with_an_unbilled_proof(self):
+        self.refused_tool_turn()
+        other = {**self.body, 'messages': [self.body['messages'][0],
+                                           {'role': 'assistant', 'content': 'another branch'},
+                                           {'role': 'user', 'content': 'another task'}]}
+        with self.pool.lease('tenant-a', other):
+            with self.assertRaisesRegex(ContractError, '^session_busy$'):
+                with self.pool.lease('tenant-a', self.body):
+                    self.fail('the busy channel shares the first user turn')
+
+    def test_proof_cannot_override_memory_or_capacity(self):
+        self.refused_tool_turn()
+        with self.pool.lease('tenant-a', self.peer()):
+            with patch.object(self.pool, 'under_pressure', return_value=True):
+                with self.assertRaisesRegex(ContractError, '^native_memory_pressure$'):
+                    with self.pool.lease('tenant-a', self.body):
+                        self.fail('a parallel lease must respect memory limits')
+            with patch.object(self.pool, 'capacity', 1):
+                with self.assertRaisesRegex(ContractError, '^native_session_capacity$'):
+                    with self.pool.lease('tenant-a', self.body):
+                        self.fail('a parallel lease must respect pool capacity')
 
     def test_unbilled_tool_result_can_retry_without_repeating_the_tool_call(self):
         tool_id = 'toolu_read'

@@ -106,6 +106,22 @@ class Entry:
     busy: bool = False
     # Caller history signature of the turn holding this lease, if any.
     request: str | None = None
+    # Only the call IDs being answered, never the tool outputs.
+    result_ids: frozenset[str] | None = None
+
+
+def leased_result_ids(body):
+    """The policy already validated this caller history before granting the lease."""
+    last = next((m for m in reversed(body['messages']) if m['role'] != 'system'), None)
+    if not last or last['role'] != 'user':
+        return None
+    content = last['content']
+    if isinstance(content, str):
+        return frozenset()
+    if not isinstance(content, list):
+        return None
+    return frozenset(b['tool_use_id'] for b in content
+                     if isinstance(b, dict) and b.get('type') == 'tool_result')
 
 
 class SessionPool:
@@ -322,6 +338,7 @@ class SessionPool:
                             self.channel_store.attach(session, logical)
                     entry = self.entries[key] = Entry(session, self.clock())
                 if retiring is None:
+                    entry.result_ids = leased_result_ids(body) if decision else None
                     entry.busy = True
                     entry.request = decision.request_sha256 if decision else None
             if retiring is None:
@@ -334,6 +351,7 @@ class SessionPool:
             with self.lock:
                 entry.touched = self.clock()
                 entry.request = None
+                entry.result_ids = None
                 if getattr(entry.session, "suspended", False):
                     retiring = key, entry
                 else:
