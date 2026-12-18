@@ -207,6 +207,11 @@ proxy that never holds a grant: a model request cannot leave it, and a report fo
 which the proxy counted an attempt is discarded. A reading takes about eight
 seconds, costs no quota and leaves no transcript.
 
+When an organization sync exits with an explicit HTTP 429, the worker reports
+`usage_probe_rate_limited` and waits the regular interval or until just after
+the next reset, whichever comes first, with a two-minute minimum. The last
+successful reading keeps its original timestamp. Explicit reads and observations from turns continue as usual.
+
 `/healthz` reports `plan_usage` (windows `seven_day`, optional `five_hour` and model-scoped
 weekly windows such as `seven_day_fable`, each with its own time and source
 `cli_usage` or `turn`, plus the reader's `sync` state) and `performance` (rolling

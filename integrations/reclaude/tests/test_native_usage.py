@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from native_performance import PerformanceWindow
-from native_usage import (UsageProbeError, UsageStore, UsageSync, windows_from_report,
+from native_usage import (UsageProbeError, UsageStore, UsageSync, _cli_exit_code, windows_from_report,
                           windows_from_turn)
 
 NOW = 1_797_150_000.0
@@ -364,6 +364,72 @@ class Sync(unittest.TestCase):
         self.assertEqual(len(snapshot["windows"]), 3)
         self.advance(151)
         self.assertTrue(sync.due())
+
+    def test_only_explicit_organization_throttles_delay_the_probe(self):
+        path = self.root / "stderr.private.log"
+        self.assertEqual(_cli_exit_code(self.root), "usage_probe_cli_exited")
+        for message in (b"organization 429", b"organization error: HTTP 4291", b"HTTP 429",
+                        b"organization\nHTTP 429", b"organization: HTTP 503",
+                        b"organization: HTTP 429\n" + b"x" * 9000):
+            with self.subTest(message=message[:25]):
+                path.write_bytes(message)
+                self.assertEqual(_cli_exit_code(self.root), "usage_probe_cli_exited")
+        for message in (b"organization: HTTP 429", b"organization: status code: 429"):
+            path.write_bytes(b"unrelated\n" + message + b" private-value\xff")
+            self.assertEqual(_cli_exit_code(self.root), "usage_probe_rate_limited")
+
+    def test_throttled_probe_keeps_the_closed_window_and_the_normal_interval(self):
+        self.result = report(weekly=100)
+        sync = self.sync()
+        self.assertIsNone(sync.run_once())
+        self.result = UsageProbeError("usage_probe_rate_limited")
+        self.assertEqual(sync.run_once(), "usage_probe_rate_limited")
+        self.assertEqual(self.store.closed_window("claude-opus-5-5")[0], "seven_day")
+        self.advance(599)
+        self.assertFalse(sync.due())
+        self.advance(1)
+        self.assertTrue(sync.due())
+
+    def test_cli_throttle_waits_a_full_interval_without_refreshing_windows(self):
+        sync = self.sync()
+        self.assertIsNone(sync.run_once())
+        before = self.store.snapshot()
+        self.result = UsageProbeError("usage_probe_rate_limited")
+        self.advance(601)
+        self.assertEqual(sync.run_once(), "usage_probe_rate_limited")
+        after = self.store.snapshot()
+        self.assertEqual(after["windows"], before["windows"])
+        self.assertEqual(after["sync"]["last_success_at_ms"], before["sync"]["last_success_at_ms"])
+        self.advance(599)
+        self.assertFalse(sync.due())
+        self.advance(1)
+        self.assertTrue(sync.due())
+        self.result = report(weekly=55)
+        self.assertIsNone(sync.run_once())
+        self.assertIsNone(self.store.snapshot()["sync"]["last_error"])
+
+    def test_throttle_observes_reset_with_a_minimum_delay(self):
+        sync = self.sync()
+        self.wall.now = 1797161995.0
+        self.assertIsNone(sync.run_once())
+        self.assertAlmostEqual(self.store.seconds_to_reset(), 5, delta=1)
+        self.result = UsageProbeError("usage_probe_rate_limited")
+        self.assertEqual(sync.run_once(), "usage_probe_rate_limited")
+        self.advance(119)
+        self.assertFalse(sync.due())
+        self.advance(1)
+        self.assertTrue(sync.due())
+
+    def test_throttle_does_not_mask_an_explicit_operator_reading(self):
+        sync = self.sync()
+        self.result = UsageProbeError("usage_probe_rate_limited")
+        self.assertEqual(sync.run_once(), "usage_probe_rate_limited")
+        self.assertFalse(sync.due())
+        sync.request_file.touch()
+        self.assertTrue(sync.due())
+        self.result = report()
+        self.assertIsNone(sync.run_once())
+        self.assertFalse(sync.request_file.exists())
 
     def test_a_malformed_report_is_an_error_not_a_reading(self):
         sync = self.sync()

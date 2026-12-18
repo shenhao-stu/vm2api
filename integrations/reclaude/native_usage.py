@@ -309,6 +309,22 @@ def _stop(process):
             continue
 
 
+def _cli_exit_code(root):
+    """Classify the private probe in place. No diagnostic text leaves its directory."""
+    try:
+        with (root / 'stderr.private.log').open('rb') as log:
+            size = log.seek(0, 2)
+            log.seek(max(0, size - 8192))
+            tail = log.read(8192)
+    except OSError:
+        return 'usage_probe_cli_exited'
+    for line in tail.lower().splitlines():
+        if b'organization' in line and re.search(
+                rb'\b(?:http|status(?:\s+code)?)(?:\s+|\s*[:=]\s*)429\b', line):
+            return 'usage_probe_rate_limited'
+    return 'usage_probe_cli_exited'
+
+
 def probe(command, environment, dispatch_proxy, root, model, timeout=PROBE_SECONDS):
     """Ask a CLI of its own for ``/usage`` and return its report.
 
@@ -360,11 +376,11 @@ def probe(command, environment, dispatch_proxy, root, model, timeout=PROBE_SECON
                 raise UsageProbeError('usage_probe_timeout')
             if not select.select([cli.stdout], [], [], min(remaining, 1))[0]:
                 if cli.poll() is not None:
-                    raise UsageProbeError('usage_probe_cli_exited')
+                    raise UsageProbeError(_cli_exit_code(root))
                 continue
             line = cli.stdout.readline()
             if not line:
-                raise UsageProbeError('usage_probe_cli_exited')
+                raise UsageProbeError(_cli_exit_code(root))
             try:
                 event = json.loads(line)
             except ValueError:
@@ -434,9 +450,10 @@ class UsageSync(threading.Thread):
         interval = self.interval or 600
         return max(300, interval / 3) if self.store.near_limit() else interval
 
-    def until_next(self):
+    def until_next(self, *, rate_limited=False):
         """Seconds to wait after a reading: one pace, or less when a window resets before that."""
-        wait, reset = self.pace(), self.store.seconds_to_reset()
+        wait = (self.interval or 600) if rate_limited else self.pace()
+        reset = self.store.seconds_to_reset()
         return wait if reset is None else max(60, min(wait, reset + 30))
 
     def due(self):
@@ -476,8 +493,15 @@ class UsageSync(threading.Thread):
             except Exception as exc:  # a reading must never take the worker down
                 error = 'usage_probe_' + type(exc).__name__
             self.store.sync_finished(error, round((time.monotonic() - started) * 1000))
-            self.next_at = self.clock() + (self.until_next() if error is None
-                                           else max(120, (self.interval or 600) / 4))
+            if error is None:
+                delay = self.until_next()
+            elif error == 'usage_probe_rate_limited':
+                # A rejected organization sync is not an account window. Avoid
+                # accelerating automatic reads while the server throttles us.
+                delay = max(120, self.until_next(rate_limited=True))
+            else:
+                delay = max(120, (self.interval or 600) / 4)
+            self.next_at = self.clock() + delay
             return error
         finally:
             if requested:
