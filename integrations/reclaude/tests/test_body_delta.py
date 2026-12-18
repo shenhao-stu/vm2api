@@ -59,6 +59,77 @@ class Store(unittest.TestCase):
             self.store.rebuild(envelope, limit)
         self.assertEqual((caught.exception.status, caught.exception.code), (status, code))
 
+    def test_untrusted_attachment_references_are_bounded_before_reading(self):
+        raw = b"(" + self.first[:BLOCK] + b")"
+        good = ["(", [0, BLOCK], ")"]
+
+        def message(parts, **changes):
+            return json.dumps(dict(dict(base=self.handle, length=len(raw), sha256=sha(raw), parts=parts), **changes)).encode()
+
+        for bad in [None, [], good[:-1], [None, [0, BLOCK], ""], good * 65,
+                    ["", [0, BLOCK], "", [BLOCK - 1, BLOCK], ""]]:
+            self.refused(400, "invalid_body_delta", message(bad))
+        for ref in ([True, BLOCK], [0, True], [0, 0], [-1, BLOCK], [2**40, BLOCK], [0, 1], [0], {}, 1):
+            self.refused(400, "invalid_body_delta", message(["", ref, ""]))
+        self.refused(400, "invalid_body_delta", message(good, tail=""))
+        self.refused(413, "request_body_too_large", message(good), BLOCK)
+        self.refused(409, MISMATCH, message(good, length=len(raw) + 1))
+        self.refused(409, MISMATCH, message(good, sha256="0"*64))
+        self.refused(409, MISMATCH, message(["(", [len(self.first), BLOCK], ")"]))
+        self.refused(409, UNKNOWN, message(good, base=SCOPE + "/" + "0"*64))
+        self.refused(400, "invalid_body_delta", message(good))
+        self.assertEqual(self.store.rebuild_scoped(message(good), len(raw)), (raw, SCOPE))
+
+    @unittest.skipUnless(shutil.which("node") and (REPO / "src/lib/pool/api-protocol.mjs").exists(), "needs node")
+    def test_gateway_changes_tools_and_updates_one_of_many_images(self):
+        js = """
+import { encodeNativeBody, rememberNativeBody, nativeBodyText } from './src/lib/pool/api-protocol.mjs'
+const key='seat'+String.fromCharCode(0)+'conversation'
+const turn = n => nativeBodyText({tools:[{name:n}],messages:Array.from({length:18},(_,i)=>({
+  role:'user', content:[{text:'新图🎵'+n+i},{source:{data:(i===5?n:String.fromCharCode(65+i)).repeat(390000)}}]
+}))})
+const first=turn('X'), second=turn('Y')
+const {record}=encodeNativeBody(key,first)
+rememberNativeBody(key,record,{'x-native-relay-body-stored':'a'.repeat(64)+'/'+record.sha256,
+'x-native-relay-body-kept':'1800','x-native-relay-body-parts':'1'})
+const wire=encodeNativeBody(key,second)
+console.log(JSON.stringify([first,second,wire.text]))
+"""
+        first, second, sent = [t.encode() for t in json.loads(subprocess.check_output(
+            ["node", "--input-type=module", "-e", js], cwd=REPO, timeout=30))]
+        self.store.store(SCOPE, first)
+        self.assertLess(len(sent), len(second) // 10)
+        self.assertEqual(self.store.rebuild_scoped(sent, len(second)), (second, SCOPE))
+
+    @unittest.skipUnless(shutil.which("node") and (REPO / "src/lib/pool/api-protocol.mjs").exists(), "needs node")
+    def test_shifted_text_history_preserves_the_new_tool_list_and_tool_result(self):
+        js = """
+import { encodeNativeBody, rememberNativeBody, nativeBodyText } from './src/lib/pool/api-protocol.mjs'
+const key = 'endpoint' + String.fromCharCode(0) + 'thread'
+const read = {name: 'read', input_schema: {type:'object'}}
+const edit = {name: 'edit', input_schema: {type:'object'}, description:'新的工具'}
+const turn = (tools, result) => nativeBodyText({tools, messages:[
+  {role:'user', content:'多字节🌿'.repeat(90000)},
+  {role:'assistant', content:[{type:'tool_use', id:'first', name:'read', input:{}}]},
+  {role:'user', content:[{type:'tool_result', tool_use_id:'first', content:result}]}
+]})
+const old = turn([read], 'before'), next = turn([edit, read], 'after')
+const {record} = encodeNativeBody(key, old)
+rememberNativeBody(key, record, {'x-native-relay-body-stored':'a'.repeat(64)+'/'+record.sha256,
+  'x-native-relay-body-kept':'1800', 'x-native-relay-body-parts':'1'})
+console.log(JSON.stringify([old,next,encodeNativeBody(key,next).text]))
+"""
+        old, new, wire = [s.encode() for s in json.loads(subprocess.check_output(
+            ["node", "--input-type=module", "-e", js], cwd=REPO, timeout=30))]
+        self.store.store(SCOPE, old)
+        self.assertLess(len(wire), len(new) // 8)
+        self.assertEqual(self.store.rebuild_scoped(wire, len(new)), (new, SCOPE))
+        altered = json.loads(wire)
+        altered["parts"][-1] = altered["parts"][-1].replace("after", "other")
+        with self.assertRaises(Rejection) as exc:
+            self.store.rebuild_scoped(json.dumps(altered).encode(), len(new))
+        self.assertEqual(exc.exception.code, MISMATCH)
+
     def test_a_body_is_rebuilt_from_the_first_bytes_of_one_kept_and_the_rest(self):
         self.assertEqual(self.handle, SCOPE + "/" + sha(self.first))
         keep = 4 * BLOCK
@@ -283,6 +354,7 @@ class OverHTTP(unittest.TestCase):
         result = response.status, response.getheader(STORED), response.read()
         self.kept = response.getheader(KEPT)
         self.fields = response.getheader(FIELDS)
+        self.parts = response.getheader("X-Native-Relay-Body-Parts")
         connection.close()
         return result
 
@@ -312,6 +384,28 @@ class OverHTTP(unittest.TestCase):
         self.assertLess(rows[1]["body_sent_bytes"], len(second) // 2)
         self.assertNotIn("body_sent_bytes", rows[0])
         self.assertTrue(all(type(r["body_read_ms"]) is int for r in rows))
+        self.assertEqual(len(self.created), 1)
+
+    def test_attachment_gate_checks_the_reconstructed_conversation_before_dispatch(self):
+        first = self.turn("history " * 30000)
+        status, handle, _ = self.post(first, "full")
+        self.assertEqual((status, self.parts), (200, "1"))
+        second = self.turn("history " * 30000, "next")
+        offset = first.index(b"history")
+        parts = [second[:offset].decode(), [offset, BLOCK], second[offset+BLOCK:].decode()]
+        def request(base):
+            return self.post(json.dumps(dict(base=base, parts=parts, length=len(second),
+                                             sha256=sha(second))).encode(), "delta")
+        wrong = self.server.bodies.store("b" * 64, first)
+        self.assertNotEqual(wrong, handle)
+        status, stored, raw = request(wrong)
+        self.assertEqual((status, stored, json.loads(raw)["error"]["code"]), (409, None, MISMATCH))
+        self.assertEqual(self.parts, None)
+        self.assertEqual(request(handle)[0], 200)
+        rows = self.audit(3)
+        self.assertFalse(rows[1].get("attempts"))
+        self.assertTrue(rows[2]["body_ranges_reused"])
+        self.assertEqual(rows[2]["request_sha256"], sha(second))
         self.assertEqual(len(self.created), 1)
 
     def test_a_base_this_relay_does_not_have_starts_nothing(self):

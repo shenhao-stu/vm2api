@@ -35,7 +35,7 @@ from native_quota_rejection import refused_before_reset
 from native_performance import PerformanceWindow
 from native_prompt_limit import CODE as PROMPT_TOO_LONG, LongPrompts
 from native_body_delta import FIELDS as BODY_FIELDS, HEADER as BODY_HEADER, KEPT as BODY_KEPT, STORED as BODY_STORED
-from native_body_delta import BodyStore
+from native_body_delta import MISMATCH as BODY_MISMATCH, BodyStore
 from native_retention import Retention
 from native_usage import UsageStore, UsageSync, probe as usage_probe
 from native_web_search import Searches, SearchSession, server_tool
@@ -444,7 +444,12 @@ class NativeHandler(RelayHandler):
             return sent, validate_body(sent, self.server.limits)
         if mode not in ("full", "delta"):
             raise Rejection(400, "invalid_body_mode")
-        raw = bodies.rebuild(sent, self.server.limits.body_bytes) if mode == "delta" else sent
+        raw = sent
+        if mode == "delta":
+            if hasattr(bodies, "rebuild_scoped"):
+                raw, self.range_scope = bodies.rebuild_scoped(sent, self.server.limits.body_bytes)
+            else:
+                raw = bodies.rebuild(sent, self.server.limits.body_bytes)
         body = validate_body(raw, self.server.limits)
         self.body_sent_bytes = len(sent)
         self.keep_body = True
@@ -454,6 +459,8 @@ class NativeHandler(RelayHandler):
         stored = getattr(self, "stored_body", None)
         if stored:
             self.send_header(BODY_STORED, stored)
+            if hasattr(self.server.bodies, "rebuild_scoped"):
+                self.send_header("X-Native-Relay-Body-Parts", "1")
         bodies = getattr(self.server, "bodies", None)
         if bodies is not None:
             # On every answer, a refusal of a base included: how a gateway reads that
@@ -647,6 +654,7 @@ class NativeHandler(RelayHandler):
         self.request_body_read = False
         self.body_read_ms = self.body_sent_bytes = self.stored_body = None
         self.keep_body = False
+        self.range_scope = None
         parsed = urlsplit(self.path)
         prewarm = parsed.path == "/v1/messages/prepare" and self.server.allow_prewarm
         if parsed.path != "/v1/messages" and not prewarm:
@@ -721,6 +729,10 @@ class NativeHandler(RelayHandler):
             tenant = self.authenticated_tenant()
             record.update(request_trace(body, len(raw)))
             record["session_pool_key"] = session_key(tenant, body)
+            if self.range_scope is not None:
+                if self.range_scope != record["session_pool_key"]:
+                    raise Rejection(409, BODY_MISMATCH)
+                record["body_ranges_reused"] = True
             record.update(
                 {
                     "model": body["model"],
