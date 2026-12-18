@@ -447,7 +447,7 @@ class NativeHandler(RelayHandler):
         raw = sent
         if mode == "delta":
             if hasattr(bodies, "rebuild_scoped"):
-                raw, self.attachment_scope = bodies.rebuild_scoped(sent, self.server.limits.body_bytes)
+                raw, self.range_scope = bodies.rebuild_scoped(sent, self.server.limits.body_bytes)
             else:
                 raw = bodies.rebuild(sent, self.server.limits.body_bytes)
         body = validate_body(raw, self.server.limits)
@@ -654,7 +654,7 @@ class NativeHandler(RelayHandler):
         self.request_body_read = False
         self.body_read_ms = self.body_sent_bytes = self.stored_body = None
         self.keep_body = False
-        self.attachment_scope = None
+        self.range_scope = None
         parsed = urlsplit(self.path)
         prewarm = parsed.path == "/v1/messages/prepare" and self.server.allow_prewarm
         if parsed.path != "/v1/messages" and not prewarm:
@@ -729,10 +729,10 @@ class NativeHandler(RelayHandler):
             tenant = self.authenticated_tenant()
             record.update(request_trace(body, len(raw)))
             record["session_pool_key"] = session_key(tenant, body)
-            if self.attachment_scope is not None:
-                if self.attachment_scope != record["session_pool_key"]:
+            if self.range_scope is not None:
+                if self.range_scope != record["session_pool_key"]:
                     raise Rejection(409, BODY_MISMATCH)
-                record["body_attachments_reused"] = True
+                record["body_ranges_reused"] = True
             record.update(
                 {
                     "model": body["model"],

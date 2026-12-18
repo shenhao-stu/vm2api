@@ -203,12 +203,48 @@ function attachmentIndex(bytes) {
   return index
 }
 
-function attachmentDelta(bytes, record, candidates, key, keep, now) {
-  if (!record.attachments?.length || bytes.length - keep < 8 * BODY_BLOCK) return null
+// Inserting a tool can shift a long unchanged message history. Align the
+// current bytes to the older body's block grid and compare its existing
+// digests. The marker is just an offset hint, never a parsed trust boundary.
+// Bound extra hashing across all candidate threads to one body per request.
+function historyRange(bytes, record, item, best, budget) {
+  if (item.messageStart == null || record.messageStart == null) return null
+  const shift = record.messageStart - item.messageStart
+  const source = Math.ceil(item.messageStart / BODY_BLOCK) * BODY_BLOCK
+  const target = source + shift
+  const limit = Math.min(item.length - source, bytes.length - target, budget.left)
+  if (limit <= best) return null
+  let size = 0
+  while (size + BODY_BLOCK <= limit) {
+    const at = target + size
+    budget.left -= BODY_BLOCK
+    const hash = crypto
+      .createHash('sha256')
+      .update(bytes.subarray(at, at + BODY_BLOCK))
+      .digest('hex')
+    if (hash !== item.blocks[(source + size) / BODY_BLOCK]) break
+    size += BODY_BLOCK
+  }
+  // The adjacent literals must start and end at UTF-8 character boundaries.
+  let skip = 0
+  while (skip < size && (bytes[target + skip] & 0xc0) === 0x80) skip++
+  while (size > skip && target + size < bytes.length && (bytes[target + size] & 0xc0) === 0x80) size--
+  return size - skip > best ? [target + skip, source + skip, size - skip] : null
+}
+
+function rangeDelta(bytes, record, candidates, key, keep, now) {
+  if ((!record.attachments && record.messageStart == null) || bytes.length - keep < 8 * BODY_BLOCK) return null
   let best = keep + 4 * BODY_BLOCK
   let winner = null
+  const budget = { left: bytes.length }
   for (const item of candidates) {
-    if (item.key !== key || !item.attachments?.length || now - item.at >= BODY_BASE_TTL_MS) continue
+    if (item.key !== key || now - item.at >= BODY_BASE_TTL_MS) continue
+    const history = historyRange(bytes, record, item, best, budget)
+    if (history) {
+      best = history[2]
+      winner = { base: item.handle, matches: [history] }
+    }
+    if (!record.attachments || !item.attachments?.length) continue
     let offset = 0
     let saved = 0
     const matches = []
@@ -265,7 +301,11 @@ export function encodeNativeBody(key, text, now = Date.now()) {
       base = candidate
     }
   }
-  const shorter = attachmentDelta(bytes, record, candidates, key, keep, now)
+  if (bytes.length >= 512 * 1024) {
+    const start = bytes.indexOf('"messages":[')
+    if (start !== -1) record.messageStart = start
+  }
+  const shorter = rangeDelta(bytes, record, candidates, key, keep, now)
   if (shorter) return shorter
   // Never between the bytes of one character: the rest travels as text.
   while (keep > 0 && keep < bytes.length && (bytes[keep] & 0xc0) === 0x80) keep--
@@ -293,7 +333,10 @@ export function rememberNativeBody(key, record, headers, now = Date.now()) {
   const item = { ...record, handle, key, at: now }
   const byTime = relayKeepsByTime(headers)
   // An older worker knows only keep/tail. Its handles remain prefix-only.
-  if (!byTime || headers['x-native-relay-body-parts'] !== '1') delete item.attachments
+  if (!byTime || headers['x-native-relay-body-parts'] !== '1') {
+    delete item.attachments
+    delete item.messageStart
+  }
   const bases = (nativeBodies.get(key) || []).filter(
     (old) =>
       old.sha256 !== record.sha256 &&

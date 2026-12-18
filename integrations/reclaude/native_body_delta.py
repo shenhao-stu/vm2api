@@ -10,8 +10,8 @@ Consecutive bodies of a conversation begin with the same bytes: the earlier
 messages, serialized the same way. A gateway that says so (`X-Native-Relay-Body`)
 has each body it sends kept here for a short while, under a handle this relay
 returns. Its next body may then arrive as a handle, how many of that body's
-first bytes to keep, and the rest. A gateway can also send references to unchanged large
-attachments interleaved with literal text, only for the same conversation
+first bytes to keep, and the rest. A gateway can also send references to unchanged history
+or large attachments interleaved with literal text, only for the same conversation
 and only once this relay confirms support in its response.
 
 The relay never trusts the arithmetic. The rebuilt body must have the length
@@ -119,14 +119,14 @@ class BodyStore:
             held -= size
 
     def rebuild(self, envelope, limit):
-        # A caller that cannot check the session must not accept attachments.
+        # A caller that cannot check the session must not accept range references.
         raw, scope = self.rebuild_scoped(envelope, limit)
         if scope is not None:
             raise Rejection(400, "invalid_body_delta")
         return raw
 
     def rebuild_scoped(self, envelope, limit):
-        """Only the attachment format requires the caller to verify the session after decoding."""
+        """Only the range format requires the caller to verify the session after decoding."""
         try:
             delta = json.loads(envelope)
             handle, digest, length = delta["base"], delta["sha256"], delta["length"]

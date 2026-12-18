@@ -101,6 +101,35 @@ console.log(JSON.stringify([first,second,wire.text]))
         self.assertLess(len(sent), len(second) // 10)
         self.assertEqual(self.store.rebuild_scoped(sent, len(second)), (second, SCOPE))
 
+    @unittest.skipUnless(shutil.which("node") and (REPO / "src/lib/pool/api-protocol.mjs").exists(), "needs node")
+    def test_shifted_text_history_preserves_the_new_tool_list_and_tool_result(self):
+        js = """
+import { encodeNativeBody, rememberNativeBody, nativeBodyText } from './src/lib/pool/api-protocol.mjs'
+const key = 'endpoint' + String.fromCharCode(0) + 'thread'
+const read = {name: 'read', input_schema: {type:'object'}}
+const edit = {name: 'edit', input_schema: {type:'object'}, description:'新的工具'}
+const turn = (tools, result) => nativeBodyText({tools, messages:[
+  {role:'user', content:'多字节🌿'.repeat(90000)},
+  {role:'assistant', content:[{type:'tool_use', id:'first', name:'read', input:{}}]},
+  {role:'user', content:[{type:'tool_result', tool_use_id:'first', content:result}]}
+]})
+const old = turn([read], 'before'), next = turn([edit, read], 'after')
+const {record} = encodeNativeBody(key, old)
+rememberNativeBody(key, record, {'x-native-relay-body-stored':'a'.repeat(64)+'/'+record.sha256,
+  'x-native-relay-body-kept':'1800', 'x-native-relay-body-parts':'1'})
+console.log(JSON.stringify([old,next,encodeNativeBody(key,next).text]))
+"""
+        old, new, wire = [s.encode() for s in json.loads(subprocess.check_output(
+            ["node", "--input-type=module", "-e", js], cwd=REPO, timeout=30))]
+        self.store.store(SCOPE, old)
+        self.assertLess(len(wire), len(new) // 8)
+        self.assertEqual(self.store.rebuild_scoped(wire, len(new)), (new, SCOPE))
+        altered = json.loads(wire)
+        altered["parts"][-1] = altered["parts"][-1].replace("after", "other")
+        with self.assertRaises(Rejection) as exc:
+            self.store.rebuild_scoped(json.dumps(altered).encode(), len(new))
+        self.assertEqual(exc.exception.code, MISMATCH)
+
     def test_a_body_is_rebuilt_from_the_first_bytes_of_one_kept_and_the_rest(self):
         self.assertEqual(self.handle, SCOPE + "/" + sha(self.first))
         keep = 4 * BLOCK
@@ -375,7 +404,7 @@ class OverHTTP(unittest.TestCase):
         self.assertEqual(request(handle)[0], 200)
         rows = self.audit(3)
         self.assertFalse(rows[1].get("attempts"))
-        self.assertTrue(rows[2]["body_attachments_reused"])
+        self.assertTrue(rows[2]["body_ranges_reused"])
         self.assertEqual(rows[2]["request_sha256"], sha(second))
         self.assertEqual(len(self.created), 1)
 

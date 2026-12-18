@@ -574,19 +574,26 @@ handle (`X-Native-Relay-Body-Stored`). Its next body may come as
 to keep, the rest, and the length and SHA-256 of the whole body
 (`native_body_delta.py`; the gateway's side is in `src/lib/pool/api-protocol.mjs`).
 
-For a body of at least 512 KiB, a gateway can also reuse unchanged attachments
-after a tool list or earlier message changes. It remembers only offsets, sizes
-and SHA-256 digests of up to 64 large data fields per base. A stored handle
+For a body of at least 512 KiB, a gateway can also reuse unchanged message
+history or large attachments after a tool list or earlier message changes.
+The gateway records the byte offset of the messages and reuses the standard
+block hashes to find matching history after a shift. It hashes at most one
+extra body's worth of bytes per request, across all candidates. The attachment
+index stores offsets, sizes and SHA-256 digests of at most 64 large data fields.
+Neither index retains the message text or attachment contents. A stored handle
 with `X-Native-Relay-Body-Parts: 1` and sufficient advertised lifetime enables
 this form for that endpoint and session. When it saves more than 64 KiB over
 the ordinary prefix or full body, the delta carries alternating literal strings
 and ordered non-overlapping byte ranges from one base. The receiver checks
 bounds before reading, verifies the full length and SHA-256, and checks the
 reconstructed tenant and session against the base before storing or dispatching.
-The audit marks successful reconstruction with `body_attachments_reused`.
+The audit marks successful reconstruction with `body_ranges_reused`.
 The original bytes, cache annotations and tool order remain unchanged.
+This saves transport bytes only. Changes to tool definitions may still require
+the model provider to rebuild its prompt cache. The gateway never changes the
+tools offered to a turn to obtain a cache hit.
 An older gateway continues to use the prefix form. An older worker advertises
-no attachment capability. If rolled back after advertising it, the old decoder
+no range capability. If rolled back after advertising it, the old decoder
 rejects the unfamiliar envelope before dispatch.
 
 Every answer also says which request fields the relay takes

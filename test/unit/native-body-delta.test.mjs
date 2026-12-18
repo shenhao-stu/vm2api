@@ -540,3 +540,61 @@ test('unchanged large attachments can survive a change before the messages, only
   forgetNativeBase(key, wire, mediaKept(one))
   assert.equal(encodeNativeBody(key, two).base, undefined)
 })
+
+function shiftedTools(tools, suffix = 'next', first = '📷中文'.repeat(104000)) {
+  return nativeBodyText({
+    tools,
+    messages: [
+      { role: 'user', content: first },
+      { role: 'assistant', content: [{ type: 'tool_use', name: 'read', id: 'call', input: { key: '值' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call', content: suffix }] },
+    ],
+  })
+}
+
+test('a change to the offered tools can reuse history at a different byte offset without changing a tool result', () => {
+  const key = 'seat\0conversation'
+  const fixed = { name: 'read', input_schema: { type: 'object' } }
+  const extra = { name: 'write', description: 'extra ✍️', input_schema: { type: 'object' } }
+  const variants = [[fixed], [extra, fixed], [{ ...extra, description: 'other' }, fixed], [fixed, extra], [fixed]]
+  for (const [i, tools] of variants.slice(1).entries()) {
+    forgetNativeBodies()
+    const old = shiftedTools(variants[i], 'old')
+    const next = shiftedTools(tools, 'new')
+    const base = encodeNativeBody(key, old).record
+    rememberNativeBody(key, base, mediaKept(old))
+    const wire = encodeNativeBody(key, next)
+    assert.equal(wire.headers['x-native-relay-body'], 'delta')
+    assert.equal(wire.baseKey, key)
+    const d = JSON.parse(wire.text)
+    assert.ok(Buffer.byteLength(wire.text) < Buffer.byteLength(next) / 8)
+    const src = Buffer.from(old)
+    const rebuilt = Buffer.concat(d.parts.map((p, j) => (j % 2 ? src.subarray(p[0], p[0] + p[1]) : Buffer.from(p))))
+    assert.deepEqual(rebuilt, Buffer.from(next))
+    assert.equal(d.length, rebuilt.length)
+    assert.equal(sha(rebuilt), d.sha256)
+    assert.equal(JSON.stringify(base).includes('📷'), false)
+  }
+})
+
+test('history ranges require negotiated support, sufficient lifetime and a matching session and endpoint', () => {
+  forgetNativeBodies()
+  const key = 'seat\0conversation'
+  const old = shiftedTools([])
+  const next = shiftedTools([{ name: 'new' }], 'changed')
+  const record = encodeNativeBody(key, old).record
+  for (const headers of [keptByTime(old), { ...mediaKept(old), 'x-native-relay-body-kept': '90' }]) {
+    rememberNativeBody(key, record, headers)
+    assert.equal(encodeNativeBody(key, next).base, undefined)
+  }
+  rememberNativeBody(key, record, mediaKept(old))
+  assert.equal(encodeNativeBody('seat\0another', next).base, undefined)
+  assert.equal(encodeNativeBody('another\0conversation', next).base, undefined)
+  assert.equal(encodeNativeBody(key, next, Date.now() + 21 * 60 * 1000).base, undefined)
+  assert.equal(encodeNativeBody(key, shiftedTools([{ name: 'new' }], 'x', 'a'.repeat(800000))).base, undefined)
+  assert.equal(JSON.parse(encodeNativeBody(key, old).text).keep, Buffer.byteLength(old))
+  const wire = encodeNativeBody(key, next)
+  assert.ok(wire.base)
+  forgetNativeBase(key, wire, mediaKept(old))
+  assert.equal(encodeNativeBody(key, next).base, undefined)
+})
