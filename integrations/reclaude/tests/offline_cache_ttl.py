@@ -139,9 +139,9 @@ def body(ttl=None, text='FIXTURE_USER'):
             'messages': [{'role': 'user', 'content': text}]}
 
 
-def start(name, request, restore=False):
+def start(name, request, restore=False, cache_text_prefix=False):
     session = Session(root / name, command, env, request, timeout=30,
-                      restore=restore, history_profile=root / 'profile')
+                      restore=restore, history_profile=root / 'profile', cache_text_prefix=cache_text_prefix)
     sessions.append(session)
     return session
 
@@ -159,6 +159,59 @@ def turn(session, request, ttl):
     points = markers(wire)
     assert points and all(p.get('ttl', '5m') == ttl for p in points), points
     return events
+
+
+def exercise_text_prefix():
+    """Real native transcript, model loopback only. Never use these as hit-rate estimates."""
+    control = {'type': 'ephemeral', 'ttl': '1h'}
+    blocks = [{'type': 'text', 'text': 'FIXTURE_' + str(i) + ' sample' * 800} for i in range(43)]
+    for index in (38, 39):
+        blocks[index]['cache_control'] = control
+    request = body('1h', blocks)
+    del request['tools']
+    before = copy.deepcopy(request)
+    begin = len(calls)
+    for name in ('shorter', 'add_tools', 'disable'):
+        session = start(name, request, cache_text_prefix=True)
+        turn(session, request, '1h')
+        initial = calls[-1]['messages'][0]['content']
+        assert [b['text'] for b in initial] == [b['text'] for b in blocks]
+        assert [i for i, b in enumerate(initial) if 'cache_control' in b] == [39]
+        assert request == before
+        original = session.native_id
+        following = {**request, 'messages': copy.deepcopy(session.history) +
+                     [{'role': 'user', 'content': 'FIXTURE_CONTINUE'}]}
+        turn(session, following, '1h')
+        assert session.native_id == original
+        session.close(graceful=True)
+        ttl = '5m' if name == 'shorter' else '1h'
+        changed = body(ttl)
+        if name != 'add_tools':
+            del changed['tools']
+        changed['messages'] = copy.deepcopy(session.history)
+        for item in changed['messages'][0]['content']:
+            item.pop('cache_control', None)
+        changed['messages'].append({'role': 'user', 'content':
+                                    'FIXTURE_TOOL_FIRST' if name == 'add_tools' else 'FIXTURE_LAST'})
+        session = start(name, changed, restore=True, cache_text_prefix=name != 'disable')
+        turn(session, changed, ttl)
+        assert session.native_id != original and not session.has_text_prefix
+        current = calls[-1]['messages'][0]['content']
+        assert not any('cache_control' in item for item in current)
+        assert [b['text'] for b in current] == [b['text'] for b in blocks]
+        if name == 'add_tools':
+            assert len(session.pending_ids) == 1
+            result = {'type': 'tool_result', 'tool_use_id': next(iter(session.pending_ids)),
+                      'content': 'FIXTURE_TOOL_ANSWER'}
+            complete = {**changed, 'messages': copy.deepcopy(session.history) +
+                        [{'role': 'user', 'content': [result]}]}
+            turn(session, complete, ttl)
+            assert json.dumps(calls[-1]['messages']).count('FIXTURE_TOOL_ANSWER') == 1
+        session.close(graceful=True)
+    assert len(calls) == begin + 10
+    assert all(len(markers(wire)) + int('cache_control' in wire) <= 4 for wire in calls[begin:])
+    checks['one_text_prefix_and_clean_resume'] = True
+    checks['exactly_one_post_per_text_prefix_turn'] = True
 
 
 try:
@@ -230,6 +283,8 @@ try:
         assert str(exc) == 'session_failed_no_replay', str(exc)
     checks['cancel_keeps_failure_and_consumed_boundary'] = tool.failed and len(calls) == before and sentinel.read_bytes() == sentinel_bytes
     checks['exactly_seven_synthetic_model_posts'] = len(calls) == 7
+    if os.environ.get('NATIVE_TEST_TEXT_PREFIX') == '1':
+        exercise_text_prefix()
     receipt = {'checks': checks, 'real_provider_calls': 0, 'fixture_calls': len(calls),
                'cli_sha256': hashlib.sha256(cli.read_bytes()).hexdigest(),
                'wire_cache_controls': [markers(w) for w in calls],

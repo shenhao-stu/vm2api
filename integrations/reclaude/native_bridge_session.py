@@ -504,6 +504,27 @@ def validate_tool_content(block):
     raise ContractError('unsupported_or_invalid_tool_content')
 
 
+def text_cache_index(body):
+    """One spare breakpoint on the tested CLI. Select only an explicit long text prefix."""
+    if (body.get('tools') or 'cache_control' in body or 'format' in body.get('output_config', {})
+            or len(body['messages']) != 1 or body['messages'][0]['role'] != 'user'):
+        return None
+    blocks = body['messages'][0]['content']
+    if not isinstance(blocks, list):
+        return None
+    point = None
+    length = 0
+    for index, block in enumerate(blocks):
+        if block['type'] != 'text' or not block['text']:
+            return None
+        length += len(block['text'])
+        if 'cache_control' in block:
+            if block['cache_control'] != {'type': 'ephemeral', 'ttl': '1h'}:
+                return None
+            point = index if length >= 32768 else None
+    return point if point != len(blocks) - 1 else None
+
+
 def fresh_prompt(messages):
     if not messages or any(m.get("role") not in {"user", "system"} for m in messages):
         raise ContractError("native_session_history_not_imported")
@@ -1006,6 +1027,7 @@ class Session:
         history_profile=None,
         personal_max_profile=None,
         api_base=None,
+        cache_text_prefix=False,
     ):
         native_env, self.options = native_options(body)
         self.budget_options = []
@@ -1063,6 +1085,8 @@ class Session:
         if api_base and not dispatch_proxy:
             raise ContractError("api_provider_requires_dispatch_guard")
         self.history_profile = Path(history_profile) if history_profile else None
+        self.cache_text_prefix = bool(cache_text_prefix and self.history_profile and session_budget_usd is None)
+        self.has_text_prefix = False
         self.dispatch_process = None
         self.dispatch_address = None
         self.dispatch_close_observation = None
@@ -1148,6 +1172,7 @@ class Session:
             body['messages'], state['history_length'], state['history_sha256'],
             checkpoint_controls(self.directory, state), checkpoint_pending(self.directory, state))
         self.native_id = str(uuid.UUID(state["native_id"]))
+        self.has_text_prefix = state.get('text_cache_prefix') is True
         self.resume_uuid = str(uuid.UUID(state["assistant_uuid"]))
         self.resume_message_id = state.get("message_id")
         self.checkpoint_configuration = state["configuration"]
@@ -1189,6 +1214,8 @@ class Session:
                  "status": status, "native_id": self.native_id}
         if self.structured_checkpoint:
             state["structured_output"] = True
+        if self.has_text_prefix:
+            state['text_cache_prefix'] = True
         if status == "prepared":
             state.update({
                 "configuration": self.body_signature,
@@ -1301,6 +1328,15 @@ class Session:
         tail = [m for m in messages[prefix:] if m['role'] != 'system']
         normalized = (bool(self.pending_ids) and history_shape(self.history)[-1]
                       != history_shape(messages)[prefix - 1])
+        # The CLI persists an input breakpoint in its own transcript. Re-import the
+        # verified caller history without it before a shorter TTL, tools, structured
+        # output or an operator opt-out. Never redispatch a completed turn.
+        if (tail and self.has_text_prefix and
+                (not self.cache_text_prefix or body.get('tools') or output_format(body)
+                 or native_cache_ttl(body) != '1h')):
+            if self.history_profile is None:
+                raise ContractError('native_session_recovery_unavailable')
+            return initial_request(body, allow_history_import=True)
         if len(tail) <= 1 and not self.structured_checkpoint and not normalized:
             last = self.history[-1]
             if tail and self.history_profile is not None and self.organization_changed():
@@ -2018,7 +2054,9 @@ class Session:
                     # Preserve the old transcript. Import only caller-owned,
                     # completed context; the sole new dispatch is the final user.
                     native_id = str(uuid.uuid4())
-                    kept = self.own_prefix(body, imported, native_id) if imported else None
+                    if imported and not self.has_text_prefix:
+                        kept = self.own_prefix(body, imported, native_id)
+                    self.has_text_prefix = False
                     self.native_id = native_id
                     self.resume_uuid = self.resume_message_id = None
                     self.pending_ids = set()
@@ -2063,8 +2101,14 @@ class Session:
                 self.prepared = False
                 self.seen.add(request_signature)
                 self.history = copy.deepcopy(body["messages"])
+                outgoing = dispatch_blocks(blocks)
+                if self.cache_text_prefix and advanced is None and not imported:
+                    point = text_cache_index(body)
+                    if point is not None:
+                        outgoing[point]['cache_control'] = {'type': 'ephemeral', 'ttl': '1h'}
+                        self.has_text_prefix = True
                 self.checkpoint("in_flight")
-                self.dispatch_user_input(dispatch_blocks(blocks))
+                self.dispatch_user_input(outgoing)
             else:
                 messages = body["messages"]
                 tail = messages[self.history_prefix(messages):]

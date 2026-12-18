@@ -428,7 +428,9 @@ transparent DNS redirection and the bridge forwarding DROP rule remain required.
 
 ## Acceptance observations
 
-The native CLI owns prompt-cache placement. Caller `cache_control` annotations
+By default the native CLI owns prompt-cache placement. See [the experimental
+text-only option](NATIVE-CLI.md#native-cache-ttl) for its narrow exception.
+Caller `cache_control` annotations
 are removed from conversation blocks, including tool-result content, before
 CLI input. Tool arguments and schema properties with that name remain data.
 Mixing a caller's five-minute block with the CLI's later one-hour block otherwise
