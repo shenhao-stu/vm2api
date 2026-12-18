@@ -242,6 +242,7 @@ class ChannelStore:
         # its evidence no longer decides a different caller turn.
         abandoned, abandoned_requests, abandoned_tools, live_tools = set(), set(), set(), set()
         inflight_requests = set()
+        inflight_results = set()
         # Tool results every claim was given, the calls each completed turn issued
         # with its dispatch time, and the newest claim that recorded no results.
         taken_results, issued_at, unwitnessed = set(), {}, 0
@@ -258,6 +259,12 @@ class ChannelStore:
             busy = bool(entry and entry.busy)
             if busy and getattr(entry, 'request', None):
                 inflight_requests.add(entry.request)
+            if busy and inflight_results is not None:
+                ids = getattr(entry, 'result_ids', None)
+                if ids is None:
+                    inflight_results = None
+                else:
+                    inflight_results.update(ids)
             if busy:
                 streaming.update(t for t in getattr(entry.session, 'streaming_tools', ())
                                  if isinstance(t, str) and t)
@@ -478,6 +485,7 @@ class ChannelStore:
                         abandoned_requests=frozenset(abandoned_requests & consumed),
                         abandoned_tool_ids=frozenset(abandoned_tools - live_tools),
                         inflight_requests=frozenset(inflight_requests),
+                        inflight_result_ids=(frozenset(inflight_results) if inflight_results is not None else None),
                         unbilled_retries=frozenset(pair for pair in unbilled_retries if pair[0] not in consumed),
                         # A request that may run again (refused unbilled) has taken nothing.
                         taken_results=frozenset(given for request, given in taken_results if request in consumed),

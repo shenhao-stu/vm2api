@@ -90,6 +90,8 @@ class Snapshot:
     # for them are a branch at such an answer (a subagent started while its parent
     # is still speaking): the answer's own continuation cannot exist before it ends.
     streaming_tools: frozenset[str] = frozenset()
+    # None when any busy lease lacks evidence of its incoming tool results.
+    inflight_result_ids: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,9 @@ def consistent_snapshot(snapshot, native):
             or not digest(snapshot.logical_key) or not all(digest(s) for s in snapshot.consumed)
             or type(snapshot.inflight_requests) is not frozenset
             or not all(digest(s) for s in snapshot.inflight_requests)
+            or (snapshot.inflight_result_ids is not None and (
+                type(snapshot.inflight_result_ids) is not frozenset
+                or any(not isinstance(t, str) or not t for t in snapshot.inflight_result_ids)))
             or type(snapshot.taken_results) is not frozenset
             or any(type(given) is not frozenset or not given
                    or any(type(pair) is not tuple or len(pair) != 2 or not isinstance(pair[0], str)
@@ -239,6 +244,26 @@ def appended_text_prior(consumed, messages, final_user, signature):
     return None
 
 
+def independent_tool_retry(snapshot, concurrent, identity, request, results):
+    """A retired channel has no pending IDs after eviction. Its refusal proof survives.
+
+    Only skip the wait behind unrelated anchors. The normal admission checks
+    below still require a fresh channel and enforce the original retry limit.
+    """
+    if (not results or (request, identity) not in snapshot.unbilled_retries
+            or not results <= snapshot.issued_tool_ids - snapshot.abandoned_tool_ids
+            or not concurrent or len(snapshot.inflight_requests) != len(concurrent)
+            or snapshot.inflight_result_ids is None or results & snapshot.inflight_result_ids
+            or results & snapshot.streaming_tools):
+        return False
+    if any(c.identity.anchor_sha256 == identity.anchor_sha256 for c in concurrent):
+        return False
+    if any(results & c.pending_ids or (c.tool_handoff and results.intersection(c.tool_handoff.tool_ids))
+           for c in snapshot.channels):
+        return False
+    return not any(tool in results for claim in snapshot.taken_results for tool, _ in claim)
+
+
 def select_channel(tenant, body, snapshot, *, native, session_identity,
                    allow_history_import=False, check_capacity=True):
     """Choose an existing directory, a new directory, or a rejection.
@@ -294,9 +319,13 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
         # answer and need not wait for it to end (17 to 37 seconds, 34060, 2026-12-13).
         awaited = frozenset().union(snapshot.streaming_tools, *(c.pending_ids for c in channels))
         owned = bool(results) and results <= awaited
-        if ({request_sha, trimmed} & snapshot.inflight_requests
-                or (not owned and any(c.identity == identity for c in concurrent))
-                or not results <= awaited):
+        if {request_sha, trimmed} & snapshot.inflight_requests:
+            return reject('session_busy')
+        if not results <= awaited:
+            if not (allow_history_import and trimmed == request_sha
+                    and independent_tool_retry(snapshot, concurrent, identity, request_sha, results)):
+                return reject('session_busy')
+        elif not owned and any(c.identity == identity for c in concurrent):
             return reject('session_busy')
     # A positive claim is decisive even when its terminal is unknown. A 5xx
     # here would invite another account to execute the very same request.
