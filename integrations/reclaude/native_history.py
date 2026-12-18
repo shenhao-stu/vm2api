@@ -392,6 +392,15 @@ def native_prefix(source, session_id, cwd, message_id, new_session_id, new_cwd, 
             if not isinstance(entry, dict):
                 raise HistoryError('native_prefix_line_unsupported')
             message = entry.get('message')
+            # A caller-selected breakpoint would outlive its original TTL and slot
+            # budget in a fork. Fall back to the ordinary clean history import.
+            if entry.get('type') == 'user' and isinstance(message, dict):
+                content = message.get('content')
+                if isinstance(content, list) and any(
+                        isinstance(b, dict) and b.get('type') == 'text'
+                        and b.get('cache_control') == {'type': 'ephemeral', 'ttl': '1h'}
+                        for b in content[:-1]):
+                    raise HistoryError('native_prefix_cache_control')
             if (message_id is not None and entry.get('type') == 'assistant' and isinstance(message, dict)
                     and message.get('id') == message_id):
                 parent = entry.get('parentUuid')

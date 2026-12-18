@@ -179,7 +179,7 @@ refusal. In the audit a search has `cold_reason: "search"`, `attempts: 2` and
 
 ### Native cache TTL
 
-The CLI rebuilds cache breakpoints; their caller positions are not forwarded.
+By default the CLI rebuilds cache breakpoints and drops caller positions.
 For the tested CLI 2.1.304, homogeneous `cache_control.ttl` values select `5m`
 or `1h` through the official `CLAUDE_CODE_PROMPT_CACHE_TTL` and
 `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` controls. Missing TTL, including a missing
@@ -204,6 +204,32 @@ at a verified assistant checkpoint, using the existing max-token/effort restart
 path. No checkpoint version change or failed-session migration is needed.
 Per-turn TTL changes can therefore add CLI startup latency. Cancellation and
 consumed boundaries remain final. Native usage is always forwarded unchanged.
+
+The experimental `--cache-text-prefix` option requires `--allow-history-import`
+and cannot be combined with a per-session budget. Keep it off until the exact
+CLI and model configuration pass the isolated acceptance test. The tested
+configuration uses three of the four available cache breakpoints. Only on a
+fresh, single user message containing exclusively nonempty text blocks, with
+no tools, structured output or top-level cache control, the bridge can pass
+one additional breakpoint to CLI input. It selects the last explicitly marked
+block if it ends an interior prefix of at least 32,768 characters and all marked
+user blocks specify exactly one hour. This conservative character threshold
+limits the experiment to large prompts. It does not estimate token counts.
+
+The CLI persists that marker. A checkpoint records its presence outside the
+history fingerprint. Changing to five minutes, adding tools or structured output,
+or turning the option off continues from clean caller history. This can incur
+a cold import. A fork containing such an interior marker also uses normal
+history import. Existing native transcripts are preserved. Only the new user
+turn is dispatched. To roll back, disable the flag on the updated worker and
+keep the new checkpoint reader until marked sessions have drained. Do not open
+marked checkpoints in an older binary.
+
+Set `NATIVE_TEST_TEXT_PREFIX=1` when running the offline TTL test to include
+the extra ten synthetic turns. Confirm the marker budget, TTL changes, opt-out,
+the new tool and its result. A passing wire check cannot predict provider hits.
+[Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+describes the breakpoint budget and lookback.
 
 `tests/offline_cache_ttl.py` exercises the actual unmodified CLI against a
 loopback synthetic provider, with OS-enforced outbound isolation and fresh

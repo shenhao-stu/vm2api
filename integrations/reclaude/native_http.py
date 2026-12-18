@@ -1133,6 +1133,8 @@ def main():
     p.add_argument("--recognize-personal-max", action="store_true")
     p.add_argument("--allow-prewarm", action="store_true")
     p.add_argument("--allow-history-import", action="store_true")
+    p.add_argument("--cache-text-prefix", action="store_true",
+                   help="Experimental: cache one explicit 1h text prefix on a verified CLI")
     p.add_argument("--prepared-idle-seconds", type=float, default=120)
     p.add_argument("--memory-high-bytes", type=int, default=0)
     p.add_argument("--memory-current-file", type=Path, default=Path("/sys/fs/cgroup/memory.current"))
@@ -1165,6 +1167,8 @@ def main():
         p.error("keep-alive is a number of seconds from 120 to 900, or 0 to close every connection")
     if args.session_retention_days and not 1 <= args.session_retention_days <= 3650:
         p.error("session retention is a number of days from 1 to 3650, or 0 to keep everything")
+    if args.cache_text_prefix and (not args.allow_history_import or args.session_budget_usd is not None):
+        p.error("text prefix caching requires history import and an account budget")
     if args.configuration_channels and args.session_budget_usd is not None:
         p.error("configuration channels require an account budget, not a per-CLI session budget")
     limits = Limits(models=tuple(args.model), concurrency=args.concurrency,
@@ -1203,6 +1207,7 @@ def main():
                                   if args.recognize_personal_max else None),
             dispatch_proxy=args.dispatch_proxy,
             restore=True,
+            cache_text_prefix=args.cache_text_prefix,
             session_budget_usd=args.session_budget_usd,
             history_profile=(args.home / '.rec/claude/accounts' / str(args.binding) / 'config'
                              if args.allow_history_import else None),

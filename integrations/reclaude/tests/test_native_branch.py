@@ -112,6 +112,15 @@ class Prefix(unittest.TestCase):
         self.assertEqual(parent, chained[-1]['uuid'])
         self.assertEqual(chained[-1]['message']['content'][0]['text'], 'do three things')
 
+    def test_input_cache_point_never_leaks_into_a_fork(self):
+        records = list(map(json.loads, self.lines))
+        user = next(x['message'] for x in records if x.get('type') == 'user')
+        user['content'][0]['cache_control'] = {'type': 'ephemeral', 'ttl': '1h'}
+        user['content'].append({'type': 'text', 'text': 'tail'})
+        self.source.write_text(''.join(compact(row) + '\n' for row in records))
+        with self.assertRaisesRegex(HistoryError, 'native_prefix_cache_control'):
+            self.prefix()
+
     def test_the_same_spelling_deeper_inside_a_line_is_left_alone(self):
         lines, _ = self.prefix()
         record = next(json.loads(line) for line in lines if json.loads(line)['type'] == 'api-request')
