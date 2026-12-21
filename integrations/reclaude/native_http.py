@@ -289,6 +289,26 @@ def safe_thinking_summary(thinking):
     return result
 
 
+def dropped_thinking(message):
+    """How many thinking blocks the provider left out of this request, by the reason it gives.
+
+    A thinking block is tied to the account that produced it and to everything
+    sent before it. The provider drops one that no longer fits, answers without
+    that reasoning, and lists it in `input_transformations` of the answer.
+    Counts only: the paths there index the relay's transcript, not the caller's
+    messages, and say nothing a reader of this record needs.
+    """
+    items = message.get("input_transformations") if isinstance(message, dict) else None
+    counts = {}
+    for item in items if isinstance(items, list) else ():
+        if isinstance(item, dict) and item.get("type") == "thinking_dropped":
+            reason = item.get("reason")
+            if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+                reason = "other"
+            counts[reason] = counts.get(reason, 0) + 1
+    return counts or None
+
+
 def first_upstream_error(receipts):
     """Diagnostic only. Never decide retry, usage, billing or policy from it."""
     best = None
@@ -923,6 +943,10 @@ class NativeHandler(RelayHandler):
                             "usage": observation.message.get("usage", {}),
                         }
                     )
+                    if event["type"] == "message_start":
+                        dropped = dropped_thinking(observation.message)
+                        if dropped:
+                            record["thinking_dropped"] = dropped
                 if event["type"] == "message_stop":
                     record["complete"] = True
             if record["complete"]:

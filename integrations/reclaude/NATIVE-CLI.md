@@ -403,6 +403,37 @@ substitute for an authenticated per-user security boundary. Native conversation
 files contain private context: retain them only in a restricted encrypted or
 otherwise protected state directory, with an explicit retention policy.
 
+### Thinking follows the tool list it was produced with
+
+The provider ties each thinking block to the account that produced it and to
+everything sent before it: the system text, the tool list and every earlier
+message. A block that no longer fits is dropped, the model answers without that
+reasoning, and the answer lists it in `input_transformations`
+(`thinking_dropped`, with `prefix_binding_mismatch` when what precedes it
+changed). The prompt cache is lost from the first dropped block on.
+
+A caller's Claude Code loads tools as it needs them (WebSearch, WebFetch,
+Monitor, TaskStop, an MCP server's tools), so the list it sends grows inside a
+conversation. The relay applied the new list at the next verified turn boundary
+and resumed its transcript. Every thinking block of that transcript was then
+dropped on that request and on each later one: seat 33871, 2026-12-16 to 12-21,
+5,216 blocks in 374 answers, 13 of the 14 conversations concerned after such a
+change. (The other cause, a stopped CLI's own "Connection closed" result taking
+the place of the caller's, is what `drop_unsent_results` removes.)
+
+A turn that brings another tool list now starts from the caller's history
+without the thinking produced before, exactly as a turn does after the account
+behind the seat is replaced (`cold_reason: tools_change`). The whole prompt is
+written to the cache once either way, the tools being its first part. A
+history the import cannot carry is resumed where it stands, as before
+(`branch_note: tools_replaced_...`). Other controls (`max_tokens`, effort,
+thinking display, cache lifetime) do not change what precedes a block and are
+still applied in place.
+
+Each request's audit record counts what the provider dropped, by its reason
+(`thinking_dropped: {"prefix_binding_mismatch": 3}`), so that a path of this
+relay that changes what precedes a block shows next to its `cold_reason`.
+
 ## One dispatch per accepted turn
 
 The small Go transport uses the native device's own CA locally and forwards to

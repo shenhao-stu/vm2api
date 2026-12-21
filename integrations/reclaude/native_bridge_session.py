@@ -1041,6 +1041,8 @@ class Session:
         self.policy_wait_seconds = POLICY_WAIT_SECONDS
         # The organization that produced this conversation's turns here.
         self.organization = None
+        # The transcript's turns were produced with another tool list than this request's.
+        self.stale_tools = False
         self.directory = Path(directory)
         existed = self.directory.exists()
         self.directory.mkdir(mode=0o700, exist_ok=restore)
@@ -1182,6 +1184,8 @@ class Session:
         except (OSError, ValueError, KeyError, TypeError):
             self.organization = None
         self.history = copy.deepcopy(history)
+        self.stale_tools = (version in (2, 3) and bool(history)
+                            and state.get("fixed_configuration") != self.fixed_signature)
         self.seen = {state["request_sha256"]}
         if state["status"] == "awaiting_tools":
             blocks = history[-1].get("content", []) if history else []
@@ -1287,6 +1291,20 @@ class Session:
         current = account_organization(self.history_profile)
         return self.organization is not None and current is not None and current != self.organization
 
+    def tools_replaced(self, body):
+        """This request's tool list is not the one this conversation's turns were produced with.
+
+        The provider ties a thinking block to everything sent before it: the
+        system text, the tool list and each earlier message. A caller's client
+        loads tools as it needs them (WebSearch, WebFetch, Monitor, TaskStop, an
+        MCP server's), so its list grows in the middle of a conversation. Sent
+        with the new list, every thinking block the transcript holds is dropped
+        by the provider, on that request and on each one after it
+        (`thinking_dropped`, `prefix_binding_mismatch`: 13 of the 14
+        conversations that lost thinking on seat 33871, 2026-12-16 to 12-21).
+        """
+        return self.stale_tools or tool_schema(body.get("tools", [])) != self.tools
+
     def write_checkpoint(self, state):
         path = self.directory / "continuation.json"
         temp = path.with_suffix(".tmp")
@@ -1328,6 +1346,9 @@ class Session:
         tail = [m for m in messages[prefix:] if m['role'] != 'system']
         normalized = (bool(self.pending_ids) and history_shape(self.history)[-1]
                       != history_shape(messages)[prefix - 1])
+        # Whatever is imported below is sent with this request's tools; request()
+        # reads this to leave out the thinking produced with the earlier ones.
+        replaced, self.stale_tools = self.history_profile is not None and self.tools_replaced(body), False
         # The CLI persists an input breakpoint in its own transcript. Re-import the
         # verified caller history without it before a shorter TTL, tools, structured
         # output or an operator opt-out. Never redispatch a completed turn.
@@ -1336,7 +1357,9 @@ class Session:
                  or native_cache_ttl(body) != '1h')):
             if self.history_profile is None:
                 raise ContractError('native_session_recovery_unavailable')
-            return initial_request(body, allow_history_import=True)
+            plan = initial_request(body, allow_history_import=True)
+            self.stale_tools = replaced
+            return plan
         if len(tail) <= 1 and not self.structured_checkpoint and not normalized:
             last = self.history[-1]
             if tail and self.history_profile is not None and self.organization_changed():
@@ -1344,7 +1367,22 @@ class Session:
                 # relay had before. Resuming it would send that thinking to an
                 # organization that cannot verify it; the caller's history can be
                 # imported without it, with the tool graph intact.
-                return initial_request(body, allow_history_import=True)
+                plan = initial_request(body, allow_history_import=True)
+                self.stale_tools = replaced
+                return plan
+            if tail and replaced:
+                # The same for thinking produced with another tool list: resumed
+                # with this request's tools, the provider drops all of it, every
+                # turn. The whole prompt is written to the cache again either way,
+                # the tools being its first part. A history the import cannot
+                # carry keeps the old way: resumed where it stands.
+                try:
+                    plan = initial_request(body, allow_history_import=True)
+                except ContractError as error:
+                    self.branch_note = 'tools_replaced_' + str(error)
+                else:
+                    self.stale_tools = True
+                    return plan
             if (tail and self.history_profile is not None and not self.pending_ids
                     and last.get('role') == 'assistant' and isinstance(last.get('content'), list)
                     and not visible_output(last['content'])):
@@ -1356,7 +1394,9 @@ class Session:
             return None
         if self.history_profile is None:
             raise ContractError('unsupported_history_tail')
-        return initial_request(body, allow_history_import=True)
+        plan = initial_request(body, allow_history_import=True)
+        self.stale_tools = replaced
+        return plan
 
     def native_branch(self, body, count):
         """The transcript this new channel starts from, when this relay ran the turn its history ends at.
@@ -1432,7 +1472,7 @@ class Session:
             return None
         try:
             if (not store.own_start(self) or not self.resume_message_id
-                    or self.organization_changed()):
+                    or self.organization_changed() or self.stale_tools):
                 return None
             messages = history_shape(body['messages'])
             position = self.history_prefix(body['messages']) - 1
@@ -1547,8 +1587,10 @@ class Session:
                     raise RequestRejected(str(exc)) from None
             if self.failed:
                 raise ContractError("session_failed_no_replay")
-            if changed:
+            if changed or self.stale_tools:
                 if self.history:
+                    # Also a conversation restored with another tool list: its next
+                    # turn starts from a new transcript, not from this launch.
                     raise RequestRejected("prepare_configuration_change_requires_turn")
                 self.restart_for_request(body)
             if not self.history:
@@ -2048,7 +2090,8 @@ class Session:
             if not self.history or advanced is not None:
                 imported, blocks = advanced or initial_request(body, self.history_profile is not None)
                 mutation_started = True
-                self.cold_reason = ("continuation" if advanced is not None
+                self.cold_reason = ("tools_change" if advanced is not None and self.stale_tools
+                                    else "continuation" if advanced is not None
                                     else "import" if imported else "new")
                 if changed or advanced is not None:
                     self.restart_for_request(body)
@@ -2066,8 +2109,9 @@ class Session:
                     self.structured_checkpoint = False
                 if imported:
                     # Turns this relay produced for an account it no longer has
-                    # are as foreign to the provider as another relay's.
-                    own = set() if self.organization_changed() else {
+                    # are as foreign to the provider as another relay's, and so
+                    # are its own once the tool list they followed is replaced.
+                    own = set() if self.organization_changed() or self.stale_tools else {
                         signature(m) for m in history_shape(self.history) if m['role'] == 'assistant'}
                     if advanced is None:
                         branch = self.native_branch(body, len(imported) - 1)
@@ -2093,6 +2137,7 @@ class Session:
                         **({'prefix': branch[1]} if branch is not None
                            else {'prefix': kept} if kept is not None else {}),
                     )
+                    self.stale_tools = False
                     if branch is not None:
                         self.cold_reason = "branch"
                     elif kept is not None:
