@@ -439,6 +439,12 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
     retry_retired_tools = (bool(final_results & issued) and not owners and allow_history_import
                            and (request_sha, identity) in snapshot.unbilled_retries)
     if not (final_results & issued) or retry_retired_tools:
+        # An imported tool call need not have an issuer here. Its answer can
+        # nevertheless have a durable claim in this logical session. A change
+        # earlier in the history cannot authorize a second dispatch of that
+        # same answer. Proven unbilled attempts are excluded by the store.
+        if given and taken():
+            return reject('native_request_consumed_no_replay', 'imported_tool_turn_taken')
         # A verified tool-use terminal is also a completed upstream turn. Its
         # pending client tools do not own unrelated caller history. Only results
         # for our own issued tools need the strict owner path below.

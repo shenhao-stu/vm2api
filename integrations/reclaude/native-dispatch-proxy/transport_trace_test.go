@@ -220,3 +220,40 @@ func TestConsumedGateway502IsNotRetriedAsQuota(t *testing.T) {
 		t.Fatal("missing original HTTP status or duplicate dispatch")
 	}
 }
+
+func TestFirstErrorIsImmutableAndNeverContainsResponseData(t *testing.T) {
+	for _, status := range []int{400, 403, 429, 503, 529, 200, 0} {
+		g, _ := traceRequest(t, func(*http.Request) (*http.Response, error) {
+			if status == 0 {
+				return nil, syscall.ECONNRESET
+			}
+			return &http.Response{StatusCode: status, Header: http.Header{"Private": []string{"secret"}}, Body: io.NopCloser(strings.NewReader("private provider text"))}, nil
+		}, false)
+		path := filepath.Join(g.Directory, grantID+".first-error.json")
+		if status == 200 {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("success recorded")
+			}
+			continue
+		}
+		if err := g.consume(modelBody(testSession, "fixture")); err == nil {
+			t.Fatal("retry was granted")
+		}
+		g.recordFirstError(grantID, 409, "http")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event map[string]any
+		phase := "http"
+		if status == 0 {
+			phase = "transport"
+		}
+		if json.Unmarshal(raw, &event) != nil || len(event) != 3 || event["id"] != grantID || event["status"] != float64(status) || event["phase"] != phase || g.Attempts.Load() != 1 {
+			t.Fatal("invalid or contaminated first error", status)
+		}
+		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0600 {
+			t.Fatal("private file mode")
+		}
+	}
+}

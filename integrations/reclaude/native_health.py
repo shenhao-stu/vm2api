@@ -85,15 +85,26 @@ class NativeHealth:
     def state(self):
         return json.loads((self.home / ".rec/state.json").read_text())
 
-    def control_authorization_revoked(self, state):
+    def control_signals(self, state):
+        """Account events can precede the next account sync by a minute.
+        Only trust whole daemon records for this lifetime. A later switch on
+        this binding supersedes its account events, never a device revocation.
+        """
         # This runtime launches the native service with TZ=UTC. Ignore a prior
         # daemon's errors after an explicitly authorized official recovery.
         started = state["daemon"]["started_at_ms"]
         with (self.home / ".rec/logs/daemon.log").open("rb") as log:
             log.seek(max(0, log.seek(0, 2) - 262144))
             lines = log.read().decode("utf-8", errors="replace").splitlines()
+        account = None
+        boundary = False
+        events = {" reclaude event: account-review-required": "native_account_needs_review",
+                  " reclaude event: account-banned": "native_account_unavailable"}
         for line in reversed(lines):
-            if "reclaude intercept sync:" not in line:
+            msg = line[23:]
+            intercept = "reclaude intercept sync:" in line
+            if not intercept and (boundary or account or
+                                  (msg not in events and not msg.startswith(" reclaude account sync: "))):
                 continue
             try:
                 at = (
@@ -106,12 +117,32 @@ class NativeHealth:
                 continue
             if at < started:
                 break
-            if any(
-                code in line
-                for code in ["device_revoked", "invalid_sk", "auth_revoked"]
-            ):
+            if intercept:
+                if any(code in line for code in ("device_revoked", "invalid_sk", "auth_revoked")):
+                    return True, account
+            elif msg in events:
+                account = events[msg]
+            elif (msg.startswith(" reclaude account sync: the account ")
+                  and f" binding #{self.binding} changed (" in msg):
+                boundary = True
+        return False, account
+
+    def control_authorization_revoked(self, state):
+        return self.control_signals(state)[0]
+
+    def dispatch_blocked(self):
+        """Recheck at grant time, including a launch or a wait for a lease."""
+        try:
+            state = self.state()
+            revoked, event = self.control_signals(state)
+            identity = state["identities"]["claude"]
+            error = str(identity.get("last_error") or "").lower()
+            if any(k in error for k in ("device_revoked", "invalid_sk", "auth_revoked")):
                 return True
-        return False
+            return bool(revoked or event or current_account_refusal(
+                identity.get("last_error"), state["daemon"]["started_at_ms"]))
+        except (OSError, KeyError, TypeError, ValueError):
+            return True
 
     def authorization_revoked(self, state=None):
         try:
@@ -146,14 +177,18 @@ class NativeHealth:
             same_binding = bindings == sorted(identity["bindings"]) == [self.binding] and current == self.binding
             if not same_binding:
                 failed.append("native_binding_mismatch")
-            if self.control_authorization_revoked(state):
+            revoked, account_event = self.control_signals(state)
+            if revoked:
                 failed.append("native_control_authorization_revoked")
-            if self.authorization_revoked(state):
+            error = str(identity.get("last_error") or "").lower()
+            if revoked or any(k in error for k in ("device_revoked", "invalid_sk", "auth_revoked")):
                 failed.append("native_device_revoked")
             elif same_binding and (refusal := current_account_refusal(
                 identity.get("last_error"), state["daemon"].get("started_at_ms")
             )):
                 failed.append(refusal)
+            elif same_binding and account_event:
+                failed.append(account_event)
             elif identity.get("last_error") and not awaiting:
                 failed.append("native_identity_error")
             return failed
