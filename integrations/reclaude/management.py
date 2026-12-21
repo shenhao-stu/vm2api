@@ -227,6 +227,8 @@ class Manager:
         self.lock = threading.Lock()
         self.cached = None
         self.exit_retry_at = 0
+        from verified_swap import Recovery
+        self.recovery = Recovery(self)
 
     def record(self, event, **data):
         with (self.root / "audit.jsonl").open("a", encoding="utf-8") as file:
@@ -240,7 +242,20 @@ class Manager:
 
     def refresh(self):
         with self.lock:
-            return self._refresh()
+            try:
+                state = self._refresh()
+            except Exception:
+                self.recovery.previous = None
+                raise
+            try:
+                self.recovery.observe(state)
+            except (ManagementError, OSError, KeyError, AttributeError, TypeError, ValueError) as exc:
+                self.recovery.previous = None
+                self.recovery.retry = time.monotonic() + 300
+                self.recovery.note(exc.code if isinstance(exc, ManagementError) else "invalid_evidence")
+            self.recovery.monitor(state)
+            self.cached = state
+            return state
 
     def _refresh(self):
         r = self.runtime()
@@ -248,6 +263,7 @@ class Manager:
         revoked = r.get("revoked") or r.get("auth_latched")
         refusals = [check for check in ACCOUNT_SWAP_CHECKS if check in (r.get("failed_checks") or ())]
         under_review = bool(refusals)
+        owned_pause = sub.get("schedulable") is True or self.seat_pause.exists()
         if (revoked or under_review) and sub.get("schedulable") is not False:
             sub = self.sub("pause")
             if sub.get("schedulable") is not False:
@@ -270,6 +286,9 @@ class Manager:
                     json.dump(data, file)
                 self.record(data["reason"], **data)
         swap = self._account_swap(under_review, r)
+        if (under_review and not revoked and (owned_pause or self.recovery.pending.exists())
+                and sub.get("schedulable") is False):
+            self.recovery.arm(swap, r)
         guard = (guard_status(self.config, r.get("exit_guard") or {})
                  if self.config.get("guard_source") == "runtime" else guard_status(self.config))
         seat = seat_quota(self.config)
@@ -283,8 +302,10 @@ class Manager:
                   "seat_quota": seat, "seat_quota_paused": self.seat_pause.exists(),
                   "upstream_swap": swap,
                   "sub": sub, "authorization_latched": (self.root / "authorization-latch.json").exists()}
-        self._resume_reset_seat(result)
-        self._resume_swapped_seat(result)
+        if not self.recovery.pending.exists():
+            self._resume_reset_seat(result)
+            if not self.recovery.policy.exists():
+                self._resume_swapped_seat(result)
         self.cached = result
         return result
 
@@ -309,13 +330,17 @@ class Manager:
                 swap.update(active=True, since_ms=now_ms, count=swap["count"] + 1,
                             organization_before=organization)
             swap["last_seen_ms"] = now_ms
-        elif (swap["active"] and runtime.get("failed_checks") == []
+        elif ((swap["active"] or (self.recovery.pending.exists()
+                                  and swap.get("organization_after") != organization))
+              and runtime.get("failed_checks") == []
+              and (not self.recovery.pending.exists()
+                   or (organization and organization != swap.get("organization_before")))
               and all(runtime.get(k) is True for k in ("ok", "container_running", "http_active", "http_ready"))
               and not any(runtime.get(k) for k in ("account_sync", "revoked", "auth_latched"))):
             # A missed sync may briefly replace the provider's refusal with an
             # identity error while the worker still serves during its grace period.
             # Keep the original incident open until an unambiguous healthy read.
-            swap.update(active=False, cleared_ms=now_ms)
+            swap.update(active=False, cleared_ms=now_ms, organization_after=organization)
             swap["replaced"] = (organization != swap.get("organization_before")
                                 if organization and swap.get("organization_before") else None)
             self.record("upstream_account_available", replaced=swap["replaced"],
@@ -447,6 +472,8 @@ class Manager:
             except FileExistsError:
                 raise ManagementError("operation_already_consumed") from None
             self.record("operation_started", action=action, operation_id=operation_id)
+            if action in ("pause_schedule", "stop"):
+                self.recovery.cancel("operator_pause")
             if action in ("pause_schedule", "stop") and self.seat_pause.exists():
                 # The operator wants it paused: a quota reset must not undo that.
                 self._end_seat_pause("seat_quota_pause_superseded", reason=action)
@@ -455,6 +482,10 @@ class Manager:
                 if self.sub("pause").get("schedulable") is not False:
                     raise ManagementError("sub_pause_unconfirmed", 503)
             state = self._refresh()
+            if action == "stop":
+                self.recovery.cancel("operator_stop")
+            if action in ("start", "resume_schedule") and self.recovery.pending.exists():
+                raise ManagementError("replacement_verification_pending")
             if action == "sync_usage":
                 # The relay's own CLI reads /usage; no model request, no scheduling change.
                 if not state["runtime"].get("http_ready"):
