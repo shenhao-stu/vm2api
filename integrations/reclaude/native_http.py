@@ -289,6 +289,35 @@ def safe_thinking_summary(thinking):
     return result
 
 
+def first_upstream_error(receipts):
+    """Diagnostic only. Never decide retry, usage, billing or policy from it."""
+    best = None
+    for receipt in receipts:
+        grant = receipt.name.removesuffix(".consumed.json")
+        marker = receipt.with_name(grant + ".first-error.json")
+        try:
+            if (marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 512
+                    or receipt.is_symlink() or receipt.stat().st_size > 4096):
+                continue
+            witness = json.loads(marker.read_bytes())
+            spent = json.loads(receipt.read_bytes())
+            if (witness.get("id") != grant or spent.get("id") != grant
+                    or type(spent.get("at_ms")) is not int):
+                continue
+            status, phase = witness.get("status"), witness.get("phase")
+            if type(status) is not int or not (
+                    (phase == "http" and 400 <= status <= 599)
+                    or (phase == "transport" and 0 <= status <= 399)):
+                continue
+            sample = (spent["at_ms"], status, phase)
+            if best is None or sample < best:
+                best = sample
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    if best:
+        return {"status": best[1], "phase": best[2]}
+
+
 def consumed_gateway_status(receipts):
     """Only the grant consumed by this HTTP request can explain its failure."""
     if len(receipts) != 1:
@@ -1069,6 +1098,9 @@ class NativeHandler(RelayHandler):
                         (session.directory / "dispatch").glob("*.consumed.json")
                     )
                     record["attempts"] = len(consumed - before)
+                    first = first_upstream_error(consumed - before)
+                    if first:
+                        record["first_upstream_error"] = first
                     for field in ("cold_reason", "launch_ms", "stop_sequence", "branch_note", "unsent_results",
                                   "search"):
                         value = getattr(session, field, None)
@@ -1193,6 +1225,7 @@ def main():
     def factory(directory, body):
         session = build_session(directory, body)
         session.usage_observer = observers.get("usage")
+        session.dispatch_blocked = health.dispatch_blocked
         return session
 
     def build_session(directory, body):
@@ -1227,6 +1260,7 @@ def main():
             session_budget_usd=args.session_budget_usd,
         )
         session.usage_observer = observers.get("usage")
+        session.dispatch_blocked = health.dispatch_blocked
         return session
 
     def proof():

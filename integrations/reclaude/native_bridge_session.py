@@ -1802,6 +1802,9 @@ class Session:
             return
         if self.dispatch_process.poll() is not None:
             raise ContractError("native_dispatch_proxy_stopped")
+        blocked = getattr(self, 'dispatch_blocked', None)
+        if blocked is not None and blocked():
+            raise ContractError("native_account_not_ready_no_dispatch")
         self.last_grant_id = str(uuid.uuid4())
         if self.channel_store is not None:
             self.channel_store.bind(self, self.caller_request_sha, self.last_grant_id)

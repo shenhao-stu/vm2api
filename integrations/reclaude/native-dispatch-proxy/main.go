@@ -185,6 +185,9 @@ func (g *Gate) forwardRequest(conn net.Conn, req *http.Request) {
 		return
 	}
 	defer response.Body.Close()
+	if modelRequest && response.StatusCode >= 400 {
+		g.recordFirstError(grantID, response.StatusCode, "http")
+	}
 	if capture != nil {
 		capture.status = response.StatusCode
 		if response.StatusCode == http.StatusOK && strings.Contains(response.Header.Get("Content-Type"), "text/event-stream") {

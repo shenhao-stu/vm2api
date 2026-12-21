@@ -54,6 +54,25 @@ def read_relay(manager, failures=0):
     return 0, READ_EVERY
 
 
+def early_refresh(manager, now):
+    """A fresh negative pair only wakes the normal authenticated refresh.
+    Unreachable tunnels, stale samples and raw link status cannot pause a seat.
+    """
+    cached = manager.cached
+    if (not cached or not getattr(manager, "recovery", None)
+            or (cached.get("sub") or {}).get("schedulable") is not True
+            or (cached.get("runtime") or {}).get("http_ready") is not True):
+        return False
+    try:
+        policy = manager.recovery.policy_for_seat()
+        row = json.loads(Path(policy["links"]).read_bytes())["seats"][str(policy["sub_account"])]
+        return (row["verified"] is True and row["armed"] is True
+                and row["a"] == row["b"] == 503 and type(row["at"]) is int
+                and cached["observed_at"] < row["at"] and 0 <= now - row["at"] <= 12)
+    except (ValueError, TypeError, OSError, KeyError, AttributeError):
+        return False
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -254,7 +273,13 @@ def main():
         failures = 0
         while not stopped.is_set() and server.managers.get(manager.config["id"]) is manager:
             failures, wait = read_relay(manager, failures)
-            stopped.wait(wait)
+            if failures or not getattr(manager, "recovery", None):
+                stopped.wait(wait)
+                continue
+            until = time.monotonic() + wait
+            while not stopped.wait(min(1, max(0, until - time.monotonic()))):
+                if time.monotonic() >= until or early_refresh(manager, time.time()):
+                    break
 
     def follow():
         while not stopped.is_set():
