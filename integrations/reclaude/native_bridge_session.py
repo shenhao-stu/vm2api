@@ -29,6 +29,7 @@ from native_history import (HistoryError, active_efforts, answer_message, drop_u
 import native_history_boundary as boundary
 from native_closed_sessions import CODE as SESSION_CLOSED, details as closed_details, refusal_confirmed, refusal_reason
 from native_prompt_limit import CODE as PROMPT_TOO_LONG, prompt_refused, provider_words
+from native_terminal_error import unauthorized_refusal
 
 
 STRUCTURED_RESPONSE_LIMIT = 16 * 1024 * 1024
@@ -91,6 +92,21 @@ class ProviderRefusal(ContractError):
     def __init__(self, reason):
         super().__init__(SESSION_CLOSED)
         self.details = closed_details(reason)
+
+
+UNAUTHORIZED = 'native_account_unauthorized_not_ready'
+
+
+class ProviderUnauthorized(ContractError):
+    """The provider refused the account's login on this turn's one request. Nothing ran.
+
+    This says nothing about the conversation: another account can run the very
+    same request now, and so can this seat once its account is in order.
+    """
+
+    def __init__(self):
+        super().__init__(UNAUTHORIZED)
+        self.details = {'upstream_type': 'authentication_error', 'upstream_status': 401, 'unbilled': True}
 
 
 class PromptTooLong(ContractError):
@@ -2257,6 +2273,8 @@ class Session:
                         self.failed = True
                         self.close()
                         if isinstance(event, NativeRateLimit) and self.guard_denied_retry(event):
+                            if self.unauthorized_upstream():
+                                raise ProviderUnauthorized()
                             raise ContractError('native_dispatch_retry_denied_no_replay')
                         if isinstance(event, (NativeRateLimit, NativeProviderError, ProviderRefusal, PromptTooLong)):
                             raise event
@@ -2470,6 +2488,21 @@ class Session:
         return ('reset_at' not in error.details and 'api_error' not in error.details
                 and 'rate_limit_type' not in error.details and isinstance(stats, dict)
                 and type(stats.get('denied')) is int and stats['denied'] >= 1)
+
+    def unauthorized_upstream(self):
+        """The retry our guard denied followed the provider's 401 for the account's login.
+
+        Read from what this closed channel left on disk, the same proof that
+        later lets the caller's identical request be dispatched again.
+        """
+        try:
+            state = json.loads((self.directory / "continuation.json").read_bytes())
+            claims = {path.stem: json.loads(path.read_bytes())
+                      for path in (self.directory / "caller-grants").glob("*.json")}
+            request = unauthorized_refusal(self.directory, state, claims)
+            return request is not None and request == self.caller_request_sha
+        except (OSError, ValueError, AttributeError):
+            return False
 
     def expire_tool_wait(self):
         if not self.lock.acquire(blocking=False):

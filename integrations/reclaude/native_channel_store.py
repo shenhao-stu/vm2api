@@ -15,7 +15,7 @@ from native_paid_sibling import CompletedBoundary, PaidSibling
 from native_channel_policy import Channel, Identity, Snapshot, request_identity
 from native_quota_rejection import rejected_request, retired_request
 from native_tool_handoff import ToolHandoff, accompanying_words, given_results
-from native_terminal_error import terminal_failure, unbilled_gateway_failure
+from native_terminal_error import terminal_failure, unauthorized_refusal, unbilled_gateway_failure
 
 
 # An unknown terminal may still be executing upstream. Only after the channel's
@@ -298,7 +298,8 @@ class ChannelStore:
                                                         requested_model=requested_model) if status == 'failed' else None)
             terminal = terminal_failure(directory, state, claim_values) if status == 'failed' else None
             terminal_error = terminal.request if terminal else None
-            refused_unbilled = (unbilled_gateway_failure(directory, state, claim_values)
+            refused_unbilled = ((unbilled_gateway_failure(directory, state, claim_values)
+                                 or unauthorized_refusal(directory, state, claim_values))
                                 if terminal_error and not retired_quota else None)
             if refused_unbilled:
                 unbilled[refused_unbilled] = unbilled.get(refused_unbilled, 0) + 1

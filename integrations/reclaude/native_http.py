@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from adapter import Limits, Rejection, RelayHandler, RelayServer, load_relay_key, request_trace, validate_body
 from native_bridge_session import (ContractError, NativeProviderError, NativeRateLimit, PromptTooLong, RequestRejected,
                                    Session, Turn)
-from native_bridge_session import ProviderRefusal
+from native_bridge_session import ProviderRefusal, ProviderUnauthorized
 from native_closed_sessions import CODE as SESSION_CLOSED, ClosedSessions
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
@@ -996,7 +996,7 @@ class NativeHandler(RelayHandler):
                 return
             error_details = (dict(exc.details)
                              if isinstance(exc, (NativeRateLimit, NativeProviderError, QuotaClosed,
-                                                 ProviderRefusal, SessionClosed)) else None)
+                                                 ProviderRefusal, ProviderUnauthorized, SessionClosed)) else None)
             if error_details:
                 record["upstream_error"] = error_details
             if code == "unsupported_thinking_configuration" and isinstance(body, dict):
@@ -1047,6 +1047,18 @@ class NativeHandler(RelayHandler):
                 status, code, error_details = 400, PROMPT_TOO_LONG, None
                 record.pop("no_replay", None)
                 record["prompt_limit"] = too_long
+            elif not committed and isinstance(exc, ProviderUnauthorized):
+                # The provider refused the login of the account behind this seat on
+                # the one request sent: nothing ran and nothing was counted. That is
+                # about the account, not the conversation, so the conversation stays
+                # open and the caller gets the 503 of a seat that is not ready: a
+                # pool continues the same request on another account. This seat takes
+                # nothing new meanwhile; its own health learns of the account at the
+                # next control-plane sync, a minute or more later (34064, 2026-12-21:
+                # 401 at 15:23:33, account event 15:24:06, sync 15:25:02).
+                error_details = {**error_details, "retry": "same_request"}
+                record.update(native_error=code, upstream_error=error_details, retry_same_request=True,
+                              refusal_hold_seconds=self.server.refusals.refused())
             elif not committed and consumed:
                 # A 5xx can make an upstream pool redispatch this paid turn.
                 # An inadmissible turn must not be retried by a pool or SDK.

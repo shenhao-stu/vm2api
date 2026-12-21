@@ -240,6 +240,40 @@ def tool_stop_without_tools_then_local_retry(events, native_id, model):
             and final_usage['output_tokens'] > 0)
 
 
+def unauthorized_terminal(events, native_id):
+    """The provider refused this grant's one request for the account's login.
+
+    Seat 34064, 2026-12-21 15:23:33 and 15:24:06: the provider had revoked the
+    login of the account behind the seat ("OAuth access token has been
+    revoked"), minutes before the platform said the account was under review.
+    The CLI reports the provider's answer as `api_retry` with its status, asks
+    once more, and that second request is answered by this relay's
+    one-dispatch gate. No part of an answer exists: a request refused for its
+    credentials is not run and not counted.
+    """
+    relevant = [e for e in events if e.get('type') in {'assistant', 'result', 'stream_event'}]
+    if not gateway_terminal(relevant, native_id):
+        return False
+    denial, result = relevant
+    signals = [e for e in events if e.get('type') in {'system', 'rate_limit_event'}]
+    retries = [e for e in signals if e.get('subtype') == 'api_retry']
+    limits = [e.get('rate_limit_info') or {} for e in signals if e.get('type') == 'rate_limit_event']
+    if (any(e.get('session_id') != native_id for e in signals)
+            or any(e.get('subtype') not in ('init', 'status', 'api_retry')
+                   for e in signals if e.get('type') == 'system')
+            or len(retries) != 1 or retries[0].get('error_status') != 401
+            or events.index(retries[0]) > events.index(denial)
+            or not limits or limits[-1].get('status') != 'rejected'
+            or limits[-1].get('resetsAt') is not None or limits[-1].get('rateLimitType') is not None
+            or denial.get('error') != 'rate_limit' or denial.get('api_error_status') != 429
+            or denial.get('api_error') or result.get('api_error')):
+        return False
+    usage = denial.get('message', {}).get('usage')
+    return isinstance(usage, dict) and all(
+        type(usage.get(k)) is int and usage[k] == 0 for k in
+        ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'))
+
+
 def aborted_turn_terminal(aborted_reason, events, native_id):
     """The worker killed both CLI and dispatch proxy after rejecting a local stream contract."""
     if aborted_reason not in ABORTED_TERMINAL_REASONS or not events:
@@ -281,6 +315,12 @@ def terminal_evidence(directory, state, claims):
         gateway_path = directory / 'dispatch' / (grant_id + '.gateway-error.json')
         gateway = read(gateway_path) if gateway_path.exists() else {}
         status = gateway.get('status') if gateway.get('id') == grant_id else None
+        # The dispatch proxy's own record of the provider's first answer, where it writes one.
+        first_path = directory / 'dispatch' / (grant_id + '.first-error.json')
+        first = read(first_path) if first_path.exists() else None
+        if first is not None:
+            first = (first.get('status') if first.get('id') == grant_id and first.get('phase') == 'http'
+                     and type(first.get('status')) is int else 0)
         aborted_path = directory / 'dispatch' / (grant_id + '.aborted-terminal.json')
         aborted = read(aborted_path) if aborted_path.exists() else {}
         aborted_reason = (aborted.get('reason')
@@ -303,6 +343,7 @@ def terminal_evidence(directory, state, claims):
             events = [json.loads(line) for line in stream.read(2 * 1024 * 1024 + 1).splitlines() if line.strip()]
         return {'request': request, 'native_id': native_id, 'model': grant.get('model'), 'final': final,
                 'gateway': status if type(status) is int and status in (502, 503, 504) else None,
+                'first_error': first,
                 'aborted_reason': aborted_reason if aborted_reason in ABORTED_TERMINAL_REASONS else None,
                 'pending_ids': claim.get('pending_ids'),
                 'events': events}
@@ -325,6 +366,7 @@ def terminal_failure(directory, state, claims):
         complete = complete or (final['denied'] == 1 and interrupted_terminal(events, native_id))
         if not complete and final['denied'] == final['upstream_attempts'] == len(claims) == 1:
             complete = exhausted_output_then_local_retry(events, native_id, found['model'])
+        complete = complete or unauthorized(found)
         aborted_local = False
         if not complete and not found['pending_ids']:
             if aborted_turn_terminal(found['aborted_reason'], events, native_id):
@@ -346,6 +388,36 @@ def terminal_failure(directory, state, claims):
 def failed_request(directory, state, claims):
     result = terminal_failure(directory, state, claims)
     return result.request if result else None
+
+
+def unauthorized(found):
+    return (found['gateway'] is None and found['aborted_reason'] is None and found['final']['denied'] == 1
+            and found['first_error'] in (None, 401)
+            and unauthorized_terminal(found['events'], found['native_id']))
+
+
+def unauthorized_refusal(directory, state, claims):
+    """The provider refused this turn for the account's login, and nothing was counted.
+
+    Like a gateway's refusal before any response, this lets the caller's
+    identical request be dispatched again, here once the account is in order
+    or on another account now: a 401 at the response headers of the single
+    attempt, reported by the CLI and, where the dispatch proxy records the
+    provider's first answer, by the proxy too; no stream event; zero tokens on
+    the turn; CLI totals that still equal the earlier completed turns.
+    """
+    try:
+        found = terminal_evidence(directory, state, claims)
+        if found is None or not unauthorized(found):
+            return None
+        result = next(e for e in found['events'] if e.get('type') == 'result')
+        cost = result.get('total_cost_usd')
+        first_turn = result.get('modelUsage') == {} and type(cost) in (int, float) and cost == 0
+        if first_turn or accounted_usage(directory, claims, found['request'], found['native_id'], result):
+            return found['request']
+        return None
+    except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return None
 
 
 def unbilled_gateway_failure(directory, state, claims):

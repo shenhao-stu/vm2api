@@ -90,6 +90,8 @@ GUIDANCE = {
         "同一条请求正在执行，不会重复发送。请等待它完成，不要重试。",
     "native_search_failed":
         "这次网页搜索没有完成，没有返回结果。可以直接再搜索一次。",
+    "native_account_unauthorized_not_ready":
+        "该席位的官方账号登录已失效，这次请求没有执行，也没有计入用量。可以原样重试，会由其他可用账号处理。",
     "upstream_refused_session_closed":
         "官方明确拒绝了这个会话的请求，没有生成内容。该会话已停用，不会改由其他账号执行。"
         "请开启新会话（Claude Code 用 /new 或 /clear）。",

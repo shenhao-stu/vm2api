@@ -466,6 +466,34 @@ is recorded as cancelled_incomplete, without inventing final usage. Ordinary API
 routes retain their existing cancellation policy. Reconcile caller, adapter,
 vm2api and provider records before asserting downstream billing correctness.
 
+### A request refused for the account's login
+
+A provider-side seat keeps its device while the account behind it is taken out
+of service. The first sign is on the model request itself: the provider answers
+`401 authentication_error` ("OAuth access token has been revoked"). The
+platform's own account event and the next account sync come later (34064,
+2026-12-21: 401 at 15:23:33, `account-review-required` at 15:24:06, sync at
+15:25:02, scheduling stopped at 15:25:36; the same 401 was the first sign on
+five other seats on 12-17 and 12-18).
+
+The CLI answers a 401 by asking once more, and that second request meets the
+one-dispatch gate. The turn used to end as `400
+native_request_consumed_no_replay`, for the request that met the 401 and for
+the caller's next attempts, while the seat went on accepting turns for two
+minutes.
+
+Nothing ran and nothing was counted for such a request. When the closed channel
+proves it (`native_terminal_error.unauthorized_refusal`: the CLI's `api_retry`
+with status 401 before the gate's denial, a single dispatch, no stream event,
+zero tokens, CLI totals equal to the earlier completed turns, and the dispatch
+proxy's `first-error.json` agreeing where it exists), the caller gets `503
+native_account_unauthorized_not_ready` with `retry: same_request`. A pool
+continues the same request on another account. The seat takes nothing new for
+the refusal hold (180 s, doubling while refusals follow each other), by which
+time its health shows the account's state. The conversation is not closed, and
+the same request is admitted here again, at most twice, once the account is in
+order. Any other denied retry is reported as before.
+
 ## Native authorization health
 
 The account credentials, `claude/current` and daemon binding set must agree with
