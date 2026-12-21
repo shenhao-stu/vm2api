@@ -327,3 +327,11 @@ nearest-rank P95 and token-weighted hit rate over read, created and ordinary
 input. Large follow-ups are at least 60,000 tokens within one hour on the
 same seat, key, session and model. A large creation is a diagnostic indicator,
 not proof of a duplicate. Error counts use the last hour in every row.
+
+For the native host, run `stream_metrics.py` with a local JSON map from
+numeric seat IDs to their audit paths. It samples up to 4 MiB per seat from
+the past hour. Check the truncation flag and sample counts. The first SSE
+event can be metadata. The first nonblank delta can contain text, a tool
+argument fragment or a thinking delta. First text excludes tool-only turns.
+These clocks start at the worker and do not include downstream client delivery.
+Thinking-token distributions include positive reported values only.
