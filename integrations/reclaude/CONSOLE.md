@@ -289,3 +289,41 @@ observation and marks it stale instead of reading another account's quota.
 Accounts that share a Sub2API pool can reference one operator-owned JSON file using `shared_routing_profile` in each forced-command broker config. Start from `shared-routing.example.json`, fill in the intended shared group IDs, and apply its model mapping, priority, concurrency and cooldown rules through the native account API. Status reports `shared_policy_matches`. Resume checks the shared policy before changing scheduling. Pausing a revoked account remains possible during configuration drift.
 
 Sub2API's native scheduler can keep a healthy session on its selected account and choose another available account when a failure precedes dispatch. A temporary-unschedulable rule matching HTTP 400 `native_request_consumed_no_replay` makes Sub2API treat the error as a failover signal. Leave that rule out. A consumed request or an already-streaming response must keep its original outcome. Preserve the native runtime's no-replay response and its evidence.
+
+## Verified recovery of a replaced upstream account
+
+Install the matching management agent, schedule broker, manager and
+`verified_swap.py` before opting in. The old boolean option should remain off.
+Place a mode 0600 `verified-swap.json` in the manager's private state directory
+with the configured `binding`, `sub_account`, expected `tier` and `subscription`
+and a `links` path to the trusted local same-seat observer snapshot.
+The observer must verify both routes against their configured worker and
+publish timestamps per seat plus armed, verified, idle and primary status.
+A missing or stale observer blocks all automatic returns.
+
+The existing background manager owns the check under its per-seat lock.
+Only a provider refusal that causes a confirmed pause (or overlaps a
+manager-owned seat limit) creates a recovery ticket. An unrelated disabled
+account stays disabled. For a pre-existing outage an operator must first
+confirm its pause provenance, unchanged binding and absence of subsequent
+manual holds before importing that exact incident. An operator pause/stop
+cancels pending recovery. Removing the opt-in file freezes pending verification.
+Never copy a ticket between seats or clear an authorization latch.
+
+After a different organization appears on the original binding, only the
+HTTP worker may be started, with scheduling still off. The CLI must read
+fresh quota after clearance. A weekly-only report is valid. A separate seat
+quota, if configured, also needs current official evidence. Two distinct
+recent readings must see both paths healthy and the worker idle. Exit,
+native state, policy, report and links are checked again before the broker
+rechecks holds and changes the single scheduling flag. Failures delay the
+next attempt. No customer prompt or synthetic model request is replayed.
+
+Audit events `verified_swap` and `cli_health` record transitions. The
+optional `relay_metrics.py` reader accepts the existing local read-helper
+directory and numeric account IDs. Run it on the accounting host every five
+minutes. It returns aggregates only, with positive first-token samples,
+nearest-rank P95 and token-weighted hit rate over read, created and ordinary
+input. Large follow-ups are at least 60,000 tokens within one hour on the
+same seat, key, session and model. A large creation is a diagnostic indicator,
+not proof of a duplicate. Error counts use the last hour in every row.

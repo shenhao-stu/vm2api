@@ -108,6 +108,18 @@ def account_sync_status(state, failed, worker):
     return None
 
 
+def daemon_observation(state):
+    """Only bounded diagnostics, never the provider response or the user's identity."""
+    daemon = state.get("daemon") or {}
+    identity = (state.get("identities") or {}).get("claude") or {}
+    gateway = identity.get("gateway") or {}
+    version = daemon.get("version")
+    detail = str(identity.get("last_error") or "")[:4096]
+    return {"version": version if isinstance(version, str) and len(version) < 32 else None,
+            "alive_ms": daemon.get("last_alive_at_ms"), "gateway_ms": gateway.get("last_check_at_ms"),
+            "upgrade_required": "client_upgrade_required" in detail or "unexpected status 426" in detail}
+
+
 def status(config):
     native = NativeHealth(config["home"], config["binding"])
     inspection = json.loads(run(["docker", "inspect", config["container"]]))[0]
@@ -126,6 +138,7 @@ def status(config):
             "official_windows": account_windows(config), "container_running": inspection["State"]["Running"],
             "container_started_at": inspection["State"]["StartedAt"],
             "memory_limit_bytes": inspection["HostConfig"]["Memory"],
+            "daemon_observation": daemon_observation(state),
             "daemon_pid": state.get("daemon", {}).get("pid"),
             "daemon_started_at_ms": state.get("daemon", {}).get("started_at_ms"),
             "failed_checks": failed, "revoked": native.authorization_revoked(),

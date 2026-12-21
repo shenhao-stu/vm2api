@@ -3,7 +3,7 @@
 The existing native_api credential helper stays on Sub2API's server. The public
 key granting access is restricted to this command, with forwarding/PTY disabled.
 """
-from datetime import datetime
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -56,8 +56,35 @@ def model_cooldowns(account, models):
     return result
 
 
+def available_for_swap(account, config):
+    """Read-only eligibility. Missing or malformed hold evidence is never permission."""
+    now = datetime.now(timezone.utc)
+
+    def elapsed(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) <= now
+
+    try:
+        creds = account["credentials"]
+        if (account["status"] != "active" or account["schedulable"] is not False
+                or account["concurrency"] != config["concurrency"]
+                or account["current_concurrency"] != 0
+                or creds["base_url"] != config["base_url"]
+                or set(creds["model_mapping"]) != set(config["models"])
+                or not config["group_ids"] or set(account["group_ids"]) != set(config["group_ids"])):
+            return False
+        if account["expires_at"] is not None and elapsed(account["expires_at"]):
+            return False
+        for key in ("rate_limit_reset_at", "temp_unschedulable_until", "overload_until"):
+            if account[key] is not None and not elapsed(account[key]):
+                return False
+        limits = account["extra"].get("model_rate_limits", {})
+        return all(elapsed(row["rate_limit_reset_at"]) for row in limits.values())
+    except (AttributeError, TypeError, ValueError, KeyError, OverflowError):
+        return False
+
+
 def execute(config, action):
-    if action not in ("status", "pause", "resume"):
+    if action not in ("status", "pause", "resume", "resume_verified"):
         raise ValueError("unknown_action")
     spec = importlib.util.spec_from_file_location("sub_native_api", config["native_api_path"])
     native = importlib.util.module_from_spec(spec)
@@ -78,6 +105,10 @@ def execute(config, action):
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             # Preserve stop and revocation handling even if the operator's file is unavailable.
             matches = False
+    if action == "resume_verified":
+        if not matches or not available_for_swap(value, config):
+            raise ValueError("account_held_or_changed")
+        action = "resume"
     if action == "resume":
         if not matches:
             raise ValueError("shared_routing_profile_changed")
@@ -91,7 +122,8 @@ def execute(config, action):
         native.api("sub", "POST", path + "/schedulable", {"schedulable": action == "resume"},
                    receipt="management-" + str(uuid.uuid4()) + ".private.json")
         value = account()
-    return {"ok": True, "shared_policy_matches": matches, "id": value["id"], "status": value["status"],
+    return {"ok": True, "swap_eligible": matches and available_for_swap(value, config),
+            "shared_policy_matches": matches, "id": value["id"], "status": value["status"],
             "schedulable": value["schedulable"], "concurrency": value["concurrency"],
             "rate_limit_reset_at": value.get("rate_limit_reset_at"),
             "temp_unschedulable_until": value.get("temp_unschedulable_until"),
