@@ -1,22 +1,12 @@
 /**
- * Which account signed each thinking block.
- *
- * A thinking block's signature only verifies on the account that produced
- * it; replayed to another account it is a 400. Every Claude response records
- * its thinking blocks under the account that served it. Before a hop goes
- * out, only the hop account's own blocks stay thinking. Any other block —
- * signed by another account, or with no record at all — goes as a plain text
- * block with its thinking text, and is dropped when that text is empty.
- *
- * Key: sha256 of the signature's length, first 100 and last 100 characters
- * (`data` for redacted_thinking). The table lives outside the versioned
- * migrations so this local addition cannot take a migration number later.
+ * Scope opaque thinking blocks to the account that returned them. The lookup
+ * key covers the whole block payload, including the kind and visible summary.
+ * Do not render reasoning as ordinary assistant text on another account.
  */
 import crypto from 'node:crypto'
 import { getDb } from '../db/database.mjs'
 import { mapThinkingBlocks } from '../protocol/anthropic-policy.mjs'
 
-const EDGE = 100
 const MIN_SIGNATURE = 24
 const TTL_MS = 30 * 24 * 60 * 60 * 1000
 const PURGE_EVERY_MS = 60 * 60 * 1000
@@ -25,10 +15,17 @@ const REFRESH_AFTER_MS = 24 * 60 * 60 * 1000
 /** Stable key for one signed thinking block, or null when it carries no usable signature. */
 export function thinkingSignatureKey(block) {
   const raw = block?.type === 'thinking' ? block.signature : block?.type === 'redacted_thinking' ? block.data : null
-  const signature = String(raw || '').trim()
-  if (signature.length < MIN_SIGNATURE) return null
-  const material = signature.length <= EDGE * 2 ? signature : signature.slice(0, EDGE) + signature.slice(-EDGE)
-  return crypto.createHash('sha256').update(`${signature.length}:${material}`).digest('hex').slice(0, 32)
+  if (typeof raw !== 'string' || raw.trim().length < MIN_SIGNATURE) return null
+  const summary = block.type === 'thinking' ? (block.thinking ?? '') : ''
+  if (typeof summary !== 'string') return null
+  // A versioned key never upgrades an older partial record into full evidence.
+  return (
+    'v2:' +
+    crypto
+      .createHash('sha256')
+      .update(JSON.stringify([block.type, raw, summary]))
+      .digest('hex')
+  )
 }
 
 export class ThinkingOwnerStore {
@@ -56,13 +53,13 @@ export class ThinkingOwnerStore {
     db.exec('CREATE INDEX IF NOT EXISTS idx_thinking_owner_created ON thinking_signature_owners(created_at)')
     this.sql = {
       owners: db.prepare(
-        'SELECT key, account_id FROM thinking_signature_owners WHERE key IN (SELECT value FROM json_each(?))',
+        'SELECT key, account_id FROM thinking_signature_owners WHERE key IN (SELECT value FROM json_each(?)) AND created_at >= ?',
       ),
       refresh: db.prepare(
         'UPDATE thinking_signature_owners SET created_at = ? WHERE key IN (SELECT value FROM json_each(?)) AND created_at < ?',
       ),
       insert: db.prepare(
-        'INSERT OR IGNORE INTO thinking_signature_owners (key, account_id, created_at) VALUES (?, ?, ?)',
+        'INSERT INTO thinking_signature_owners (key, account_id, created_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET created_at=excluded.created_at, account_id=excluded.account_id WHERE thinking_signature_owners.created_at < ?',
       ),
       purge: db.prepare('DELETE FROM thinking_signature_owners WHERE created_at < ?'),
     }
@@ -72,7 +69,7 @@ export class ThinkingOwnerStore {
 
   /**
    * key → account for the keys that have a record; null when no database is
-   * reachable, so the caller can leave history alone instead of guessing.
+   * reachable, so the caller never assumes ownership.
    */
   ownersOf(keys, now = Date.now()) {
     const sql = this.statements()
@@ -80,8 +77,8 @@ export class ThinkingOwnerStore {
     const found = new Map()
     if (!keys.length) return found
     const list = JSON.stringify(keys)
-    for (const row of sql.owners.all(list)) found.set(row.key, row.account_id)
-    if (found.size) sql.refresh.run(now, list, now - REFRESH_AFTER_MS)
+    for (const row of sql.owners.all(list, now - this.ttlMs)) found.set(row.key, row.account_id)
+    if (found.size) sql.refresh.run(now, JSON.stringify([...found.keys()]), now - REFRESH_AFTER_MS)
     return found
   }
 
@@ -90,7 +87,7 @@ export class ThinkingOwnerStore {
     const account = String(accountId || '')
     const sql = keys.length && account ? this.statements() : null
     if (!sql) return
-    for (const key of keys) sql.insert.run(key, account, now)
+    for (const key of keys) sql.insert.run(key, account, now, now - this.ttlMs)
     if (now - this.lastPurge >= PURGE_EVERY_MS) {
       this.lastPurge = now
       sql.purge.run(now - this.ttlMs)
@@ -100,50 +97,37 @@ export class ThinkingOwnerStore {
 
 export const thinkingOwners = new ThinkingOwnerStore()
 
-function historyKeys(body) {
-  const keys = []
+/** Filter anew on every attempt. Unverified blocks are omitted, never converted.
+ * Keep all other content (including the entire tool graph) on its original turn.
+ */
+export function filterThinkingForAccount(body, accountId, store = thinkingOwners) {
+  const account = String(accountId || '').trim()
+  const counts = { kept: 0, converted: 0, dropped: 0, unknown: 0 }
+  const keys = new Map()
   for (const message of Array.isArray(body?.messages) ? body.messages : []) {
     if (message?.role !== 'assistant' || !Array.isArray(message.content)) continue
     for (const block of message.content) {
-      const key = thinkingSignatureKey(block)
-      if (key) keys.push(key)
+      if (block?.type === 'thinking' || block?.type === 'redacted_thinking')
+        keys.set(block, thinkingSignatureKey(block))
     }
   }
-  return keys
-}
-
-/**
- * The body this account may replay: its own thinking stays, every other
- * signed block becomes text (dropped when empty). Without a reachable
- * database the body goes unchanged.
- * @returns {{ body: object, kept: number, converted: number, dropped: number, unknown: number }}
- */
-export function filterThinkingForAccount(body, accountId, store = thinkingOwners) {
-  const account = String(accountId || '')
-  const counts = { kept: 0, converted: 0, dropped: 0, unknown: 0 }
-  const keys = account ? historyKeys(body) : []
-  if (!keys.length) return { body, ...counts }
+  if (!keys.size) return { body, ...counts }
   let owners = null
   try {
-    owners = store.ownersOf([...new Set(keys)])
-  } catch {}
-  if (!owners) return { body, ...counts, kept: keys.length }
+    if (account) owners = store.ownersOf([...new Set(keys.values())].filter(Boolean))
+  } catch {
+    // Missing receipts do not grant permission to replay signed blocks.
+  }
   const out = mapThinkingBlocks(body, (block, message) => {
-    const key = message?.role === 'assistant' ? thinkingSignatureKey(block) : null
-    // Unsigned blocks are stripInvalidThinkingBlocks' call.
-    if (!key) return block
-    const owner = owners.get(key)
-    if (owner === account) {
-      counts.kept += 1
+    if (message?.role !== 'assistant') return block
+    const key = keys.get(block)
+    const owner = key && owners?.get(key)
+    if (account && owner === account) {
+      counts.kept++
       return block
     }
-    if (owner == null) counts.unknown += 1
-    const text = block.type === 'thinking' ? String(block.thinking || '') : ''
-    if (text.trim()) {
-      counts.converted += 1
-      return { type: 'text', text }
-    }
-    counts.dropped += 1
+    if (owner == null) counts.unknown++
+    counts.dropped++
     return null
   })
   return { body: out.body, ...counts }

@@ -251,7 +251,7 @@ def import_plan(messages):
     return normalized[:last_assistant_pos + 1], tail
 
 
-def without_foreign_thinking(messages, own, digest):
+def without_foreign_thinking(messages, own, digest=None):
     """Drop thinking blocks this relay did not itself produce.
 
     A thinking signature is verified by the provider for the organization that
@@ -268,10 +268,10 @@ def without_foreign_thinking(messages, own, digest):
     that ends in thinking.
     """
     result = []
-    for message in messages:
+    for index, message in enumerate(messages):
         if message['role'] == 'assistant':
             content = message['content']
-            if digest(message) not in own:
+            if (index if digest is None else digest(message)) not in own:
                 content = [b for b in content if b.get('type') not in _THINKING]
             if all(b.get('type') in _THINKING for b in content):
                 content = content + [{'type': 'text', 'text': NO_CONTENT}]

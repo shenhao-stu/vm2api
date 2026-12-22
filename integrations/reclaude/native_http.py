@@ -245,6 +245,29 @@ def collect(observation, event):
         observation.event(event)
 
 
+def incompatible_history(messages):
+    """Only explicit foreign wire formats, never text, tool IDs or a missing local receipt."""
+    for message in messages:
+        if not isinstance(message, dict) or message.get('role') != 'assistant':
+            continue
+        calls, reasoning = message.get('tool_calls'), message.get('reasoning_content')
+        if isinstance(reasoning, str) and reasoning.strip():
+            return True
+        if isinstance(calls, list) and any(isinstance(call, dict) and call.get('type') == 'function'
+                                           and isinstance(call.get('function'), dict) for call in calls):
+            return True
+        blocks = message.get('content')
+        if not isinstance(blocks, list):
+            continue
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if ((block.get('type') == 'reasoning' and isinstance(block.get('encrypted_content'), str))
+                    or (block.get('type') == 'function_call' and isinstance(block.get('call_id'), str))):
+                return True
+    return False
+
+
 def final_turn_shape(body):
     """The kinds and sizes of a request's last turn; never what it says.
 
@@ -789,6 +812,14 @@ class NativeHandler(RelayHandler):
                     "request_sha256": hashlib.sha256(raw).hexdigest(),
                 }
             )
+            if incompatible_history(body['messages']):
+                # Before caching, claiming a tool result or starting a native session.
+                record.update(error='foreign_turn', status=400)
+                message = 'foreign_turn: incompatible assistant history. Start a new conversation (/clear in Claude Code).'
+                if record.get('gateway_request_id'):
+                    message += ' (request_id: ' + record['gateway_request_id'] + ')'
+                return self.send_json(400, {'type': 'error', 'error': {
+                    'type': 'foreign_turn', 'code': 'foreign_turn', 'message': message}})
             if self.keep_body:
                 self.stored_body = self.server.bodies.store(
                     record["session_pool_key"], raw, record["request_sha256"])

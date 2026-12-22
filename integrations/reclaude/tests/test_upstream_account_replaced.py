@@ -111,6 +111,11 @@ class Conversation(unittest.TestCase):
     def test_a_conversation_from_before_this_record_is_left_as_it_was(self):
         directory, follow = self.first_turn()
         (directory / 'organization.safe.json').unlink()
+        checkpoint = directory / 'continuation.json'
+        state = json.loads(checkpoint.read_bytes())
+        state.pop('thinking_account', None)
+        state.pop('issued_thinking', None)
+        checkpoint.write_text(json.dumps(state))
         write_profile(self.root / 'profile', 'BBBB-2222')
         self.pool.close()
         self.pool = self.new_pool()

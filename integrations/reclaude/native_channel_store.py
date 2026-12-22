@@ -612,7 +612,8 @@ class ChannelStore:
                 # yet; the session reads which answer issued the calls from the transcript.
                 if claim.get('fixed_configuration') != session.fixed_signature:
                     why = 'configuration'
-                elif not isinstance(current, str) or recorded not in (None, current):
+                elif (not isinstance(current, str) or recorded not in (None, current)
+                      or claim.get('thinking_account') not in (None, native.thinking_account(session.history_profile))):
                     why = 'organization'
                 else:
                     return BranchPoint(key, directory, claim['native_id'], None, request, None,
@@ -632,7 +633,9 @@ class ChannelStore:
             if checkpoint.get('fixed_configuration') != session.fixed_signature:
                 why = 'configuration'
                 continue
-            if not isinstance(recorded, str) or recorded != current:
+            account = checkpoint.get('thinking_account')
+            if (not isinstance(recorded, str) or recorded != current
+                    or account is not None and account != native.thinking_account(session.history_profile)):
                 # Its thinking is signed for an account this relay no longer has, or cannot name.
                 why = 'organization'
                 continue
@@ -695,6 +698,9 @@ class ChannelStore:
         # Model, system text and tools of the turn, for a branch that starts while it runs.
         if isinstance(getattr(session, 'fixed_signature', None), str):
             claim['fixed_configuration'] = session.fixed_signature
+            account = native.thinking_account(getattr(session, 'history_profile', None))
+            if account:
+                claim['thinking_account'] = account
         # What this turn answers each tool call with. Digests only; see Snapshot.taken_results.
         final = next((m for m in reversed(getattr(session, 'history', None) or ())
                       if m.get('role') != 'system'), None)
@@ -765,7 +771,8 @@ class ChannelStore:
                     'configuration', 'fixed_configuration', 'request_sha256', 'history_length',
                     'history_sha256', 'history_pending_sha256'}
         if (state['status'] == 'awaiting_tools' and session.pending_ids
-                and required <= state.keys() <= required | {'history_controls_sha256', 'structured_output'}
+                and required <= state.keys() <= required | {
+                    'history_controls_sha256', 'structured_output', 'issued_thinking', 'thinking_account'}
                 and state['native_id'] == session.native_id
                 and receipt.get('session_id') == session.native_id):
             claim['completed_checkpoint'] = state
