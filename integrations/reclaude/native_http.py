@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from adapter import Limits, Rejection, RelayHandler, RelayServer, load_relay_key, request_trace, validate_body
 from native_bridge_session import (ContractError, NativeProviderError, NativeRateLimit, PromptTooLong, RequestRejected,
                                    Session, Turn)
-from native_bridge_session import ProviderRefusal, ProviderUnauthorized
+from native_bridge_session import ProviderRefusal, ProviderUnauthorized, _account_ids
 from native_closed_sessions import CODE as SESSION_CLOSED, ClosedSessions
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
@@ -42,6 +42,14 @@ from native_web_search import Searches, SearchSession, server_tool
 
 # Refusals that start nothing and clear once another turn on this relay ends.
 ADMISSION_WAIT_CODES = frozenset({"session_busy", "native_session_capacity", "native_memory_pressure"})
+
+
+def reply_signature(body, account):
+    """Keep the dispatch ledger unchanged. Only the response transport may differ."""
+    payload = {k: v for k, v in body.items() if k != "stream"}
+    return hashlib.sha256(json.dumps(
+        ["native-reply-v2", account, payload], sort_keys=True, separators=(",", ":")
+    ).encode()).hexdigest()
 
 
 class NativeServer(RelayServer):
@@ -140,6 +148,7 @@ class NativeServer(RelayServer):
         self.tenant = hashlib.sha256(key.encode()).hexdigest()
         self.require_principal = require_principal
         self.proof = proof
+        self.profile = profile
         self.allow_prewarm = allow_prewarm
         self.stop_reaper = threading.Event()
         self.max_requests = max_requests
@@ -187,6 +196,14 @@ class NativeServer(RelayServer):
     def reap(self):
         while not self.stop_reaper.wait(30):
             self.maintain_pool()
+
+    def reply_account(self):
+        # Profile-less API workers use their authenticated principal and root.
+        binding = getattr(self.relay, "binding", None)
+        if self.profile is None:
+            return () if binding is None else None
+        org, account = _account_ids(self.profile)
+        return (binding, org, account) if account else None
 
     def maintain_pool(self):
         self.replies.sweep()
@@ -262,8 +279,12 @@ def incompatible_history(messages):
         for block in blocks:
             if not isinstance(block, dict):
                 continue
-            if ((block.get('type') == 'reasoning' and isinstance(block.get('encrypted_content'), str))
-                    or (block.get('type') == 'function_call' and isinstance(block.get('call_id'), str))):
+            kind = block.get('type')
+            if (kind == 'reasoning'
+                    or (kind in ('function_call', 'custom_tool_call') and isinstance(block.get('call_id'), str))
+                    or isinstance(block.get('functionCall'), dict)
+                    or isinstance(block.get('thoughtSignature'), str)
+                    or block.get('thought') is True):
                 return True
     return False
 
@@ -556,14 +577,16 @@ class NativeHandler(RelayHandler):
             tenant = hashlib.sha256((tenant + ':' + principals[0]).encode()).hexdigest()
         return tenant
 
-    def send_json(self, status, body):
-        if not getattr(self, "request_body_read", False):
+    def send_json(self, status, body, headers=()):
+        if not getattr(self, "request_body_read", False) and not headers:
             return super().send_json(status, body)
         # Close-delimited JSON makes EOF follow accounting and lease release.
         self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Connection", "close")
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
         self.wfile.flush()
@@ -684,23 +707,36 @@ class NativeHandler(RelayHandler):
             long_prompts.remember(*key, exc.words)
         return long_prompts.get(*key)
 
-    def serve_replay(self, body, record, code, started):
-        """Answer an identical repeat from the completed turn. Never dispatches."""
+    def replay_allowed(self, scope, account):
+        server = self.server
         try:
-            scope, model = record["session_pool_key"], body["model"]
-            request = signature(history_shape(body["messages"]))
-        except (KeyError, TypeError, ContractError):
+            return (account is not None and not server.latched
+                    and not server.management_pause.exists()
+                    and not server.maintenance_error
+                    and server.refusals.admit() is not None
+                    and not server.relay.failed_health_checks() and server.proof()
+                    and server.closed.get(scope) is None
+                    and account == server.reply_account())
+        except Exception:
+            # Authorization could not be established. Preserve the original refusal.
+            return False
+
+    def serve_replay(self, body, record, code, started, account, request):
+        """Answer an identical repeat from the completed turn. Never dispatches."""
+        scope, model = record["session_pool_key"], body["model"]
+        if request is None or not self.replay_allowed(scope, account):
             return False
         replies = self.server.replies
-        reply = replies.load(scope, request, model)
+        reply = replies.load(scope, request, model, config=request)
         if reply is None and code == "native_request_in_flight_no_replay":
             # A waiting repeat runs nothing, so it gives its execution slot back.
             self.server.inference.release()
             self.permit_released = True
             remaining = min(self.server.limits.request_seconds - 5, REPEAT_HEADER_BUDGET) - (
                 time.monotonic() - started)
-            reply = replies.join(scope, request, model, remaining)
-        if reply is None:
+            reply = replies.join(scope, request, model, remaining, config=request)
+        # A wait can outlive the account, its proof or the caller's session.
+        if reply is None or not self.replay_allowed(scope, account):
             return False
         record.update(replayed=True, replay_of=code, usage=dict(ZERO_USAGE),
                       message_id=reply["message"].get("id"))
@@ -782,7 +818,7 @@ class NativeHandler(RelayHandler):
         lease = None
         body = None
         reply_key = None
-        request_signature = None
+        account = request_signature = None
         sent_events = []
         self.permit_released = False
         launch_epoch = None
@@ -825,8 +861,12 @@ class NativeHandler(RelayHandler):
                 message = 'foreign_turn: incompatible assistant history. Start a new conversation (/clear in Claude Code).'
                 if record.get('gateway_request_id'):
                     message += ' (request_id: ' + record['gateway_request_id'] + ')'
-                return self.send_json(400, {'type': 'error', 'error': {
-                    'type': 'foreign_turn', 'code': 'foreign_turn', 'message': message}})
+                return self.send_json(
+                    400,
+                    {'type': 'error', 'error': {
+                        'type': 'foreign_turn', 'code': 'foreign_turn', 'message': message}},
+                    headers=(('x-should-retry', 'false'),),
+                )
             if self.keep_body:
                 self.stored_body = self.server.bodies.store(
                     record["session_pool_key"], raw, record["request_sha256"])
@@ -837,6 +877,7 @@ class NativeHandler(RelayHandler):
                 # Asked before readiness: an unready seat answers 503, and a pool
                 # takes a 503 as leave to run the conversation on another account.
                 raise SessionClosed(closed)
+            original_body = body
             offered = with_inline_tools(body)
             if offered is not body:
                 # Tools the caller offers or withdraws inside the conversation.
@@ -848,6 +889,12 @@ class NativeHandler(RelayHandler):
             if failed or not self.server.proof():
                 record["readiness_failures"] = failed or ["official_proof_unavailable"]
                 raise Rejection(503, "native_not_ready")
+            account = self.server.reply_account()
+            if account is None:
+                record["readiness_failures"] = ["native_identity_not_ready"]
+                raise Rejection(503, "native_not_ready")
+            if not prewarm:
+                request_signature = reply_signature(original_body, account)
             hold_token = self.server.refusals.admit()
             if hold_token is None:
                 # The provider has just refused a turn here outright. A turn sent
@@ -861,6 +908,8 @@ class NativeHandler(RelayHandler):
                 # provider would refuse this turn after a dispatch; saying so now
                 # dispatches nothing, keeps the conversation's channel untouched, and
                 # lets a pool continue the same request on another account.
+                if self.serve_replay(body, record, "native_rate_limit", started, account, request_signature):
+                    return
                 record["quota_admission"] = closed[0]
                 raise QuotaClosed(body["model"], *closed)
             launch_epoch, launch_wait = self.server.launches.admit()
@@ -869,7 +918,7 @@ class NativeHandler(RelayHandler):
                 # turn this relay already finished can still be answered again.
                 record["launch_backoff_seconds"] = launch_wait
                 if not prewarm and self.serve_replay(
-                        body, record, "request_already_consumed", started):
+                        body, record, "request_already_consumed", started, account, request_signature):
                     return
                 # The pause is about starting CLIs. A conversation whose own CLI
                 # is already running starts nothing, so it is still served. Its
@@ -895,6 +944,10 @@ class NativeHandler(RelayHandler):
                     and not record["native_cli_reused"] and self.server.launches.snapshot()["failures"]):
                 # A launch failed while this caller waited; its pause covers this launch too.
                 raise Rejection(503, LAUNCH_REFUSED)
+            if account != self.server.reply_account():
+                raise Rejection(503, "native_identity_not_ready")
+            if account and getattr(session, "history_profile", None) is not None:
+                session.admitted_issuer = account[1:]
             if prewarm:
                 result = session.prepare_request(body)
                 if not result["reused"]:
@@ -915,7 +968,6 @@ class NativeHandler(RelayHandler):
                 ):
                     raise Rejection(429, "canary_budget_consumed")
                 self.server.accepted += 1
-            request_signature = signature(history_shape(body["messages"]))
             reply_key = self.server.replies.begin(record["session_pool_key"], request_signature)
             iterator = session.request(body)
             first = next(iterator)
@@ -987,9 +1039,10 @@ class NativeHandler(RelayHandler):
                             record["thinking_dropped"] = dropped
                 if event["type"] == "message_stop":
                     record["complete"] = True
-            if record["complete"]:
+            if record["complete"] and account == self.server.reply_account():
                 self.server.replies.store(record["session_pool_key"], request_signature,
-                                          body["model"], observation.message, sent_events)
+                                          body["model"], observation.message, sent_events,
+                                          config=request_signature)
             if not body.get("stream") and not disconnected:
                 try:
                     encoded = json.dumps(observation.message).encode()
@@ -1030,7 +1083,8 @@ class NativeHandler(RelayHandler):
                 self.server.launches.failed(launch_epoch)
                 launch_settled = True
             if (code in REPLAYABLE and not committed and not prewarm
-                    and self.serve_replay(body, record, code, started)):
+                    and request_signature is not None
+                    and self.serve_replay(body, record, code, started, account, request_signature)):
                 return
             error_details = (dict(exc.details)
                              if isinstance(exc, (NativeRateLimit, NativeProviderError, QuotaClosed,
@@ -1196,6 +1250,8 @@ class NativeHandler(RelayHandler):
             finally:
                 try:
                     if lease:
+                        if session is not None and getattr(session, "admitted_issuer", None):
+                            session.admitted_issuer = None
                         lease.__exit__(None, None, None)
                 finally:
                     self.server.replies.finish(reply_key)

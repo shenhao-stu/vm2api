@@ -111,6 +111,20 @@ class NativeHealthTests(unittest.TestCase):
             self.write_state()
             self.assertNotIn("native_account_needs_review", self.health.failed_health_checks())
 
+    def test_rfc3339_z_microsecond_and_offset_daemon_log_timestamps_parse_accurately(self):
+        for ts, event, expected in (
+            ("2026-10-30T22:41:21.123Z", "account-review-required", "native_account_needs_review"),
+            ("2026-10-30T22:41:21.123456Z", "account-banned", "native_account_unavailable"),
+            ("2026-10-30T22:41:21.123456+00:00", "account-review-required", "native_account_needs_review"),
+        ):
+            self.log.write_text(f"{ts} reclaude event: {event}\n")
+            self.assertIn(expected, self.health.failed_health_checks())
+            self.assertTrue(self.health.dispatch_blocked())
+        self.log.write_text(
+            '2026-10-30T22:41:21.123456Z reclaude intercept sync: unexpected status 401: {"error":{"code":"device_revoked"}}\n'
+        )
+        self.assertTrue(self.health.authorization_revoked())
+
 
 if __name__ == "__main__":
     unittest.main()

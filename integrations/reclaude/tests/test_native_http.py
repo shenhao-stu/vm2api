@@ -402,7 +402,12 @@ class NativeHTTPTests(unittest.TestCase):
         for answer in [
             {'content': 'x', 'tool_calls': [{'type': 'function', 'function': {'name': 'PRIVATE'}}]},
             {'content': [{'type': 'reasoning', 'encrypted_content': 'PRIVATE'}]},
+            {'content': [{'type': 'reasoning', 'summary': [{'type': 'summary_text', 'text': 'PRIVATE'}]}]},
             {'content': [{'type': 'function_call', 'call_id': 'PRIVATE'}]},
+            {'content': [{'type': 'custom_tool_call', 'call_id': 'PRIVATE'}]},
+            {'content': [{'functionCall': {'name': 'PRIVATE', 'args': {}}}]},
+            {'content': [{'type': 'text', 'text': 'x', 'thoughtSignature': 'PRIVATE'}]},
+            {'content': [{'thought': True, 'text': 'PRIVATE'}]},
             {'content': 'reply', 'reasoning_content': 'PRIVATE'},
         ]:
             msgs = [{'role': 'user', 'content': 'begin'}, {'role': 'assistant', **answer},

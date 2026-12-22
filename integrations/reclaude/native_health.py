@@ -101,18 +101,19 @@ class NativeHealth:
         events = {" reclaude event: account-review-required": "native_account_needs_review",
                   " reclaude event: account-banned": "native_account_unavailable"}
         for line in reversed(lines):
-            msg = line[23:]
-            intercept = "reclaude intercept sync:" in line
+            ts_raw, sep, rest = line.partition(" reclaude ")
+            if not sep:
+                continue
+            msg = " reclaude " + rest
+            intercept = "reclaude intercept sync:" in msg
             if not intercept and (boundary or account or
                                   (msg not in events and not msg.startswith(" reclaude account sync: "))):
                 continue
             try:
-                at = (
-                    datetime.fromisoformat(line[:23])
-                    .replace(tzinfo=timezone.utc)
-                    .timestamp()
-                    * 1000
-                )
+                parsed = datetime.fromisoformat(ts_raw.strip())
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                at = parsed.timestamp() * 1000
             except ValueError:
                 continue
             if at < started:
