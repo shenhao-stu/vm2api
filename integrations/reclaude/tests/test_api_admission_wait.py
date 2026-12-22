@@ -76,7 +76,7 @@ class AdmissionWaitTests(unittest.TestCase):
             calls = []
 
             @contextmanager
-            def reject(*args):
+            def reject(*args, **options):
                 calls.append(1)
                 raise ContractError(code)
                 yield

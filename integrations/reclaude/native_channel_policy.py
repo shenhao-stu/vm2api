@@ -18,6 +18,13 @@ from native_tool_handoff import ToolHandoff, accompanying_words, given_results, 
 # otherwise have each attempt judged by the provider.
 REFUSALS_HELD = 3
 
+# What Claude Code asks on its own once an answer has ended: a guess at the user's next
+# message, and a recap for a user coming back. It sends the whole conversation with one
+# of these behind it, and never shows the exchange to the model again.
+BACKGROUND_PROMPTS = ('[SUGGESTION MODE:', 'The user stepped away and is coming back.')
+# The decision that gives such a question a channel of its own.
+BACKGROUND = 'background_prompt'
+
 # The most CLIs one relay may keep. Each is a process of a quarter of a gigabyte:
 # what a relay is given is set where it is started, against the memory it has.
 POOL_CAPACITY_MAX = 64
@@ -92,6 +99,9 @@ class Snapshot:
     streaming_tools: frozenset[str] = frozenset()
     # None when any busy lease lacks evidence of its incoming tool results.
     inflight_result_ids: frozenset[str] | None = None
+    # Busy channels answering a client's own question on the side (see background_prompt).
+    # The conversation never continues from one, so its next turn does not wait for it.
+    background: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -104,6 +114,8 @@ class Decision:
     sibling: PaidSibling | None = None
     tool_handoff: ToolHandoff | None = None
     admission_reason: str | None = None
+    # The conversation's own channel, for a question answered beside it.
+    beside: str | None = None
 
 
 def logical_key(tenant, session_id):
@@ -156,6 +168,8 @@ def consistent_snapshot(snapshot, native):
             or not snapshot.branchable_tools <= snapshot.issued_tool_ids
             or type(snapshot.streaming_tools) is not frozenset
             or any(not isinstance(t, str) or not t for t in snapshot.streaming_tools)
+            or type(snapshot.background) is not frozenset
+            or not snapshot.background <= {c.key for c in snapshot.channels if c.busy}
             or type(snapshot.unbilled_retries) is not frozenset
             or any(not digest(request) or type(identity) is not Identity
                    or identity.logical_key != snapshot.logical_key
@@ -198,6 +212,20 @@ def consistent_snapshot(snapshot, native):
                 or (channel.status == "idle" and channel.pending_ids)):
             return False
     return True
+
+
+def background_prompt(messages):
+    """Whether this request is a question Claude Code asks on the side, not the user's turn.
+
+    Told by the client's own fixed wording. A user who types the same words gets
+    the same answer from the same history; only the channel it runs in differs.
+    """
+    last = next((m for m in reversed(messages) if m['role'] != 'system'), None)
+    if last is None or last['role'] != 'user' or not isinstance(last['content'], list):
+        return False
+    if any(b.get('type') != 'text' for b in last['content']):
+        return False
+    return bool(last['content']) and last['content'][-1]['text'].startswith(BACKGROUND_PROMPTS)
 
 
 def consumed_text_extension(channels, identity, messages, final_user, signature):
@@ -265,8 +293,11 @@ def independent_tool_retry(snapshot, concurrent, identity, request, results):
 
 
 def select_channel(tenant, body, snapshot, *, native, session_identity,
-                   allow_history_import=False, check_capacity=True):
+                   allow_history_import=False, check_capacity=True, aside=True):
     """Choose an existing directory, a new directory, or a rejection.
+
+    `aside` lets a client's background question have a channel of its own. The
+    caller withdraws it when no CLI can be started for one.
 
     Native validators remain authoritative and may raise ContractError. A create
     decision is NOT permission to replay: the normal factory/import/once path must
@@ -325,7 +356,8 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
             if not (allow_history_import and trimmed == request_sha
                     and independent_tool_retry(snapshot, concurrent, identity, request_sha, results)):
                 return reject('session_busy')
-        elif not owned and any(c.identity == identity for c in concurrent):
+        elif not owned and any(c.identity == identity for c in concurrent
+                               if c.key not in snapshot.background):
             return reject('session_busy')
     # A positive claim is decisive even when its terminal is unknown. A 5xx
     # here would invite another account to execute the very same request.
@@ -476,6 +508,21 @@ def select_channel(tenant, body, snapshot, *, native, session_identity,
         if (check_capacity and (selected is None or not selected.resident)
                 and snapshot.resident_total >= snapshot.capacity):
             return reject('native_session_capacity')
+        if (selected and aside and allow_history_import and selected.status == 'idle'
+                and not (check_capacity and snapshot.resident_total >= snapshot.capacity)
+                and [m for m in messages[compatible[0][0]:] if m['role'] != 'system'] == [final_user]
+                and background_prompt(messages)):
+            # Answered in the conversation's own channel, the exchange becomes part of a
+            # history the caller never sends: the user's next message matched nothing and
+            # the whole conversation was rebuilt (see ChannelStore.branch_point). Beside
+            # it, the question starts from the same cached prefix and leaves the channel,
+            # its running CLI included, as the user left it.
+            key = native.signature(['native-background-prompt-v1', scope, request_sha])
+            target = next((c for c in snapshot.channels if c.key == key), None)
+            if target is None or (target.status == 'prepared' and target.identity == identity
+                                  and not target.busy):
+                return Decision('reuse' if target else 'create', BACKGROUND, scope, request_sha, key,
+                                beside=selected.key)
         if selected:
             return Decision('reuse', 'verified_existing_channel', scope, request_sha, selected.key)
         key = scope if not channels and not retired and not concurrent else native.signature([

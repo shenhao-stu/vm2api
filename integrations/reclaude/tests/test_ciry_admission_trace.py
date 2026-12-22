@@ -55,7 +55,7 @@ class AdmissionTrace(unittest.TestCase):
                                    admission_reason='tool_result_without_pending_owner')
 
         @contextmanager
-        def blocked(*_):
+        def blocked(*_, **options):
             check_admission(decision)
             yield
 

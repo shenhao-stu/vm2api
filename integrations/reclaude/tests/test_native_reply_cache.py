@@ -339,10 +339,10 @@ class ReplyCacheHTTP(unittest.TestCase):
             time.sleep(.01)
         genuine = self.server.pool.lease
 
-        def lease(tenant, body):
+        def lease(tenant, body, **options):
             if self.created[0].started.is_set() and not self.release.is_set():
                 raise ContractError("native_request_in_flight_no_replay")
-            return genuine(tenant, body)
+            return genuine(tenant, body, **options)
 
         self.server.pool.lease = lease
         return worker, original

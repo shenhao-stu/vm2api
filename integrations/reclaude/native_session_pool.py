@@ -11,7 +11,7 @@ import time
 import uuid
 
 from native_bridge_session import ContractError, initial_request, native_options
-from native_channel_policy import POOL_CAPACITY_MAX
+from native_channel_policy import BACKGROUND, POOL_CAPACITY_MAX
 
 
 def check_admission(decision):
@@ -194,10 +194,10 @@ class SessionPool:
             reclaimed += 1
         return reclaimed
 
-    def reserve_idle(self, exclude=None):
+    def reserve_idle(self, exclude=()):
         """Called under the pool lock; closing entries remain capacity-reserved."""
         candidates = [(e.touched, k) for k, e in self.entries.items()
-                      if k != exclude and self.recover and idle(e)]
+                      if k not in exclude and self.recover and idle(e)]
         if not candidates:
             return None
         key = min(candidates)[1]
@@ -261,7 +261,8 @@ class SessionPool:
                         decision = select_channel(
                             tenant, body, snapshot, native=native,
                             session_identity=session_identity,
-                            allow_history_import=self.allow_history_import, check_capacity=False)
+                            allow_history_import=self.allow_history_import, check_capacity=False,
+                            aside=False)
                         if decision.action == 'reject':
                             return False
                         key = decision.channel_key
@@ -274,7 +275,8 @@ class SessionPool:
             return False
 
     @contextmanager
-    def lease(self, tenant, body):
+    def lease(self, tenant, body, aside=True):
+        """Hold the conversation's CLI for one turn. `aside` is that of select_channel()."""
         native_options(body)
         key = session_key(tenant, body)
         logical = key
@@ -294,7 +296,8 @@ class SessionPool:
                         decision = select_channel(
                             tenant, body, snapshot, native=native,
                             session_identity=session_identity,
-                            allow_history_import=self.allow_history_import, check_capacity=False)
+                            allow_history_import=self.allow_history_import, check_capacity=False,
+                            aside=aside)
                         check_admission(decision)
                         key = decision.channel_key
                 entry = self.entries.get(key)
@@ -312,8 +315,21 @@ class SessionPool:
                 pressure = self.under_pressure()
                 full = entry is None and len(self.entries) >= self.capacity
                 scarce = entry is None and not full and self.host_low()
+                if (decision and decision.code == BACKGROUND
+                        and (pressure or scarce or not self.channel_store.can_branch(logical, body))):
+                    # Not worth memory the host lacks, nor an import of its own: the
+                    # question runs in the conversation's channel, as it always did.
+                    aside, key = False, logical
+                    continue
                 if pressure or full or scarce:
-                    retiring = self.reserve_idle(exclude=key)
+                    # A full pool gives a question on the side its longest-idle CLI, as it gave
+                    # one to the rebuilt channel of the user's next message; never the
+                    # conversation's own. The CLI is stopped again with the answer.
+                    beside = decision.beside if decision else None
+                    retiring = self.reserve_idle(exclude=(key, beside))
+                    if retiring is None and beside:
+                        aside, key = False, logical
+                        continue
                     if retiring is None:
                         raise ContractError("native_memory_pressure" if pressure or scarce
                                             else "native_session_capacity")
@@ -341,6 +357,8 @@ class SessionPool:
                     entry.result_ids = leased_result_ids(body) if decision else None
                     entry.busy = True
                     entry.request = decision.request_sha256 if decision else None
+                    if decision and decision.code == BACKGROUND:
+                        entry.session.background = True
             if retiring is None:
                 break
             self.retire(*retiring)
@@ -352,7 +370,10 @@ class SessionPool:
                 entry.touched = self.clock()
                 entry.request = None
                 entry.result_ids = None
-                if getattr(entry.session, "suspended", False):
+                # Nothing continues from a question on the side, unless its answer calls tools.
+                aside_done = (getattr(entry.session, "background", False) is True
+                              and not entry.session.pending_ids)
+                if aside_done or getattr(entry.session, "suspended", False):
                     retiring = key, entry
                 else:
                     entry.busy = False

@@ -49,6 +49,8 @@ class BranchPoint:
     issued_thinking: frozenset = frozenset()
     # In memory only, from the exact paid prefix validated by _issued_turn.
     prefix_replies: tuple = ()
+    # The conversation as it stood with this answer, as its checkpoint recorded it.
+    history_sha256: str | None = None
 
 
 def quiet_seconds(directory, now):
@@ -489,6 +491,8 @@ class ChannelStore:
                         abandoned_requests=frozenset(abandoned_requests & consumed),
                         abandoned_tool_ids=frozenset(abandoned_tools - live_tools),
                         inflight_requests=frozenset(inflight_requests),
+                        background=frozenset(c.key for c in channels
+                                             if c.busy and getattr(entries[c.key].session, 'background', False) is True),
                         inflight_result_ids=(frozenset(inflight_results) if inflight_results is not None else None),
                         unbilled_retries=frozenset(pair for pair in unbilled_retries if pair[0] not in consumed),
                         # A request that may run again (refused unbilled) has taken nothing.
@@ -506,13 +510,48 @@ class ChannelStore:
             return {'enabled': self.native_branches
                     and self.branch_counts['failures_in_a_row'] < BRANCH_FAILURES, **self.branch_counts}
 
+    def can_branch(self, logical, body):
+        """Whether a new channel for this request would start at the text answer it follows.
+
+        Asked before there is a session, so the account is not compared: after a
+        change of account the channel is imported, as the conversation's own is.
+        """
+        document = self.document(logical)
+        if (document is None or not self.branch_state()['enabled']
+                or (self.directory / (logical + '.no-branch')).exists()):
+            return False
+        messages = native.history_shape(body['messages'])
+        position = max((i for i, m in enumerate(messages) if m['role'] == 'assistant'), default=None)
+        if position is None:
+            return False
+        request = native.signature(messages[:position])
+        answered = native.signature(messages[:position + 1])
+        fixed = native.signature(native.fixed_configuration(body))
+        for key in document['channels']:
+            path = self.root / key / 'caller-grants' / (request + '.json')
+            if path.is_symlink() or not path.is_file():
+                continue
+            claim = read_json(path)
+            checkpoint = claim.get('completed_checkpoint')
+            if (claim.get('state') == 'complete' and isinstance(checkpoint, dict)
+                    and checkpoint.get('status') == 'idle'
+                    and checkpoint.get('history_sha256') == answered
+                    and checkpoint.get('fixed_configuration') == fixed):
+                return True
+        return False
+
     def branch_point(self, session, body):
         """The turn a new channel's history ends at, when this relay ran it and can start there.
 
-        The caller's history is everything a tool turn of this conversation was
+        The caller's history is everything a turn of this conversation was
         asked, then that turn's answer as the caller composed it (the whole
         answer, or the one call a subagent was forked at), then results for
-        calls of that answer. The turn must be paid and complete, on a channel
+        calls of that answer, or new words after an answer that called nothing.
+        The latter is a caller that edits its last message, or whose client asked
+        something on the side in between (see background_prompt): 58 of the 61
+        turns after such a question were rebuilt from the caller's history, 4.5M
+        tokens written to the cache (33871, 2026-12-21 to 12-22).
+        The turn must be paid and complete, on a channel
         of the same model, system text and tools, and produced by the account
         this relay still has; its transcript then holds the caller's history
         up to the answer exactly as the provider last saw it.
@@ -539,12 +578,14 @@ class ChannelStore:
             return None, 'no_answer'
         answered = {b['tool_use_id'] for m in messages[position + 1:] if m['role'] == 'user'
                     for b in m['content'] if b['type'] == 'tool_result'}
-        if not answered:
-            return None, 'no_results'
         request = native.signature(messages[:position])
         channels = document['channels']
         point, why = self._issued_turn(session, channels, request, answered)
-        if why == 'no_turn' and getattr(native, 'SUPPORTS_HANDOFF_PREFIX', False):
+        if point and not answered and point.history_sha256 == native.signature(messages[:position + 1]):
+            # The caller returned the answer exactly as it was issued. No witness
+            # of a text answer is kept; the digest of its history proves it.
+            point = replace(point, answer=messages[position])
+        if why == 'no_turn' and answered and getattr(native, 'SUPPORTS_HANDOFF_PREFIX', False):
             # A caller may correct the last historical system control when
             # returning tool results. Keep only an earlier, proven prefix.
             transfer = channels.get(session.directory.name, {}).get('tool_handoff')
@@ -614,6 +655,10 @@ class ChannelStore:
             current, issuer = native._account_ids(session.history_profile)
             if (claim.get('state') == 'claimed' and claim.get('request_sha256') == request
                     and receipt.get('id') == claim.get('grant_id') and isinstance(claim.get('native_id'), str)):
+                if not answered:
+                    # Nothing can follow an answer that calls nothing before it has ended.
+                    why = 'turn_unusable'
+                    continue
                 # The turn is running now: a subagent was started at one of its calls while
                 # the rest of the answer is still being written. The answer has no checkpoint
                 # yet; the session reads which answer issued the calls from the transcript.
@@ -635,6 +680,7 @@ class ChannelStore:
                     or receipt.get('id') != claim.get('grant_id')
                     or not isinstance(claim.get('pending_ids'), list)
                     or not answered <= set(claim['pending_ids'])
+                    or bool(answered) != bool(claim['pending_ids'])
                     or not isinstance(checkpoint, dict)
                     or checkpoint.get('request_sha256') != request
                     or checkpoint.get('native_id') != claim.get('native_id')
@@ -660,7 +706,7 @@ class ChannelStore:
             )
             return BranchPoint(key, directory, claim['native_id'], checkpoint['message_id'], request,
                                witness['assistant'] if witness else None, frozenset(answered),
-                               issued_thinking=prior), None
+                               issued_thinking=prior, history_sha256=checkpoint.get('history_sha256')), None
         return None, why
 
     def branch_started(self, session, point, lines, message_id=None):
@@ -784,15 +830,19 @@ class ChannelStore:
         claim.update(state='complete', terminal_usage=usage,
                      history_sha256=state['history_sha256'],
                      history_length=state['history_length'], pending_ids=sorted(session.pending_ids))
-        # Record only resume metadata from a paid tool turn. A later failed
+        # Record only resume metadata from a paid turn. A later turn or a failed
         # startup may overwrite continuation.json. Admission never consults
         # this historical copy or treats it as permission for a new dispatch.
         required = {'version', 'status', 'native_id', 'assistant_uuid', 'message_id',
                     'configuration', 'fixed_configuration', 'request_sha256', 'history_length',
-                    'history_sha256', 'history_pending_sha256'}
-        if (state['status'] == 'awaiting_tools' and session.pending_ids
-                and required <= state.keys() <= required | {
-                    'history_controls_sha256', 'structured_output', 'issued_thinking', 'thinking_account'}
+                    'history_sha256'}
+        optional = {'history_controls_sha256', 'issued_thinking', 'thinking_account'}
+        if session.pending_ids:
+            required.add('history_pending_sha256')
+            # A structured answer was delivered in other words than the transcript holds.
+            optional.add('structured_output')
+        if (state['status'] == ('awaiting_tools' if session.pending_ids else 'idle')
+                and required <= state.keys() <= required | optional
                 and state['native_id'] == session.native_id
                 and receipt.get('session_id') == session.native_id):
             claim['completed_checkpoint'] = state

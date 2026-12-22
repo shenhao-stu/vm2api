@@ -270,6 +270,19 @@ class BackoffHTTP(unittest.TestCase):
         self.assertEqual(self.code(self.request()), (503, LAUNCH_REFUSED))
         self.assertEqual((self.launches, len(self.created)), (launches, sessions))
 
+    def test_a_question_on_the_side_starts_no_cli_during_the_pause(self):
+        lease, asides = self.server.pool.lease, []
+
+        def noted(tenant, body, aside=True):
+            asides.append(aside)
+            return lease(tenant, body, aside=aside)
+
+        self.server.pool.lease = noted
+        next_turn = self.pause_with_one_running_conversation()
+        self.assertEqual(self.request(next_turn)[0], 200)
+        # The two conversations' first turns, then the turn served during the pause.
+        self.assertEqual(asides, [True, True, False])
+
     def test_a_conversation_whose_cli_has_exited_waits_like_the_others(self):
         next_turn = self.pause_with_one_running_conversation()
         self.created[0].exit_code = 1
