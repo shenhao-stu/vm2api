@@ -84,3 +84,19 @@ class TurnOwnership(BranchFixture):
         self.assertIn(t0, blocks)
         self.assertIn(t1, blocks)
         self.assertNotIn(foreign, blocks)
+
+    def test_branch_thinking_rejects_mutated_duplicated_or_reordered_tool_calls(self):
+        import native_bridge_session as bridge
+        t1 = {'type': 'thinking', 'thinking': 'turn-1', 'signature': 'sig-1'}
+        c1 = {'type': 'tool_use', 'id': 'a1', 'name': 'Read', 'input': {'path': 'a.py'}}
+        c2 = {'type': 'tool_use', 'id': 'a2', 'name': 'Read', 'input': {'path': 'b.py'}}
+        witness = {'role': 'assistant', 'content': [t1, c1, c2]}
+        # Genuine ordered subsets with identical tool inputs match.
+        self.assertTrue(bridge._branch_thinking_matches(witness, {'role': 'assistant', 'content': [t1, c1]}))
+        self.assertTrue(bridge._branch_thinking_matches(witness, {'role': 'assistant', 'content': [t1, c2]}))
+        # Mutated tool arguments, duplicated calls, reordered calls, or missing tools are rejected.
+        mutated = {'type': 'tool_use', 'id': 'a1', 'name': 'Read', 'input': {'path': 'tampered.py'}}
+        self.assertFalse(bridge._branch_thinking_matches(witness, {'role': 'assistant', 'content': [t1, mutated]}))
+        self.assertFalse(bridge._branch_thinking_matches(witness, {'role': 'assistant', 'content': [t1, c1, c1]}))
+        self.assertFalse(bridge._branch_thinking_matches(witness, {'role': 'assistant', 'content': [t1, c2, c1]}))
+        self.assertFalse(bridge._branch_thinking_matches(witness, {'role': 'assistant', 'content': [t1]}))

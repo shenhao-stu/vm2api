@@ -207,18 +207,45 @@ class ReplyCacheHTTP(unittest.TestCase):
         self.assertIn(b"request_already_consumed", raw)
         self.assertEqual(self.dispatches(), 1)
 
-    def test_completed_answer_is_replayed_even_after_quota_window_closes_or_refusal_hold(self):
+    def test_completed_answer_is_replayed_only_on_quota_close_never_on_review_proof_or_refusal_hold(self):
         status, first = self.request(self.body())
         self.assertEqual(status, 200)
+        # Account under review or banned must return 503, never a cached 200.
+        with patch.object(self.server.relay, "failed_health_checks", return_value=["native_account_needs_review"]):
+            self.assertEqual(self.request(self.body())[0], 503)
+        # Unavailable official proof must return 503, never a cached 200.
+        with patch.object(self.server, "proof", return_value=False):
+            self.assertEqual(self.request(self.body())[0], 503)
+        # Active refusal/401 hold must return 503, never a cached 200.
         self.server.refusals.refused()
+        self.assertEqual(self.request(self.body())[0], 503)
+        self.server.refusals.until = 0.0
+        # Healthy, proven, unheld seat with closed quota window replays exact-matching request only.
         with patch.object(self.server.usage, "closed_window", return_value=("five_hour", 3600, None)):
             status, again = self.request(self.body())
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(again)["content"], json.loads(first)["content"])
             self.assertEqual(json.loads(again)["usage"], ZERO_USAGE)
-            # A brand-new uncached request is still blocked by the hold / closed quota window.
-            fresh = self.body(messages=[{"role": "user", "content": "brand-new"}])
-            self.assertIn(self.request(fresh)[0], (429, 503))
+            # Brand-new messages or altered system/tools/max_tokens must NOT reuse the cached answer.
+            for altered in (
+                self.body(messages=[{"role": "user", "content": "brand-new"}]),
+                self.body(system="different system prompt"),
+                self.body(max_tokens=2048),
+                self.body(tools=[{"name": "Read", "description": "read", "input_schema": {"type": "object"}}]),
+            ):
+                self.assertEqual(self.request(altered)[0], 429)
+        self.assertEqual(self.dispatches(), 1)
+
+    def test_changed_system_tools_or_max_tokens_never_replays_prior_answer_under_replayable(self):
+        self.assertEqual(self.request(self.body())[0], 200)
+        for altered in (
+            self.body(system="different system prompt"),
+            self.body(max_tokens=2048),
+            self.body(tools=[{"name": "Read", "description": "read", "input_schema": {"type": "object"}}]),
+        ):
+            status, raw = self.request(altered)
+            self.assertEqual(status, 400)
+            self.assertIn(b"request_already_consumed", raw)
         self.assertEqual(self.dispatches(), 1)
 
     def in_flight(self, fail=False):

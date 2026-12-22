@@ -959,7 +959,9 @@ def _account_ids(profile):
     if profile is None:
         return None, None
     path = Path(profile) / ".claude.json"
-    for attempt in range(2):
+    cached = _ORGANIZATIONS.get("entry")
+    previously_seen = cached is not None and cached[0][0] == str(path)
+    for attempt in range(3):
         try:
             stat = path.stat()
             key = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
@@ -975,9 +977,12 @@ def _account_ids(profile):
             _ORGANIZATIONS["entry"] = (key, ids)
             return ids
         except FileNotFoundError:
+            if previously_seen and attempt == 0:
+                time.sleep(0.02)
+                continue
             return None, None
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            if attempt == 0:
+            if attempt < 2:
                 time.sleep(0.02)
                 continue
             return None, None
@@ -994,28 +999,39 @@ def thinking_account(profile):
 
 
 def _branch_thinking_matches(witness, reply):
-    """A subagent fork may carry a subset of the parent answer's tool calls, never foreign thinking."""
-    if not isinstance(witness, dict) or witness.get('role') != 'assistant':
+    """A subagent fork may carry an exact ordered subsequence of the parent answer's blocks."""
+    if (not isinstance(witness, dict) or not isinstance(reply, dict)
+            or witness.get('role') != 'assistant' or reply.get('role') != 'assistant'
+            or set(witness) != set(reply)):
         return False
     if witness == reply:
         return True
-    extract = lambda msg: [b for b in msg.get('content', ())
-                           if isinstance(b, dict) and b.get('type') in ('thinking', 'redacted_thinking')]
-    issued = extract(witness)
-    given = extract(reply)
-    if not given or given != issued:
+    issued_blocks = witness.get('content')
+    given_blocks = reply.get('content')
+    if not isinstance(issued_blocks, list) or not isinstance(given_blocks, list):
         return False
-    allowed_non_thinking = [b for b in witness.get('content', ())
-                            if isinstance(b, dict) and b.get('type') not in ('thinking', 'redacted_thinking')]
-    for block in reply.get('content', ()):
-        if not isinstance(block, dict) or block.get('type') in ('thinking', 'redacted_thinking'):
-            continue
-        if not any(block == candidate or (
-                block.get('type') == 'tool_use' and candidate.get('type') == 'tool_use'
-                and block.get('id') == candidate.get('id') and block.get('name') == candidate.get('name'))
-                for candidate in allowed_non_thinking):
+    if ({k: v for k, v in witness.items() if k != 'content'}
+            != {k: v for k, v in reply.items() if k != 'content'}):
+        return False
+    extract = lambda blocks: [b for b in blocks
+                              if isinstance(b, dict) and b.get('type') in ('thinking', 'redacted_thinking')]
+    issued_thinking = extract(issued_blocks)
+    given_thinking = extract(given_blocks)
+    if not given_thinking or given_thinking != issued_thinking:
+        return False
+    pos = 0
+    matched_tool = False
+    for block in given_blocks:
+        if not isinstance(block, dict):
             return False
-    return True
+        while pos < len(issued_blocks) and issued_blocks[pos] != block:
+            pos += 1
+        if pos >= len(issued_blocks):
+            return False
+        if block.get('type') == 'tool_use':
+            matched_tool = True
+        pos += 1
+    return matched_tool
 
 
 def visible_replies(messages):
@@ -1375,13 +1391,11 @@ class Session:
             pass
 
     def organization_changed(self):
-        """The account behind this relay was replaced since this conversation's last turn here."""
+        """The account behind this relay was replaced (or cannot be verified) since the last turn."""
         current, account = _account_ids(self.history_profile)
-        if current is None:
-            return False
         if self.thinking_account is not None:
-            return account is not None and self.thinking_account != account
-        return self.organization is not None and current != self.organization
+            return account is None or self.thinking_account != account
+        return self.organization is not None and (current is None or current != self.organization)
 
     def tools_replaced(self, body):
         """This request's tool list is not the one this conversation's turns were produced with.

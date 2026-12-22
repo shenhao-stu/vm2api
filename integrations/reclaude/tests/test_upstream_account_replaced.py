@@ -76,7 +76,26 @@ class Conversation(unittest.TestCase):
             self.assertFalse(session.organization_changed())
             self.assertIsNone(session.continuation_import(follow))
 
-    def test_transient_corrupt_or_missing_profile_does_not_false_trigger_account_change(self):
+    def test_transient_half_written_profile_recovers_on_retry_without_false_account_change(self):
+        _, follow = self.first_turn()
+        cfg = self.root / 'profile' / '.claude.json'
+        saved = cfg.read_bytes()
+        cfg.write_bytes(b'{half-written')
+        calls = {'n': 0}
+        real_sleep = bridge.time.sleep
+
+        def restore_on_retry(seconds):
+            calls['n'] += 1
+            cfg.write_bytes(saved)
+            real_sleep(0)
+
+        with patch.object(bridge.time, 'sleep', side_effect=restore_on_retry):
+            with self.pool.lease('tenant', follow) as session:
+                self.assertFalse(session.organization_changed())
+                self.assertIsNone(session.continuation_import(follow))
+        self.assertGreaterEqual(calls['n'], 1)
+
+    def test_permanently_missing_or_corrupt_profile_fails_closed_as_account_changed(self):
         _, follow = self.first_turn()
         cfg = self.root / 'profile' / '.claude.json'
         saved = cfg.read_bytes()
@@ -86,8 +105,7 @@ class Conversation(unittest.TestCase):
             else:
                 cfg.write_bytes(broken)
             with self.pool.lease('tenant', follow) as session:
-                self.assertFalse(session.organization_changed())
-                self.assertIsNone(session.continuation_import(follow))
+                self.assertTrue(session.organization_changed())
         cfg.write_bytes(saved)
 
     def test_a_replaced_account_continues_from_the_callers_history_without_old_thinking(self):

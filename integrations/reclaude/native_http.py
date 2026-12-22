@@ -245,6 +245,11 @@ def collect(observation, event):
         observation.event(event)
 
 
+def reply_config(body):
+    """Canonical digest of all request parameters other than messages, model, stream, and metadata."""
+    return signature({k: v for k, v in body.items() if k not in ("messages", "model", "stream", "metadata")})
+
+
 def incompatible_history(messages):
     """Only explicit foreign wire formats, never text, tool IDs or a missing local receipt."""
     for message in messages:
@@ -695,17 +700,18 @@ class NativeHandler(RelayHandler):
         try:
             scope, model = record["session_pool_key"], body["model"]
             request = signature(history_shape(body["messages"]))
+            config = reply_config(body)
         except (KeyError, TypeError, ContractError):
             return False
         replies = self.server.replies
-        reply = replies.load(scope, request, model)
+        reply = replies.load(scope, request, model, config=config)
         if reply is None and code == "native_request_in_flight_no_replay":
             # A waiting repeat runs nothing, so it gives its execution slot back.
             self.server.inference.release()
             self.permit_released = True
             remaining = min(self.server.limits.request_seconds - 5, REPEAT_HEADER_BUDGET) - (
                 time.monotonic() - started)
-            reply = replies.join(scope, request, model, remaining)
+            reply = replies.join(scope, request, model, remaining, config=config)
         if reply is None:
             return False
         record.update(replayed=True, replay_of=code, usage=dict(ZERO_USAGE),
@@ -999,7 +1005,8 @@ class NativeHandler(RelayHandler):
                     record["complete"] = True
             if record["complete"]:
                 self.server.replies.store(record["session_pool_key"], request_signature,
-                                          body["model"], observation.message, sent_events)
+                                          body["model"], observation.message, sent_events,
+                                          config=reply_config(body))
             if not body.get("stream") and not disconnected:
                 try:
                     encoded = json.dumps(observation.message).encode()
@@ -1039,8 +1046,7 @@ class NativeHandler(RelayHandler):
             if code == LAUNCH_REFUSED and launch_epoch is not None and not launch_settled:
                 self.server.launches.failed(launch_epoch)
                 launch_settled = True
-            if ((code in REPLAYABLE or (code in ("native_rate_limit", "native_not_ready")
-                                        and not self.server.latched))
+            if ((code in REPLAYABLE or (isinstance(exc, QuotaClosed) and not self.server.latched))
                     and not committed and not prewarm
                     and isinstance(body, dict)
                     and self.serve_replay(body, record, code, started)):

@@ -64,13 +64,15 @@ class ReplyCache:
             return None
         return self.root / scope / (request + ".json")
 
-    def store(self, scope, request, model, message, events):
+    def store(self, scope, request, model, message, events, *, config=None):
         """Keep one completed answer. Returns whether it was kept."""
         path = self.path(scope, request)
         if path is None or not isinstance(message, dict) or message.get("stop_reason") is None:
             return False
-        document = json.dumps({"at": self.clock(), "model": model,
-                               "message": message, "events": events})
+        payload = {"at": self.clock(), "model": model, "message": message, "events": events}
+        if config is not None:
+            payload["config"] = config
+        document = json.dumps(payload)
         if len(document) > self.max_bytes:
             return False
         try:
@@ -138,7 +140,7 @@ class ReplyCache:
             excess -= size
         return removed
 
-    def load(self, scope, request, model):
+    def load(self, scope, request, model, *, config=None):
         path = self.path(scope, request)
         if path is None:
             return None
@@ -147,6 +149,7 @@ class ReplyCache:
         except (OSError, ValueError):
             return None
         if (not isinstance(reply, dict) or reply.get("model") != model
+                or (config is not None and reply.get("config") != config)
                 or self.clock() - reply.get("at", 0) > self.ttl_seconds
                 or not isinstance(reply.get("message"), dict)
                 or not isinstance(reply.get("events"), list)):
@@ -170,7 +173,7 @@ class ReplyCache:
         if finished:
             finished.set()
 
-    def join(self, scope, request, model, seconds):
+    def join(self, scope, request, model, seconds, *, config=None):
         """Wait for the identical request already running; bounded and exclusive."""
         key = (scope, request)
         with self.lock:
@@ -183,4 +186,4 @@ class ReplyCache:
         finally:
             with self.lock:
                 self.waiting.discard(key)
-        return self.load(scope, request, model)
+        return self.load(scope, request, model, config=config)
