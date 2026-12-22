@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 from adapter import Limits
 from native_bridge_session import ContractError, RequestRejected, history_shape, signature
@@ -258,6 +259,32 @@ class ReplyCacheHTTP(unittest.TestCase):
         self.assertEqual(permits, [True, True, False])
         for _ in range(2):
             self.server.inference.release()
+
+    @patch("native_http.REPEAT_HEADER_BUDGET", .12)
+    def test_join_timeout_keeps_owner_running_and_answer_replayable(self):
+        worker, original = self.in_flight()
+        try:
+            started = time.monotonic()
+            status, raw = self.request(self.body(stream=True))
+            elapsed = time.monotonic() - started
+            self.assertEqual(status, 400)
+            self.assertIn(b"native_request_in_flight_no_replay", raw)
+            self.assertGreater(elapsed, .05)
+            self.assertLess(elapsed, 2)
+            self.assertTrue(worker.is_alive())
+            self.assertFalse(self.server.replies.waiting)
+            self.assertTrue(self.server.replies.running)
+        finally:
+            self.release.set()
+            worker.join(8)
+        self.assertEqual(original["result"][0], 200)
+        status, raw = self.request(self.body(stream=True))
+        self.assertEqual(status, 200)
+        events = self.events(raw)
+        self.assertEqual(events[0]["message"]["usage"], ZERO_USAGE)
+        self.assertEqual(events[-1]["type"], "message_stop")
+        self.assertEqual(self.dispatches(), 1)
+        self.assertFalse(self.server.replies.running)
 
     def test_repeat_of_a_running_request_that_fails_keeps_its_rejection(self):
         worker, original = self.in_flight(fail=True)

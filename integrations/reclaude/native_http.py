@@ -332,6 +332,12 @@ def dropped_thinking(message):
     return counts or None
 
 
+# Keep only an identical repeat below the API kernel's response-header timeout.
+# The owner retains its entire inference deadline. On expiry, keep the normal
+# no-replay rejection and leave the finished answer available in the cache.
+REPEAT_HEADER_BUDGET = 240.0
+
+
 def first_upstream_error(receipts):
     """Diagnostic only. Never decide retry, usage, billing or policy from it."""
     best = None
@@ -691,7 +697,8 @@ class NativeHandler(RelayHandler):
             # A waiting repeat runs nothing, so it gives its execution slot back.
             self.server.inference.release()
             self.permit_released = True
-            remaining = self.server.limits.request_seconds - (time.monotonic() - started) - 5
+            remaining = min(self.server.limits.request_seconds - 5, REPEAT_HEADER_BUDGET) - (
+                time.monotonic() - started)
             reply = replies.join(scope, request, model, remaining)
         if reply is None:
             return False
