@@ -959,33 +959,33 @@ def _account_ids(profile):
     if profile is None:
         return None, None
     path = Path(profile) / ".claude.json"
-    cached = _ORGANIZATIONS.get("entry")
-    previously_seen = cached is not None and cached[0][0] == str(path)
-    for attempt in range(3):
+    def stamp():
+        stat = path.stat()
+        return str(path), stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+    for attempt in range(2):
         try:
-            stat = path.stat()
-            key = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            key = stamp()
             cached = _ORGANIZATIONS.get("entry")
             if cached and cached[0] == key:
                 return cached[1]
             account = json.loads(path.read_bytes())["oauthAccount"]
             value, user = account["organizationUuid"], account.get("accountUuid")
-            if not isinstance(value, str) or not value:
-                return None, None
+            if not isinstance(value, str) or not value.strip() or stamp() != key:
+                raise ValueError()
             org = hashlib.sha256(value.lower().encode()).hexdigest()[:16]
-            ids = org, signature([org, user.lower() if isinstance(user, str) and user else None])
+            if not isinstance(user, str) or not user.strip():
+                if attempt:
+                    return org, None
+                raise ValueError()
+            ids = org, signature([org, user.lower()])
             _ORGANIZATIONS["entry"] = (key, ids)
             return ids
-        except FileNotFoundError:
-            if previously_seen and attempt == 0:
-                time.sleep(0.02)
-                continue
-            return None, None
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            if attempt < 2:
+            # An atomic replacement can briefly hide the file as well.
+            if not attempt:
                 time.sleep(0.02)
-                continue
-            return None, None
+    return None, None
 
 
 def account_organization(profile):
@@ -999,39 +999,30 @@ def thinking_account(profile):
 
 
 def _branch_thinking_matches(witness, reply):
-    """A subagent fork may carry an exact ordered subsequence of the parent answer's blocks."""
-    if (not isinstance(witness, dict) or not isinstance(reply, dict)
-            or witness.get('role') != 'assistant' or reply.get('role') != 'assistant'
-            or set(witness) != set(reply)):
-        return False
-    if witness == reply:
-        return True
-    issued_blocks = witness.get('content')
-    given_blocks = reply.get('content')
-    if not isinstance(issued_blocks, list) or not isinstance(given_blocks, list):
-        return False
-    if ({k: v for k, v in witness.items() if k != 'content'}
-            != {k: v for k, v in reply.items() if k != 'content'}):
-        return False
-    extract = lambda blocks: [b for b in blocks
-                              if isinstance(b, dict) and b.get('type') in ('thinking', 'redacted_thinking')]
-    issued_thinking = extract(issued_blocks)
-    given_thinking = extract(given_blocks)
-    if not given_thinking or given_thinking != issued_thinking:
-        return False
-    pos = 0
-    matched_tool = False
-    for block in given_blocks:
-        if not isinstance(block, dict):
+    """Only whole, unique tool calls may be omitted, in their original order."""
+    selected_ids = set()
+    for msg in (witness, reply):
+        if (not isinstance(msg, dict) or msg.get('role') != 'assistant'
+                or not isinstance(msg.get('content'), list)):
             return False
-        while pos < len(issued_blocks) and issued_blocks[pos] != block:
-            pos += 1
-        if pos >= len(issued_blocks):
-            return False
-        if block.get('type') == 'tool_use':
-            matched_tool = True
-        pos += 1
-    return matched_tool
+        ids = set()
+        for block in msg['content']:
+            if not isinstance(block, dict):
+                return False
+            if block.get('type') == 'tool_use':
+                key = block.get('id')
+                if (not isinstance(key, str) or not key or key in ids
+                        or not isinstance(block.get('input'), dict)
+                        or not isinstance(block.get('name'), str) or not block['name']):
+                    return False
+                ids.add(key)
+        if msg is reply:
+            selected_ids = ids
+    if not selected_ids:
+        return False
+    selected = [b for b in witness['content'] if b.get('type') != 'tool_use' or b['id'] in selected_ids]
+    # JSON equality distinguishes true from 1, unlike Python dict equality.
+    return signature({**witness, 'content': selected}) == signature(reply)
 
 
 def visible_replies(messages):
@@ -1124,6 +1115,7 @@ class Session:
         self.policy_wait_seconds = POLICY_WAIT_SECONDS
         # The organization that produced this conversation's turns here.
         self.organization = None
+        self.admitted_issuer = None
         self.thinking_account = None
         self.issued_thinking = set()
         # The transcript's turns were produced with another tool list than this request's.
@@ -1334,7 +1326,10 @@ class Session:
                 if replies and replies[-1] is shaped[-1] and has_thinking(replies[-1]):
                     self.issued_thinking.add(len(replies) - 1)
                 state['issued_thinking'] = sorted(self.issued_thinking)
-                self.thinking_account = thinking_account(self.history_profile)
+                # Completion may outlive a login. Attribute this turn to its
+                # verified issuer even if the profile has since been replaced.
+                self.thinking_account = (self.admitted_issuer[1] if self.admitted_issuer
+                                         else thinking_account(self.history_profile))
                 if self.thinking_account:
                     state['thinking_account'] = self.thinking_account
                 state.update(
@@ -1381,7 +1376,8 @@ class Session:
 
     def record_organization(self):
         """Kept beside the checkpoint, whose own fields are verified exactly."""
-        current = account_organization(self.history_profile)
+        current = (self.admitted_issuer[0] if self.admitted_issuer
+                   else account_organization(self.history_profile))
         if current is None or current == self.organization:
             return
         self.organization = current
@@ -1391,11 +1387,16 @@ class Session:
             pass
 
     def organization_changed(self):
-        """The account behind this relay was replaced (or cannot be verified) since the last turn."""
+        """The account behind this relay was replaced since this conversation's last turn here."""
         current, account = _account_ids(self.history_profile)
+        if self.thinking_account is None and self.organization is None:
+            return False
+        if account is None:
+            # Unknown is neither a verified continuation nor a confirmed replacement.
+            raise RequestRejected("native_identity_not_ready")
         if self.thinking_account is not None:
-            return account is None or self.thinking_account != account
-        return self.organization is not None and (current is None or current != self.organization)
+            return self.thinking_account != account
+        return current != self.organization or bool(self.issued_thinking)
 
     def tools_replaced(self, body):
         """This request's tool list is not the one this conversation's turns were produced with.
@@ -1447,6 +1448,7 @@ class Session:
         """Validate context completed elsewhere after our exact paid boundary."""
         if not self.history:
             return None
+        identity_changed = self.history_profile is not None and self.organization_changed()
         messages = body['messages']
         prefix = self.history_prefix(messages)
         tail = [m for m in messages[prefix:] if m['role'] != 'system']
@@ -1468,7 +1470,7 @@ class Session:
             return plan
         if len(tail) <= 1 and not self.structured_checkpoint and not normalized:
             last = self.history[-1]
-            if tail and self.history_profile is not None and self.organization_changed():
+            if tail and identity_changed:
                 # The native transcript holds thinking signed for the account this
                 # relay had before. Resuming it would send that thinking to an
                 # organization that cannot verify it; the caller's history can be
@@ -1604,8 +1606,10 @@ class Session:
         changed = self.stale_tools or self.organization_changed()
         previous = visible_replies(history_shape(self.history)) if self.issued_thinking else []
         allowed = set() if changed else self.issued_thinking
-        branched = (set() if changed or branch is None
-                    else set(getattr(branch[0], 'issued_thinking', ())))
+        trusted_branch = False
+        if branch is not None and not changed:
+            earlier = visible_replies(imported[:branch[1][2]])
+            trusted_branch = (tuple(signature(m) for m in earlier) == branch[0].prefix_replies)
         # A verified branch attests the pending reply and any earlier turns its
         # own channel issued under the same account; copies elsewhere have none.
         issued, positions = set(), set()
@@ -1616,13 +1620,16 @@ class Session:
             ordinal += 1
             if not has_thinking(reply):
                 continue
+            # Only the original channel can normalize its own pending inputs.
+            # Never extend that exception to a branch or a different answer.
             own = ordinal in allowed and ordinal < len(previous) and (
-                reply == previous[ordinal] or (
+                signature(reply) == signature(previous[ordinal]) or (
                     kept is not None and index == kept[2]
                     and boundary.pending_inputs_match(previous[ordinal], reply)))
-            in_branch = branch is not None and not changed and (
-                (index < branch[1][2] and ordinal in branched)
-                or (index == branch[1][2] and _branch_thinking_matches(branch[0].answer, reply))
+            in_branch = trusted_branch and (
+                (index < branch[1][2] and ordinal in branch[0].issued_thinking)
+                or (index == branch[1][2] and ordinal == len(branch[0].prefix_replies)
+                    and _branch_thinking_matches(branch[0].answer, reply))
             )
             if own or in_branch:
                 issued.add(ordinal)
@@ -1980,6 +1987,8 @@ class Session:
             return
         if self.dispatch_process.poll() is not None:
             raise ContractError("native_dispatch_proxy_stopped")
+        if getattr(self, 'admitted_issuer', None) and self.admitted_issuer != _account_ids(self.history_profile):
+            raise ContractError("native_identity_not_ready")
         blocked = getattr(self, 'dispatch_blocked', None)
         if blocked is not None and blocked():
             raise ContractError("native_account_not_ready_no_dispatch")

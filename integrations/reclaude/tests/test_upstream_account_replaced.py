@@ -29,7 +29,7 @@ import test_native_health as health_fixtures
 def write_profile(profile, organization):
     profile.mkdir(parents=True, exist_ok=True)
     (profile / '.claude.json').write_text(json.dumps(
-        {'oauthAccount': {'organizationUuid': organization, 'emailAddress': 'never-kept@example.invalid'},
+        {'oauthAccount': {'accountUuid': 'synthetic-user', 'organizationUuid': organization, 'emailAddress': 'never-kept@example.invalid'},
          'padding': str(uuid.uuid4())}))
 
 
@@ -95,18 +95,28 @@ class Conversation(unittest.TestCase):
                 self.assertIsNone(session.continuation_import(follow))
         self.assertGreaterEqual(calls['n'], 1)
 
-    def test_permanently_missing_or_corrupt_profile_fails_closed_as_account_changed(self):
-        _, follow = self.first_turn()
+    def test_unknown_account_keeps_checkpoint_until_identity_recovers(self):
+        directory, follow = self.first_turn()
+        checkpoint = directory / 'continuation.json'
+        before = checkpoint.read_bytes()
         cfg = self.root / 'profile' / '.claude.json'
         saved = cfg.read_bytes()
-        for broken in (b'{half-written', None):
+        for broken in (b'{half-written', b'{"oauthAccount":{"organizationUuid":"AAAA-1111"}}', None):
             if broken is None:
                 cfg.unlink()
             else:
                 cfg.write_bytes(broken)
             with self.pool.lease('tenant', follow) as session:
-                self.assertTrue(session.organization_changed())
+                with self.assertRaisesRegex(bridge.RequestRejected, "native_identity_not_ready"):
+                    session.continuation_import(follow)
+                self.assertEqual(checkpoint.read_bytes(), before)
         cfg.write_bytes(saved)
+        with self.pool.lease('tenant', follow) as session:
+            self.assertIsNone(session.continuation_import(follow))
+            cfg.unlink()
+            with patch.object(bridge.time, 'sleep', side_effect=lambda _: cfg.write_bytes(saved)) as retry:
+                self.assertFalse(session.organization_changed())
+                retry.assert_called_once()
 
     def test_a_replaced_account_continues_from_the_callers_history_without_old_thinking(self):
         _, follow = self.first_turn()

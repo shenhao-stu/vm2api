@@ -47,6 +47,8 @@ class BranchPoint:
     # Additional messages the caller supplies between this answer and its last one.
     rewrite_tail: int = 0
     issued_thinking: frozenset = frozenset()
+    # In memory only, from the exact paid prefix validated by _issued_turn.
+    prefix_replies: tuple = ()
 
 
 def quiet_seconds(directory, now):
@@ -549,7 +551,11 @@ class ChannelStore:
             if transfer:
                 point = self._before_control_edit(session, channels, transfer, messages, position, answered)
                 if point:
-                    return point, None
+                    position -= point.rewrite_tail
+                    why = None
+        if point:
+            replies = native.visible_replies(messages[:position])
+            point = replace(point, prefix_replies=tuple(native.signature(m) for m in replies))
         return point, why
 
     def _before_control_edit(self, session, channels, transfer, messages, position, answered):
@@ -605,7 +611,7 @@ class ChannelStore:
                 recorded = read_json(directory / 'organization.safe.json').get('organization')
             except native.ContractError:
                 recorded = None
-            current = native.account_organization(session.history_profile)
+            current, issuer = native._account_ids(session.history_profile)
             if (claim.get('state') == 'claimed' and claim.get('request_sha256') == request
                     and receipt.get('id') == claim.get('grant_id') and isinstance(claim.get('native_id'), str)):
                 # The turn is running now: a subagent was started at one of its calls while
@@ -614,7 +620,7 @@ class ChannelStore:
                 if claim.get('fixed_configuration') != session.fixed_signature:
                     why = 'configuration'
                 elif (not isinstance(current, str) or recorded not in (None, current)
-                      or claim.get('thinking_account') not in (None, native.thinking_account(session.history_profile))):
+                      or not issuer or claim.get('thinking_account') != issuer):
                     why = 'organization'
                 else:
                     prior = frozenset(
@@ -640,7 +646,7 @@ class ChannelStore:
                 continue
             account = checkpoint.get('thinking_account')
             if (not isinstance(recorded, str) or recorded != current
-                    or account is not None and account != native.thinking_account(session.history_profile)):
+                    or not issuer or account != issuer):
                 # Its thinking is signed for an account this relay no longer has, or cannot name.
                 why = 'organization'
                 continue
@@ -708,7 +714,8 @@ class ChannelStore:
         # Model, system text and tools of the turn, for a branch that starts while it runs.
         if isinstance(getattr(session, 'fixed_signature', None), str):
             claim['fixed_configuration'] = session.fixed_signature
-            account = native.thinking_account(getattr(session, 'history_profile', None))
+            admitted = getattr(session, 'admitted_issuer', None)
+            account = admitted[1] if admitted else native.thinking_account(getattr(session, 'history_profile', None))
             if account:
                 claim['thinking_account'] = account
             issued = getattr(session, 'issued_thinking', None)

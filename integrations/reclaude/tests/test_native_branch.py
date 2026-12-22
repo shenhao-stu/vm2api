@@ -261,7 +261,7 @@ class BranchFixture(unittest.TestCase):
     def account(self, organization):
         self.profile.mkdir(exist_ok=True)
         (self.profile / '.claude.json').write_text(json.dumps(
-            {'oauthAccount': {'organizationUuid': organization}}))
+            {'oauthAccount': {'accountUuid': 'synthetic-user', 'organizationUuid': organization}}))
 
     def transcribed(self, parent, history, answer):
         """Give a parent turn the transcript its CLI would have written."""

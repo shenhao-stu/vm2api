@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from adapter import Limits
 from native_bridge_session import ContractError, RequestRejected, history_shape, signature
-from native_http import NativeServer
+from native_http import NativeServer, reply_signature
 from native_reply_cache import ReplyCache, ZERO_USAGE
 
 try:
@@ -170,7 +170,7 @@ class ReplyCacheHTTP(unittest.TestCase):
         self.assertEqual(self.dispatches(), 3)
         # Same history recorded under another model: the session refuses it and nothing is replayed.
         scope = self.audit(1)[0]["session_pool_key"]
-        request = signature(history_shape(self.body()["messages"]))
+        request = reply_signature(self.body(), self.server.reply_account())
         self.assertIsNone(self.server.replies.load(scope, request, "claude-fable-5-1"))
         self.assertIsNotNone(self.server.replies.load(scope, request, "claude-sonnet-5-5"))
 
@@ -197,7 +197,7 @@ class ReplyCacheHTTP(unittest.TestCase):
         self.request(self.body())
         scope = self.audit(4)[3]["session_pool_key"]
         self.assertIsNone(self.server.replies.load(
-            scope, signature(history_shape(self.body()["messages"])), "claude-sonnet-5-5"))
+            scope, reply_signature(self.body(), self.server.reply_account()), "claude-sonnet-5-5"))
 
     def test_expired_answer_keeps_the_original_rejection(self):
         self.assertEqual(self.request(self.body())[0], 200)
@@ -247,6 +247,84 @@ class ReplyCacheHTTP(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertIn(b"request_already_consumed", raw)
         self.assertEqual(self.dispatches(), 1)
+
+    def test_proof_review_binding_and_login_failures_never_replay(self):
+        self.assertEqual(self.request(self.body())[0], 200)
+        with patch.object(self.server.replies, "load", side_effect=AssertionError):
+            for reason in ("native_account_needs_review", "native_account_unavailable",
+                           "native_binding_mismatch", "native_control_authorization_revoked"):
+                with patch.object(self.server.relay, "failed_health_checks", return_value=[reason]):
+                    self.assertEqual(self.request(self.body())[0], 503)
+            with patch.object(self.server, "proof", return_value=False):
+                self.assertEqual(self.request(self.body())[0], 503)
+            self.server.latch()
+            self.assertEqual(self.request(self.body())[0], 503)
+        self.assertEqual(self.dispatches(), 1)
+
+    def test_failure_in_an_admitted_turn_does_not_open_the_quota_replay_path(self):
+        from native_bridge_session import NativeRateLimit, ProviderUnauthorized
+        self.assertEqual(self.request(self.body())[0], 200)
+        with patch.object(self.server.pool, "lease", side_effect=NativeRateLimit("test")):
+            self.assertEqual(self.request(self.body())[0], 429)
+        with patch.object(self.server.pool, "lease", side_effect=ProviderUnauthorized()):
+            self.assertNotEqual(self.request(self.body())[0], 200)
+        self.assertEqual(self.request(self.body())[0], 503)
+        self.assertEqual(self.dispatches(), 1)
+
+    def test_only_transport_can_change_for_a_repeat(self):
+        tool = {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}
+        fields = (dict(system="another policy"), dict(tools=[tool]), dict(max_tokens=123),
+                  dict(tool_choice={"type": "none"}), dict(temperature=0.3))
+        self.assertEqual(self.request(self.body())[0], 200)
+        for change in fields:
+            with self.subTest(change=change):
+                self.assertEqual(self.request(self.body(**change))[0], 400)
+        with patch.object(self.server.usage, "closed_window", return_value=("five_hour", 3600, None)):
+            for change in fields:
+                self.assertNotEqual(self.request(self.body(**change))[0], 200)
+        self.assertEqual(self.dispatches(), 1)
+        other = {**tool, "name": "other"}
+        self.assertNotEqual(reply_signature(self.body(tools=[tool, other]), ()),
+                            reply_signature(self.body(tools=[other, tool]), ()))
+        self.assertNotEqual(reply_signature(self.body(), ()), signature(history_shape(self.body()["messages"])))
+
+    def test_missing_or_replaced_profile_cannot_claim_an_answer(self):
+        self.server.profile = self.root
+        profile = self.root / ".claude.json"
+        def bind(user):
+            profile.write_text(json.dumps({"oauthAccount": {"organizationUuid": "org", "accountUuid": user}}))
+        bind("first")
+        self.assertEqual(self.request(self.body())[0], 200)
+        with patch.object(self.server.usage, "closed_window", return_value=("five_hour", 3600, None)):
+            profile.unlink()
+            self.assertEqual(self.request(self.body())[0], 503)
+            bind(None)
+            self.assertEqual(self.request(self.body())[0], 503)
+            bind("second")
+            self.assertEqual(self.request(self.body())[0], 429)
+            bind("first")
+            self.assertEqual(self.request(self.body())[0], 200)
+        self.assertEqual(self.dispatches(), 1)
+
+    def test_recheck_authorization_after_wait_without_touching_the_owner(self):
+        worker, owner = self.in_flight()
+        join = self.server.replies.join
+        def revoke(*args, **kwargs):
+            self.release.set()
+            reply = join(*args, **kwargs)
+            self.assertIsNotNone(reply)
+            self.server.proof = lambda: False
+            return reply
+        with patch.object(self.server.replies, "join", side_effect=revoke) as waiting:
+            status, raw = self.request(self.body(stream=True))
+            waiting.assert_called_once()
+        worker.join(8)
+        self.assertEqual(owner["result"][0], 200)
+        self.assertEqual(status, 400)
+        self.assertIn(b"native_request_in_flight_no_replay", raw)
+        self.assertEqual(self.dispatches(), 1)
+        self.assertFalse(self.server.replies.waiting)
+        self.assertFalse(self.server.replies.running)
 
     def in_flight(self, fail=False):
         """Start one blocked original; identical repeats are refused as in flight by the channel."""

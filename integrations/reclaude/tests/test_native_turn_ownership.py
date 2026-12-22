@@ -10,7 +10,8 @@ from test_tool_call_branches import assistant, text, user
 class TurnOwnership(BranchFixture):
     def dispatch(self, body):
         with self.pool.lease('tenant-a', body) as session:
-            with patch.object(session, 'authorize_dispatch', session.authorize_dispatch):                history = self.bill_one_turn(session, body)
+            with patch.object(session, 'authorize_dispatch', session.authorize_dispatch):
+                history = self.bill_one_turn(session, body)
             lines = [json.loads(line) for line in self.transcript(session)]
             blocks = [b for line in lines if line['type'] == 'assistant'
                       for b in line['message']['content']]
@@ -61,6 +62,66 @@ class TurnOwnership(BranchFixture):
         more = {**self.body, 'messages': history + [user('end')]}
         _, _, imported = self.dispatch(more)
         self.assertEqual(imported, [text('issued')])
+
+    def test_change_after_dispatch_does_not_relabel_the_paid_turn(self):
+        import native_bridge_session as bridge
+        with self.pool.lease('tenant-a', self.body) as parent:
+            original = bridge._account_ids(self.profile)
+            parent.admitted_issuer = original
+            checkpoint = parent.checkpoint
+
+            def replace_then_complete(*args):
+                self.account('another-organization')
+                checkpoint(*args)
+
+            with patch.object(parent, 'checkpoint', side_effect=replace_then_complete):
+                self.dispatched(parent, self.body, [self.thinking, text('issued')])
+            self.assertEqual((parent.organization, parent.thinking_account), original)
+            self.assertTrue(parent.organization_changed())
+
+    def test_change_during_launch_prevents_a_grant(self):
+        import native_bridge_session as bridge
+        from unittest.mock import Mock
+        with self.pool.lease('tenant-a', self.body) as session:
+            session.admitted_issuer = bridge._account_ids(self.profile)
+            session.dispatch_process = Mock(poll=lambda: None)
+            self.account('other')
+            try:
+                with self.assertRaisesRegex(bridge.ContractError, 'native_identity_not_ready'):
+                    session.authorize_dispatch()
+                self.assertFalse((session.directory / 'dispatch/grant.json').exists())
+            finally:
+                session.dispatch_process = None
+
+    def test_branch_subset_is_ordered_unique_and_exact_including_argument_types(self):
+        from native_bridge_session import _branch_thinking_matches as matches
+        from test_tool_call_branches import call
+        a = {**call('a'), 'input': {'x': 1}}
+        b = call('b')
+        issued = assistant([self.thinking, a, b])
+        self.assertTrue(matches(issued, assistant([self.thinking, b])))
+        for altered in ([a, a], [b, a], [{**a, 'input': {'x': True}}], [{**a, 'name': 'other'}],
+                        [a, text('extra')], [call('outside')], []):
+            self.assertFalse(matches(issued, assistant([self.thinking, *altered])))
+        self.assertFalse(matches(issued, assistant([a, self.thinking])))
+        duplicate = assistant([self.thinking, a, a])
+        self.assertFalse(matches(duplicate, duplicate))
+
+    def test_branch_ordinals_alone_do_not_certify_replaced_or_compacted_answers(self):
+        from types import SimpleNamespace
+        from native_bridge_session import signature
+        from test_tool_call_branches import call
+        earlier = assistant([self.thinking, text('original')])
+        answer = assistant([self.thinking, call('a')])
+        point = SimpleNamespace(issued_thinking={0}, answer=answer, prefix_replies=(signature(earlier),))
+        with self.pool.lease('tenant-a', self.body) as session:
+            for prefix in ([assistant([self.thinking, text('changed')])], []):
+                messages = [*prefix, answer]
+                branch = point, ([], None, len(prefix))
+                imported, issued = session.import_thinking(messages, branch, None)
+                self.assertEqual(issued, set())
+                self.assertEqual(imported[-1]['content'], [call('a')])
+                self.assertTrue(all(self.thinking not in m['content'] for m in imported))
 
     def test_a_branch_preserves_pre_branch_own_thinking_across_subsequent_reimports(self):
         from test_tool_call_branches import call, result
