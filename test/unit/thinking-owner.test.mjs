@@ -49,20 +49,20 @@ test('a signature stays with the account that first returned it', () => {
   const blocks = out.body.messages[1].content
   assert.equal(blocks[0].type, 'thinking')
   assert.equal(blocks[0].signature, OWN)
-  assert.deepEqual(blocks[1], { type: 'text', text: 'foreign chain' })
+  assert.deepEqual(blocks[1], { type: 'text', text: 'answer' })
   assert.equal(
     blocks.some((block) => block.signature === UNKNOWN || block.data === UNKNOWN),
     false,
   )
-  assert.equal(blocks.at(-2).signature, SHORT)
+  assert.equal(blocks.length, 2)
   assert.equal(blocks.at(-1).text, 'answer')
   assert.deepEqual(
     { kept: out.kept, converted: out.converted, dropped: out.dropped, unknown: out.unknown },
-    { kept: 1, converted: 1, dropped: 2, unknown: 3 },
+    { kept: 1, converted: 0, dropped: 4, unknown: 4 },
   )
 })
 
-test('the same foreign signature converts to the same text on a later hop', () => {
+test('a foreign summary never turns into assistant text on later hops', () => {
   const owners = store()
   recordThinkingOwners(
     { content: [{ type: 'thinking', thinking: 'foreign chain', signature: FOREIGN }] },
@@ -71,28 +71,31 @@ test('the same foreign signature converts to the same text on a later hop', () =
   )
   const first = filterThinkingForAccount(history(), 'account-a', owners)
   const second = filterThinkingForAccount(history(), 'account-a', owners)
-  assert.deepEqual(first.body.messages[1].content[1], second.body.messages[1].content[1])
+  assert.deepEqual(first.body.messages[1].content, [history().messages[1].content.at(-1)])
+  assert.deepEqual(first.body, second.body)
   assert.equal(
     thinkingSignatureKey({ type: 'thinking', signature: FOREIGN }),
     thinkingSignatureKey({ type: 'thinking', signature: FOREIGN }),
   )
 })
 
-test('an unreachable database leaves the history untouched', () => {
+test('an unreachable database isolates thinking without changing the caller object', () => {
   const body = history()
   const closed = new DatabaseSync(':memory:')
   closed.close()
   const owners = new ThinkingOwnerStore({ db: closed })
   const out = filterThinkingForAccount(body, 'account-a', owners)
-  assert.equal(out.body, body)
-  assert.equal(out.kept, 4)
+  assert.notEqual(out.body, body)
+  assert.deepEqual(body, history())
+  assert.equal(out.kept, 0)
+  assert.equal(out.dropped, 5)
   assert.equal(out.converted, 0)
   assert.equal(recordThinkingOwners(body.messages[1], 'account-a', owners), 4)
 })
 
 const SERVED = 'sig-served-by-account-a-0123456789'
 
-test('a handler records the served signature and the next account replays it as text', async () => {
+test('a handler records the served signature and the next account sees only the visible answer', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-thinking-owner-'))
   const owners = new ThinkingOwnerStore({ db: new DatabaseSync(':memory:') })
   const seen = []
@@ -110,6 +113,7 @@ test('a handler records the served signature and the next account replays it as 
                 content: [
                   { type: 'thinking', thinking: 'served chain', signature: SERVED },
                   { type: 'thinking', thinking: '', signature: FOREIGN },
+                  { type: 'text', text: 'done' },
                 ],
               },
               { role: 'user', content: 'after' },
@@ -175,7 +179,7 @@ test('a handler records the served signature and the next account replays it as 
     await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
     await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
     const other = seen[1].messages.find((message) => message.role === 'assistant')
-    assert.deepEqual(other.content[0], { type: 'text', text: 'served chain' })
+    assert.deepEqual(other.content, [{ type: 'text', text: 'done' }])
     const own = seen[2].messages.find((message) => message.role === 'assistant')
     assert.equal(own.content[0].signature, SERVED)
   } finally {

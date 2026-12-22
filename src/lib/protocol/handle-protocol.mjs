@@ -173,6 +173,33 @@ import { exitGuardError, getProxyExitGuardPolicy } from '../vm/proxy-exit-guard.
 import { applyMinMaxTokens } from './min-max-tokens.mjs'
 import { detectWarmupIntercept, formatWarmupSse, warmupMockMessage } from './warmup-intercept.mjs'
 
+// Recognize explicit foreign wire formats anywhere in assistant history. Plain
+// text, compaction, unfamiliar tool IDs and missing local receipts are not evidence.
+export function incompatibleAssistantHistory(messages) {
+  return (
+    Array.isArray(messages) &&
+    messages.some((m) => {
+      if (m?.role !== 'assistant') return false
+      if (typeof m.reasoning_content === 'string' && m.reasoning_content.trim()) return true
+      if (
+        Array.isArray(m.tool_calls) &&
+        m.tool_calls.some(
+          (c) => c?.type === 'function' && c.function && typeof c.function === 'object' && !Array.isArray(c.function),
+        )
+      )
+        return true
+      return (
+        Array.isArray(m.content) &&
+        m.content.some(
+          (b) =>
+            (b?.type === 'reasoning' && typeof b.encrypted_content === 'string') ||
+            (b?.type === 'function_call' && typeof b.call_id === 'string'),
+        )
+      )
+    })
+  )
+}
+
 export function createHandleProtocol(deps) {
   const json = (...args) => deps.json(...args)
   const writeSSEHeaders = (...args) => deps.writeSSEHeaders(...args)
@@ -774,6 +801,24 @@ export function createHandleProtocol(deps) {
       logBag.error_code = ErrorCode.CLAUDE_CODE_ONLY
       logBag.error_message = errorResult.body?.error?.message || null
       return json(res, errorResult.status, errorResult.body)
+    }
+    if (
+      protocol === 'anthropic.messages' &&
+      detectInboundPlatform(inbound?.model).platform === 'anthropic' &&
+      incompatibleAssistantHistory(inbound?.messages)
+    ) {
+      const message =
+        'foreign_turn: incompatible assistant history. Start a new conversation (/clear in Claude Code).' +
+        ` (request_id: ${logCtx.request_id})`
+      stats.errors++
+      Object.assign(logBag, {
+        attempt_count: 0,
+        final_state: 'rejected',
+        error_code: 'foreign_turn',
+        error_message: message,
+        usage: { input_tokens: 0, output_tokens: 0 },
+      })
+      return json(res, 400, { type: 'error', error: { type: 'foreign_turn', code: 'foreign_turn', message } })
     }
     const healthDecision = getHealthMonitor()?.decide?.(req.headers, inbound, protocol)
     if (healthDecision?.action === 'fail') {
@@ -1501,8 +1546,7 @@ export function createHandleProtocol(deps) {
         signal: clientAbort.signal,
         beforeAttempt: (selected) => (isClaudeSubscriptionSlot(selected.vm) ? proSession?.beforeDispatch() : null),
         applyAttempt: async (body, selected, extra = {}) => {
-          // Only this account's own thinking replays as thinking. Another
-          // account's signature, or one with no record, goes out as text.
+          // Every attempt starts from the original history and its actual target account.
           const owned = filterThinkingForAccount(body, selected.accountId, thinkingOwnerStore)
           body = owned.body
           if (owned.kept || owned.converted || owned.dropped) {
@@ -1555,8 +1599,8 @@ export function createHandleProtocol(deps) {
           const repaired = extra.repaired === true
           const preserveThinkingBlocks =
             !repaired &&
-            routingNow?.failover?.signature_repair !== true &&
-            (!keptAccount || keptAccount === selected.accountId)
+            (owned.kept > 0 ||
+              (routingNow?.failover?.signature_repair !== true && (!keptAccount || keptAccount === selected.accountId)))
           // cli-node receives the cleaned body after this boundary. Keep every
           // thinking block on the first hop and only let a repaired retry strip it.
           const preserveCliHopThinkingBlocks = !repaired

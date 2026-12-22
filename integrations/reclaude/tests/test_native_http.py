@@ -397,6 +397,26 @@ class NativeHTTPTests(unittest.TestCase):
         self.assertLessEqual(row['first_delta_ms'], row['first_content_ms'])
         self.assertNotIn('PRIVATE_TEST_STREAM', json.dumps(row))
 
+    def test_foreign_turn_is_rejected_before_lease_even_when_not_the_last_answer(self):
+        req = '352cea28-a46e-4fef-b630-a322095fedcf'
+        for answer in [
+            {'content': 'x', 'tool_calls': [{'type': 'function', 'function': {'name': 'PRIVATE'}}]},
+            {'content': [{'type': 'reasoning', 'encrypted_content': 'PRIVATE'}]},
+            {'content': [{'type': 'function_call', 'call_id': 'PRIVATE'}]},
+            {'content': 'reply', 'reasoning_content': 'PRIVATE'},
+        ]:
+            msgs = [{'role': 'user', 'content': 'begin'}, {'role': 'assistant', **answer},
+                    {'role': 'user', 'content': 'next'}, {'role': 'assistant', 'content': 'later'},
+                    {'role': 'user', 'content': 'end'}]
+            status, data = self.request(self.body(messages=msgs), headers={'X-Request-ID': req})
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(data)['error']['type'], 'foreign_turn')
+            self.assertIn(req.encode(), data)
+            self.assertNotIn(b'PRIVATE', data)
+            self.assertFalse(self.created)
+        self.assertTrue(all(row['attempts'] == 0 for row in self.audit()))
+        self.assertEqual(self.request()[0], 200)
+
     def test_rejections_have_zero_dispatch(self):
         self.assertEqual(self.request(key="wrong")[0], 401)
         self.assertEqual(self.request(self.body(model="unknown"))[0], 400)

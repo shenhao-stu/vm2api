@@ -23,7 +23,7 @@ import time
 import uuid
 import urllib.request
 from native_history import (HistoryError, active_efforts, answer_message, drop_unsent_results, import_plan,
-                            native_prefix, results_first, trailing_system_text, transcript_path,
+                            native_prefix, results_first, shows_nothing, trailing_system_text, transcript_path,
                             validate_system_messages, without_empty_answers, without_foreign_thinking,
                             write_transcript)
 import native_history_boundary as boundary
@@ -954,27 +954,47 @@ class StopSequences:
 _ORGANIZATIONS = {}
 
 
-def account_organization(profile):
-    """The organization the relay's account belongs to right now, as its CLI records it.
-
-    A provider-side seat keeps its device and login while the account behind it
-    is replaced. Thinking is signed for the organization that produced it, so a
-    conversation has to know when that changed. Only a digest is kept.
-    """
+def _account_ids(profile):
+    """Read both identity digests from a single snapshot. Never cache the profile."""
     if profile is None:
-        return None
+        return None, None
     path = Path(profile) / ".claude.json"
     try:
         stat = path.stat()
-        key = (str(path), stat.st_mtime_ns, stat.st_size)
-        if _ORGANIZATIONS.get("key") != key:
-            value = json.loads(path.read_bytes())["oauthAccount"]["organizationUuid"]
-            _ORGANIZATIONS.update(key=key, value=(
-                hashlib.sha256(value.lower().encode()).hexdigest()[:16]
-                if isinstance(value, str) and value else None))
-        return _ORGANIZATIONS["value"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+        key = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        cached = _ORGANIZATIONS.get("entry")
+        if cached and cached[0] == key:
+            return cached[1]
+        account = json.loads(path.read_bytes())["oauthAccount"]
+        value, user = account["organizationUuid"], account.get("accountUuid")
+        if not isinstance(value, str) or not value:
+            return None, None
+        org = hashlib.sha256(value.lower().encode()).hexdigest()[:16]
+        ids = org, signature([org, user.lower() if isinstance(user, str) and user else None])
+        _ORGANIZATIONS["entry"] = (key, ids)
+        return ids
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, None
+
+
+def account_organization(profile):
+    """The organization digest used by existing policy and seat records."""
+    return _account_ids(profile)[0]
+
+
+def thinking_account(profile):
+    """Include the individual account when available, even inside one organization."""
+    return _account_ids(profile)[1]
+
+
+def visible_replies(messages):
+    # History import skips empty answers and can withdraw system hints. Neither
+    # operation changes the ordinal of a visible assistant reply.
+    return [m for m in messages if m['role'] == 'assistant' and not shows_nothing(m['content'])]
+
+
+def has_thinking(reply):
+    return any(b['type'] in ('thinking', 'redacted_thinking') for b in reply['content'])
 
 
 POLICY_FILES = ("policy-limits.json", "remote-settings.json")
@@ -1057,6 +1077,8 @@ class Session:
         self.policy_wait_seconds = POLICY_WAIT_SECONDS
         # The organization that produced this conversation's turns here.
         self.organization = None
+        self.thinking_account = None
+        self.issued_thinking = set()
         # The transcript's turns were produced with another tool list than this request's.
         self.stale_tools = False
         self.directory = Path(directory)
@@ -1200,6 +1222,17 @@ class Session:
         except (OSError, ValueError, KeyError, TypeError):
             self.organization = None
         self.history = copy.deepcopy(history)
+        # frozen_history_prefix verified the entire checkpoint, including the
+        # original pending answer. Older files prove only their last reply.
+        restored = history_shape(history)
+        replies = visible_replies(restored)
+        self.thinking_account = state.get("thinking_account")
+        issued = state.get("issued_thinking")
+        if (issued is None and replies and restored[-1] is replies[-1]
+                and self.organization and has_thinking(replies[-1])):
+            self.issued_thinking = {len(replies) - 1}
+        elif isinstance(issued, list) and all(type(i) is int and 0 <= i < len(replies) for i in issued):
+            self.issued_thinking = set(issued)
         self.stale_tools = (version in (2, 3) and bool(history)
                             and state.get("fixed_configuration") != self.fixed_signature)
         self.seen = {state["request_sha256"]}
@@ -1249,6 +1282,14 @@ class Session:
             else:
                 self.resume_uuid = str(uuid.UUID(assistant_uuid))
                 self.resume_message_id = message_id
+                shaped = history_shape(self.history)
+                replies = visible_replies(shaped)
+                if replies and replies[-1] is shaped[-1] and has_thinking(replies[-1]):
+                    self.issued_thinking.add(len(replies) - 1)
+                state['issued_thinking'] = sorted(self.issued_thinking)
+                self.thinking_account = thinking_account(self.history_profile)
+                if self.thinking_account:
+                    state['thinking_account'] = self.thinking_account
                 state.update(
                     {
                         "assistant_uuid": assistant_uuid,
@@ -1256,16 +1297,16 @@ class Session:
                         "configuration": self.body_signature,
                         "fixed_configuration": self.fixed_signature,
                         "history_length": len(self.history),
-                        "history_sha256": signature(history_shape(self.history)),
+                        "history_sha256": signature(shaped),
                         "request_sha256": request_sha256,
                     }
                 )
                 try:
                     controls_sha = boundary.write_controls(
-                        self.directory, history_shape(self.history), state['history_sha256'])
+                        self.directory, shaped, state['history_sha256'])
                     if status == 'awaiting_tools':
                         state['history_pending_sha256'] = boundary.write_pending(
-                            self.directory, history_shape(self.history), state['history_sha256'])
+                            self.directory, shaped, state['history_sha256'])
                 except boundary.BoundaryError as error:
                     raise ContractError(str(error)) from None
                 if controls_sha is not None:
@@ -1304,8 +1345,10 @@ class Session:
 
     def organization_changed(self):
         """The account behind this relay was replaced since this conversation's last turn here."""
-        current = account_organization(self.history_profile)
-        return self.organization is not None and current is not None and current != self.organization
+        current, account = _account_ids(self.history_profile)
+        if self.thinking_account is not None:
+            return self.thinking_account != account
+        return self.organization is not None and current != self.organization
 
     def tools_replaced(self, body):
         """This request's tool list is not the one this conversation's turns were produced with.
@@ -1508,6 +1551,29 @@ class Session:
                                 else type(error).__name__)
             return None
         return lines, parent, count
+
+    def import_thinking(self, imported, branch, kept):
+        """A replayed caller prefix proves continuity, not authorship of its replies."""
+        previous = visible_replies(history_shape(self.history)) if self.issued_thinking else []
+        allowed = set() if self.stale_tools or self.organization_changed() else self.issued_thinking
+        # A verified branch can attest one particular pending reply. A matching
+        # block copied somewhere else in the same history has no such evidence.
+        issued, positions = set(), set()
+        ordinal = -1
+        for index, reply in enumerate(imported):
+            if reply['role'] != 'assistant':
+                continue
+            ordinal += 1
+            if not has_thinking(reply):
+                continue
+            own = ordinal in allowed and ordinal < len(previous) and (
+                reply == previous[ordinal] or (
+                    kept is not None and index == kept[2]
+                    and boundary.pending_inputs_match(previous[ordinal], reply)))
+            if own or (branch is not None and index == branch[1][2] and branch[0].answer == reply):
+                issued.add(ordinal)
+                positions.add(index)
+        return without_foreign_thinking(imported, positions), issued
 
     def history_prefix(self, messages):
         try:
@@ -2124,20 +2190,9 @@ class Session:
                     self.pending_ids = set()
                     self.structured_checkpoint = False
                 if imported:
-                    # Turns this relay produced for an account it no longer has
-                    # are as foreign to the provider as another relay's, and so
-                    # are its own once the tool list they followed is replaced.
-                    own = set() if self.organization_changed() or self.stale_tools else {
-                        signature(m) for m in history_shape(self.history) if m['role'] == 'assistant'}
                     if advanced is None:
                         branch = self.native_branch(body, len(imported) - 1)
-                    if branch is not None and branch[0].answer is not None:
-                        # The answer the branch point issued is this account's own.
-                        own.add(signature(branch[0].answer))
-                    if kept is not None:
-                        # The channel's own answer, whatever its caller made of the calls in it.
-                        own.add(signature(imported[kept[2]]))
-                    imported = without_foreign_thinking(imported, own, signature)
+                    imported, issued = self.import_thinking(imported, branch, kept)
                     # A new caller-owned transcript. Another native session is read only
                     # as a branch point: the paid turn this very history ends at.
                     self.close()
@@ -2164,6 +2219,7 @@ class Session:
                 self.prepare()
                 self.prepared = False
                 self.seen.add(request_signature)
+                self.issued_thinking = issued if imported else set()
                 self.history = copy.deepcopy(body["messages"])
                 outgoing = dispatch_blocks(blocks)
                 if self.cache_text_prefix and advanced is None and not imported:
