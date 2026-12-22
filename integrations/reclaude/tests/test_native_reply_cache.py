@@ -207,6 +207,20 @@ class ReplyCacheHTTP(unittest.TestCase):
         self.assertIn(b"request_already_consumed", raw)
         self.assertEqual(self.dispatches(), 1)
 
+    def test_completed_answer_is_replayed_even_after_quota_window_closes_or_refusal_hold(self):
+        status, first = self.request(self.body())
+        self.assertEqual(status, 200)
+        self.server.refusals.refused()
+        with patch.object(self.server.usage, "closed_window", return_value=("five_hour", 3600, None)):
+            status, again = self.request(self.body())
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(again)["content"], json.loads(first)["content"])
+            self.assertEqual(json.loads(again)["usage"], ZERO_USAGE)
+            # A brand-new uncached request is still blocked by the hold / closed quota window.
+            fresh = self.body(messages=[{"role": "user", "content": "brand-new"}])
+            self.assertIn(self.request(fresh)[0], (429, 503))
+        self.assertEqual(self.dispatches(), 1)
+
     def in_flight(self, fail=False):
         """Start one blocked original; identical repeats are refused as in flight by the channel."""
         self.release = threading.Event()

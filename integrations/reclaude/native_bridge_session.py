@@ -959,22 +959,28 @@ def _account_ids(profile):
     if profile is None:
         return None, None
     path = Path(profile) / ".claude.json"
-    try:
-        stat = path.stat()
-        key = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-        cached = _ORGANIZATIONS.get("entry")
-        if cached and cached[0] == key:
-            return cached[1]
-        account = json.loads(path.read_bytes())["oauthAccount"]
-        value, user = account["organizationUuid"], account.get("accountUuid")
-        if not isinstance(value, str) or not value:
+    for attempt in range(2):
+        try:
+            stat = path.stat()
+            key = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            cached = _ORGANIZATIONS.get("entry")
+            if cached and cached[0] == key:
+                return cached[1]
+            account = json.loads(path.read_bytes())["oauthAccount"]
+            value, user = account["organizationUuid"], account.get("accountUuid")
+            if not isinstance(value, str) or not value:
+                return None, None
+            org = hashlib.sha256(value.lower().encode()).hexdigest()[:16]
+            ids = org, signature([org, user.lower() if isinstance(user, str) and user else None])
+            _ORGANIZATIONS["entry"] = (key, ids)
+            return ids
+        except FileNotFoundError:
             return None, None
-        org = hashlib.sha256(value.lower().encode()).hexdigest()[:16]
-        ids = org, signature([org, user.lower() if isinstance(user, str) and user else None])
-        _ORGANIZATIONS["entry"] = (key, ids)
-        return ids
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None, None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            if attempt == 0:
+                time.sleep(0.02)
+                continue
+            return None, None
 
 
 def account_organization(profile):
@@ -985,6 +991,31 @@ def account_organization(profile):
 def thinking_account(profile):
     """Include the individual account when available, even inside one organization."""
     return _account_ids(profile)[1]
+
+
+def _branch_thinking_matches(witness, reply):
+    """A subagent fork may carry a subset of the parent answer's tool calls, never foreign thinking."""
+    if not isinstance(witness, dict) or witness.get('role') != 'assistant':
+        return False
+    if witness == reply:
+        return True
+    extract = lambda msg: [b for b in msg.get('content', ())
+                           if isinstance(b, dict) and b.get('type') in ('thinking', 'redacted_thinking')]
+    issued = extract(witness)
+    given = extract(reply)
+    if not given or given != issued:
+        return False
+    allowed_non_thinking = [b for b in witness.get('content', ())
+                            if isinstance(b, dict) and b.get('type') not in ('thinking', 'redacted_thinking')]
+    for block in reply.get('content', ()):
+        if not isinstance(block, dict) or block.get('type') in ('thinking', 'redacted_thinking'):
+            continue
+        if not any(block == candidate or (
+                block.get('type') == 'tool_use' and candidate.get('type') == 'tool_use'
+                and block.get('id') == candidate.get('id') and block.get('name') == candidate.get('name'))
+                for candidate in allowed_non_thinking):
+            return False
+    return True
 
 
 def visible_replies(messages):
@@ -1346,8 +1377,10 @@ class Session:
     def organization_changed(self):
         """The account behind this relay was replaced since this conversation's last turn here."""
         current, account = _account_ids(self.history_profile)
+        if current is None:
+            return False
         if self.thinking_account is not None:
-            return self.thinking_account != account
+            return account is not None and self.thinking_account != account
         return self.organization is not None and current != self.organization
 
     def tools_replaced(self, body):
@@ -1554,10 +1587,13 @@ class Session:
 
     def import_thinking(self, imported, branch, kept):
         """A replayed caller prefix proves continuity, not authorship of its replies."""
+        changed = self.stale_tools or self.organization_changed()
         previous = visible_replies(history_shape(self.history)) if self.issued_thinking else []
-        allowed = set() if self.stale_tools or self.organization_changed() else self.issued_thinking
-        # A verified branch can attest one particular pending reply. A matching
-        # block copied somewhere else in the same history has no such evidence.
+        allowed = set() if changed else self.issued_thinking
+        branched = (set() if changed or branch is None
+                    else set(getattr(branch[0], 'issued_thinking', ())))
+        # A verified branch attests the pending reply and any earlier turns its
+        # own channel issued under the same account; copies elsewhere have none.
         issued, positions = set(), set()
         ordinal = -1
         for index, reply in enumerate(imported):
@@ -1570,7 +1606,11 @@ class Session:
                 reply == previous[ordinal] or (
                     kept is not None and index == kept[2]
                     and boundary.pending_inputs_match(previous[ordinal], reply)))
-            if own or (branch is not None and index == branch[1][2] and branch[0].answer == reply):
+            in_branch = branch is not None and not changed and (
+                (index < branch[1][2] and ordinal in branched)
+                or (index == branch[1][2] and _branch_thinking_matches(branch[0].answer, reply))
+            )
+            if own or in_branch:
                 issued.add(ordinal)
                 positions.add(index)
         return without_foreign_thinking(imported, positions), issued

@@ -262,8 +262,12 @@ def incompatible_history(messages):
         for block in blocks:
             if not isinstance(block, dict):
                 continue
-            if ((block.get('type') == 'reasoning' and isinstance(block.get('encrypted_content'), str))
-                    or (block.get('type') == 'function_call' and isinstance(block.get('call_id'), str))):
+            kind = block.get('type')
+            if (kind == 'reasoning'
+                    or (kind in ('function_call', 'custom_tool_call') and isinstance(block.get('call_id'), str))
+                    or isinstance(block.get('functionCall'), dict)
+                    or isinstance(block.get('thoughtSignature'), str)
+                    or block.get('thought') is True):
                 return True
     return False
 
@@ -556,14 +560,16 @@ class NativeHandler(RelayHandler):
             tenant = hashlib.sha256((tenant + ':' + principals[0]).encode()).hexdigest()
         return tenant
 
-    def send_json(self, status, body):
-        if not getattr(self, "request_body_read", False):
+    def send_json(self, status, body, headers=()):
+        if not getattr(self, "request_body_read", False) and not headers:
             return super().send_json(status, body)
         # Close-delimited JSON makes EOF follow accounting and lease release.
         self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Connection", "close")
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
         self.wfile.flush()
@@ -825,8 +831,12 @@ class NativeHandler(RelayHandler):
                 message = 'foreign_turn: incompatible assistant history. Start a new conversation (/clear in Claude Code).'
                 if record.get('gateway_request_id'):
                     message += ' (request_id: ' + record['gateway_request_id'] + ')'
-                return self.send_json(400, {'type': 'error', 'error': {
-                    'type': 'foreign_turn', 'code': 'foreign_turn', 'message': message}})
+                return self.send_json(
+                    400,
+                    {'type': 'error', 'error': {
+                        'type': 'foreign_turn', 'code': 'foreign_turn', 'message': message}},
+                    headers=(('x-should-retry', 'false'),),
+                )
             if self.keep_body:
                 self.stored_body = self.server.bodies.store(
                     record["session_pool_key"], raw, record["request_sha256"])
@@ -1029,7 +1039,10 @@ class NativeHandler(RelayHandler):
             if code == LAUNCH_REFUSED and launch_epoch is not None and not launch_settled:
                 self.server.launches.failed(launch_epoch)
                 launch_settled = True
-            if (code in REPLAYABLE and not committed and not prewarm
+            if ((code in REPLAYABLE or (code in ("native_rate_limit", "native_not_ready")
+                                        and not self.server.latched))
+                    and not committed and not prewarm
+                    and isinstance(body, dict)
                     and self.serve_replay(body, record, code, started)):
                 return
             error_details = (dict(exc.details)

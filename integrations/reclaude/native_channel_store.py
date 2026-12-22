@@ -46,6 +46,7 @@ class BranchPoint:
     tool_ids: frozenset = frozenset()
     # Additional messages the caller supplies between this answer and its last one.
     rewrite_tail: int = 0
+    issued_thinking: frozenset = frozenset()
 
 
 def quiet_seconds(directory, now):
@@ -616,8 +617,12 @@ class ChannelStore:
                       or claim.get('thinking_account') not in (None, native.thinking_account(session.history_profile))):
                     why = 'organization'
                 else:
+                    prior = frozenset(
+                        i for i in claim.get('issued_thinking', ())
+                        if type(i) is int and i >= 0
+                    )
                     return BranchPoint(key, directory, claim['native_id'], None, request, None,
-                                       frozenset(answered)), None
+                                       frozenset(answered), issued_thinking=prior), None
                 continue
             if (claim.get('state') != 'complete' or claim.get('request_sha256') != request
                     or not valid_usage(claim.get('terminal_usage'))
@@ -643,8 +648,13 @@ class ChannelStore:
                 witness = native.checkpoint_pending(directory, checkpoint)
             except native.ContractError:
                 witness = None
+            prior = frozenset(
+                i for i in checkpoint.get('issued_thinking', ())
+                if type(i) is int and i >= 0
+            )
             return BranchPoint(key, directory, claim['native_id'], checkpoint['message_id'], request,
-                               witness['assistant'] if witness else None, frozenset(answered)), None
+                               witness['assistant'] if witness else None, frozenset(answered),
+                               issued_thinking=prior), None
         return None, why
 
     def branch_started(self, session, point, lines, message_id=None):
@@ -701,6 +711,9 @@ class ChannelStore:
             account = native.thinking_account(getattr(session, 'history_profile', None))
             if account:
                 claim['thinking_account'] = account
+            issued = getattr(session, 'issued_thinking', None)
+            if issued:
+                claim['issued_thinking'] = sorted(issued)
         # What this turn answers each tool call with. Digests only; see Snapshot.taken_results.
         final = next((m for m in reversed(getattr(session, 'history', None) or ())
                       if m.get('role') != 'system'), None)

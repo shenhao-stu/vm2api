@@ -61,3 +61,26 @@ class TurnOwnership(BranchFixture):
         more = {**self.body, 'messages': history + [user('end')]}
         _, _, imported = self.dispatch(more)
         self.assertEqual(imported, [text('issued')])
+
+    def test_a_branch_preserves_pre_branch_own_thinking_across_subsequent_reimports(self):
+        from test_tool_call_branches import call, result
+        t0 = {'type': 'thinking', 'thinking': 'turn-0', 'signature': 'sig-0'}
+        t1 = {'type': 'thinking', 'thinking': 'turn-1', 'signature': 'sig-1'}
+        foreign = {'type': 'thinking', 'thinking': 'foreign', 'signature': 'sig-foreign'}
+        start = {**self.body, 'messages': [user('foreign-seed'), assistant([foreign, text('ext')]), user('q0')]}
+        with self.pool.lease('tenant-a', start) as parent:
+            h0 = self.dispatched(parent, start, [t0, text('ans0')])
+            step1 = {**self.body, 'messages': h0 + [user('q1')]}
+            answer1 = [t1, call('a1'), call('a2')]
+            h1 = self.dispatched(parent, step1, answer1, pending={'a1', 'a2'})
+            self.transcribed(parent, h1, answer1)
+        fork_body = {**self.body, 'messages': h1[:-1] + [assistant([t1, call('a1')]), user([result('a1')])]}
+        child, child_hist, _ = self.dispatch(fork_body)
+        self.assertEqual(child.issued_thinking, {1, 2})
+        # Force a subsequent re-import on the branched channel (e.g. caller appended an extra turn).
+        reimport_body = {**self.body, 'messages': child_hist + [user('q2'), assistant('ext2'), user('q3')]}
+        child2, _, blocks = self.dispatch(reimport_body)
+        self.assertEqual(child.directory, child2.directory)
+        self.assertIn(t0, blocks)
+        self.assertIn(t1, blocks)
+        self.assertNotIn(foreign, blocks)

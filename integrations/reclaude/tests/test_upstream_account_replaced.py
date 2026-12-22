@@ -76,6 +76,20 @@ class Conversation(unittest.TestCase):
             self.assertFalse(session.organization_changed())
             self.assertIsNone(session.continuation_import(follow))
 
+    def test_transient_corrupt_or_missing_profile_does_not_false_trigger_account_change(self):
+        _, follow = self.first_turn()
+        cfg = self.root / 'profile' / '.claude.json'
+        saved = cfg.read_bytes()
+        for broken in (b'{half-written', None):
+            if broken is None:
+                cfg.unlink()
+            else:
+                cfg.write_bytes(broken)
+            with self.pool.lease('tenant', follow) as session:
+                self.assertFalse(session.organization_changed())
+                self.assertIsNone(session.continuation_import(follow))
+        cfg.write_bytes(saved)
+
     def test_a_replaced_account_continues_from_the_callers_history_without_old_thinking(self):
         _, follow = self.first_turn()
         write_profile(self.root / 'profile', 'BBBB-2222')
