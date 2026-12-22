@@ -999,7 +999,7 @@ def thinking_account(profile):
 
 
 def _branch_thinking_matches(witness, reply):
-    """Only whole, unique tool calls may be omitted, in their original order."""
+    """Only whole, unique tool calls may be omitted, in their original order, and never all."""
     selected_ids = set()
     for msg in (witness, reply):
         if (not isinstance(msg, dict) or msg.get('role') != 'assistant'
@@ -1019,7 +1019,8 @@ def _branch_thinking_matches(witness, reply):
         if msg is reply:
             selected_ids = ids
     if not selected_ids:
-        return False
+        # A text answer is returned whole. One that omits every call it made is not that answer.
+        return signature(witness) == signature(reply)
     selected = [b for b in witness['content'] if b.get('type') != 'tool_use' or b['id'] in selected_ids]
     # JSON equality distinguishes true from 1, unlike Python dict equality.
     return signature({**witness, 'content': selected}) == signature(reply)
@@ -1109,6 +1110,8 @@ class Session:
         self.cold_reason = self.launch_ms = None
         # Why a channel that could have started from another channel's transcript did not.
         self.branch_note = None
+        # Set by the pool for a client's question on the side (native_channel_policy.background_prompt).
+        self.background = False
         # How many results a stopped CLI had recorded for calls still out were removed, or why none could be.
         self.unsent_results = None
         self.usage_observer = None

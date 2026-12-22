@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { isUnbilledModelQuotaRefusal, safeNativeRelayError } from '../../src/lib/protocol/native-relay-error.mjs'
 
 test('preserves 7-day account quota scope and sanitized Chinese guidance on consumed 400', () => {
-  const msg = 'native_request_consumed_no_replay：当前席位该模型触发上游额度限制，已阻断自动重放；系统已自动标记冷却，请直接发送下一条消息（如“继续”），将自动切换可用席位续接当前会话，无需 /clear。'
+  const msg =
+    'native_request_consumed_no_replay：当前席位该模型触发上游额度限制，已阻断自动重放；系统已自动标记冷却，请直接发送下一条消息（如“继续”），将自动切换可用席位续接当前会话，无需 /clear。'
   const out = safeNativeRelayError(
     400,
     {
@@ -138,7 +139,11 @@ test('a quota refusal without the full unbilled contract keeps its old shape', (
     ['fractional reset', { code: 'native_rate_limit', details: { ...good, reset_seconds: 1.5 } }, model],
     ['beyond a week', { code: 'native_rate_limit', details: { ...good, reset_seconds: 604801 } }, model],
     ['another model', { code: 'native_rate_limit', details: good }, 'claude-sonnet-5-5'],
-    ['another upstream type', { code: 'native_rate_limit', details: { ...good, upstream_type: 'gateway_error' } }, model],
+    [
+      'another upstream type',
+      { code: 'native_rate_limit', details: { ...good, upstream_type: 'gateway_error' } },
+      model,
+    ],
   ]) {
     const out = safeNativeRelayError(429, error, target)
     assert.equal(out.code, 'native_rate_limit', name)
@@ -205,8 +210,10 @@ test('a used-up Fable window names only the Fable model, for both ways the seat 
   const refusals = {
     // The provider refused a dispatched turn at the Fable window, unbilled.
     dispatched: {
-      rate_limit_type: 'seven_day_overage_included', api_error: 'model_requires_usage_credits',
-      quota_scope: 'model', quota_family: 'fable',
+      rate_limit_type: 'seven_day_overage_included',
+      api_error: 'model_requires_usage_credits',
+      quota_scope: 'model',
+      quota_family: 'fable',
     },
     // The seat already knew the window was closed and dispatched nothing.
     admission: { rate_limit_type: 'seven_day_fable', local_admission: true },
@@ -217,10 +224,41 @@ test('a used-up Fable window names only the Fable model, for both ways the seat 
       details: { upstream_type: 'rate_limit_error', model: 'claude-fable-5-2', unbilled: true, ...reset, ...kind },
     }
     const out = safeNativeRelayError(429, error, 'claude-fable-5-2')
-    assert.deepEqual([out.type, out.code, out.model, out.reset_seconds],
-      ['rate_limit_error', 'model_cooldown', 'claude-fable-5-2', 108000], name)
+    assert.deepEqual(
+      [out.type, out.code, out.model, out.reset_seconds],
+      ['rate_limit_error', 'model_cooldown', 'claude-fable-5-2', 108000],
+      name,
+    )
     assert.equal(out.details.unbilled, true, name)
     assert.equal(isUnbilledModelQuotaRefusal(error, 'claude-fable-5-2'), true, name)
     assert.equal(isUnbilledModelQuotaRefusal(error, 'claude-opus-5-5'), false, name)
   }
+})
+
+test('a history from another service keeps its type, and is not sent again', () => {
+  const said = 'foreign_turn: incompatible assistant history. Start a new conversation (/clear in Claude Code).'
+  const details = { retryable: false }
+  const named = `${said} (request_id: req_01-ab)`
+  assert.deepEqual(safeNativeRelayError(400, { type: 'foreign_turn', code: 'foreign_turn', message: named }, 'm'), {
+    type: 'foreign_turn',
+    code: 'foreign_turn',
+    message: named,
+    details,
+  })
+  // Anything but the relay's own sentence is replaced by it.
+  for (const message of [
+    undefined,
+    7,
+    'provider text',
+    `foreign_turn: a\nb (request_id: r)`,
+    `foreign_turn: ${'x'.repeat(400)}`,
+  ]) {
+    assert.deepEqual(safeNativeRelayError(400, { code: 'foreign_turn', message }, 'm'), {
+      type: 'foreign_turn',
+      code: 'foreign_turn',
+      message: said,
+      details,
+    })
+  }
+  for (const status of [403, 429, 502]) assert.equal(safeNativeRelayError(status, { code: 'foreign_turn' }, 'm'), null)
 })

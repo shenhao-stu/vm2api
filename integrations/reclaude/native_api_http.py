@@ -24,13 +24,13 @@ class APIHandler(NativeHandler):
     lease_wait_seconds = 2.0
 
     @contextmanager
-    def lease_session(self, tenant, body):
+    def lease_session(self, tenant, body, aside=True):
         # The interactive client starts child/continuation requests before the
         # prior HTTP lease finishes. Wait only before admission, never retry a
         # consumed model turn or weaken the pool's history/identity checks.
         deadline = time.monotonic() + self.lease_wait_seconds
         while True:
-            lease = self.server.pool.lease(tenant, body)
+            lease = self.server.pool.lease(tenant, body, aside=aside)
             try:
                 session = lease.__enter__()
                 break

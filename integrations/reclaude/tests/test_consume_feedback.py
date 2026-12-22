@@ -14,7 +14,7 @@ class ConsumeFeedback(unittest.TestCase):
 
     def test_no_billing_claim_on_zero_attempt_rejection(self):
         @contextmanager
-        def ongoing(*_):
+        def ongoing(*_, **options):
             raise ContractError('request_already_consumed')
             yield
         with patch.object(self.server.pool, 'lease', ongoing):

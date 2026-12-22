@@ -1,6 +1,22 @@
 /** Retain the native scheduling contract without exposing upstream debug data. */
 export function safeNativeRelayError(status, error, model) {
   const code = error?.code
+  // A history no Claude service wrote. Another account would refuse it too, and the
+  // client tells the user what to do by this type; nothing was dispatched or counted.
+  if (status === 400 && code === 'foreign_turn') {
+    const stated =
+      typeof error.message === 'string' &&
+      /^foreign_turn: [\x20-\x7e]{1,220}$/.test(error.message) &&
+      / \(request_id: [\w-]{1,80}\)$/.test(error.message)
+    return {
+      type: code,
+      code,
+      message: stated
+        ? error.message
+        : 'foreign_turn: incompatible assistant history. Start a new conversation (/clear in Claude Code).',
+      details: { retryable: false },
+    }
+  }
   const consumed = status === 400 && code === 'native_request_consumed_no_replay'
   // The provider refused the conversation outright. The caller in front of the
   // pool reads `session_closed` and stops the conversation on every account.

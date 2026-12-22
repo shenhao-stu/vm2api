@@ -526,10 +526,10 @@ class NativeHandler(RelayHandler):
         self.wfile.write(b"%x\r\n%s\r\n" % (len(encoded), encoded) if self.chunked else encoded)
         self.wfile.flush()
 
-    def lease_session(self, tenant, body):
+    def lease_session(self, tenant, body, aside=True):
         if self.server.searches is not None and server_tool(body) is not None:
             return self.server.searches.lease(body)
-        return self.server.pool.lease(tenant, body)
+        return self.server.pool.lease(tenant, body, aside=aside)
 
     def read_message(self):
         """The request, which a gateway may send as what differs from a body kept here."""
@@ -646,7 +646,7 @@ class NativeHandler(RelayHandler):
             else:
                 del server.admission_waiting[key]
 
-    def lease_when_admitted(self, tenant, body, record, started, expired, may_wait):
+    def lease_when_admitted(self, tenant, body, record, started, expired, may_wait, aside=True):
         """Enter the conversation's lease, waiting while it may belong to a busy
         channel or the relay has no free CLI or memory.
 
@@ -663,7 +663,7 @@ class NativeHandler(RelayHandler):
         delay = 0.05
         try:
             while True:
-                context = self.lease_session(tenant, body)
+                context = self.lease_session(tenant, body, aside=aside)
                 try:
                     return context, context.__enter__()
                 except ContractError as error:
@@ -930,8 +930,12 @@ class NativeHandler(RelayHandler):
             # A launch probe decides whether launches resume; it is never held back.
             lease, session = self.lease_when_admitted(
                 tenant, body, record, started, expired,
-                may_wait=not prewarm and launch_epoch in (None, 0))
+                may_wait=not prewarm and launch_epoch in (None, 0),
+                # While launches are paused or on trial, a client's question on the side starts none.
+                aside=launch_epoch == 0)
             record["pool_lease_ms"] = round((time.monotonic() - lease_started) * 1000)
+            if getattr(session, "background", False) is True:
+                record["background_prompt"] = True
             process = getattr(session, "process", None)
             record["native_cli_reused"] = process is not None and process.poll() is None
             # A launch that only probes whether launches may resume keeps its caller a short time.

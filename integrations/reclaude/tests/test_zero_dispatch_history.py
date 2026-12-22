@@ -32,7 +32,7 @@ class HistoryFeedbackTests(unittest.TestCase):
 
     def test_caller_can_continue_from_latest_response(self):
         @contextmanager
-        def reject(*args):
+        def reject(*args, **options):
             raise ContractError('history_prefix_mismatch')
             yield
 
