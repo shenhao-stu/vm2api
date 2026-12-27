@@ -6,8 +6,8 @@ native channel correctly refuses to run a paid turn twice. Replaying the answer
 it already produced keeps that guarantee and lets the caller continue.
 
 Only a completed turn is kept, for a short time, scoped to the authenticated
-tenant and caller session. A turn the provider refused is a completed turn: its
-repeat gets the same refusal back. A replay reports zero usage: nothing was
+tenant and caller session. The HTTP handler checks for a
+policy closure before serving anything from this cache. A replay reports zero usage: nothing was
 dispatched for it.
 
 How long an answer is kept is a matter of time, not of how many came after it:

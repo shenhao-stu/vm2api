@@ -11,12 +11,9 @@ import hashlib
 from native_paid_sibling import CompletedBoundary, PaidSibling, proven_user_extension
 from native_tool_handoff import ToolHandoff, accompanying_words, given_results, prove_handoff
 
-# A turn the provider refused is a completed turn: its answer was delivered, it stays
-# consumed, and the caller may go on with another turn (an edited message, or the next
-# one), which runs in a channel of its own from the caller's history. A session whose
-# turns keep being refused is held from this many on: a caller caught in a loop would
-# otherwise have each attempt judged by the provider.
-REFUSALS_HELD = 3
+# One confirmed refusal closes this tenant's whole logical conversation.
+# This also covers evidence written before the durable hold marker existed.
+REFUSALS_HELD = 1
 
 # What Claude Code asks on its own once an answer has ended: a guess at the user's next
 # message, and a recap for a user coming back. It sends the whole conversation with one
