@@ -232,8 +232,27 @@ class ChannelStore:
         else:
             write_json(path, expected, exclusive=True)
         session.channel_store = self
+        session.policy_scope = logical
+
+    def policy_path(self, logical):
+        if (not isinstance(logical, str) or len(logical) != 64
+                or set(logical) - set('0123456789abcdef')):
+            raise native.ContractError('native_channel_evidence_unknown')
+        return self.directory / (logical + '.policy-closed')
+
+    def policy_closed(self, logical):
+        try:
+            self.policy_path(logical).lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def check_policy(self, logical):
+        if self.policy_closed(logical):
+            raise native.ContractError('upstream_policy_refused_no_replay')
 
     def snapshot(self, logical, entries, capacity, *, stopped=False, pressure=False, requested_model=None):
+        self.check_policy(logical)
         document = self.document(logical)
         if document is None:
             return None
@@ -748,6 +767,8 @@ class ChannelStore:
             pass
 
     def bind(self, session, request_sha, grant_id):
+        # Another channel of the same caller may have been refused since lease.
+        self.check_policy(getattr(session, 'policy_scope', session.directory.name))
         directory = session.directory / 'caller-grants'
         durable_directory(directory)
         path = directory / (request_sha + '.json')
@@ -804,6 +825,13 @@ class ChannelStore:
 
     def refuse(self, session, request_sha, usage):
         path, claim, _ = self.terminal_claim(session, request_sha, usage)
+        # Only a valid terminal and consumed grant reach this point. Leave a
+        # per-session marker independent of transcript and reply-cache retention.
+        marker = self.policy_path(getattr(session, 'policy_scope', session.directory.name))
+        try:
+            write_json(marker, {'version': 1, 'reason': 'refusal'}, exclusive=True)
+        except FileExistsError:
+            pass  # Concurrent refusals each retain their own usage.
         write_json(path, {**claim, 'state': 'policy_refused', 'terminal_usage': usage})
 
     def complete_without_resume(self, session, request_sha, usage):

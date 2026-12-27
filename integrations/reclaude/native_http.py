@@ -707,6 +707,10 @@ class NativeHandler(RelayHandler):
             long_prompts.remember(*key, exc.words)
         return long_prompts.get(*key)
 
+    def policy_closed(self, scope):
+        store = getattr(getattr(self.server, 'pool', None), 'channel_store', None)
+        return store is not None and store.policy_closed(scope)
+
     def replay_allowed(self, scope, account):
         server = self.server
         try:
@@ -716,6 +720,7 @@ class NativeHandler(RelayHandler):
                     and server.refusals.admit() is not None
                     and not server.relay.failed_health_checks() and server.proof()
                     and server.closed.get(scope) is None
+                    and not self.policy_closed(scope)
                     and account == server.reply_account())
         except Exception:
             # Authorization could not be established. Preserve the original refusal.
@@ -872,6 +877,8 @@ class NativeHandler(RelayHandler):
                     record["session_pool_key"], raw, record["request_sha256"])
                 if self.body_sent_bytes != len(raw):
                     record["body_sent_bytes"] = self.body_sent_bytes
+            if self.policy_closed(record["session_pool_key"]):
+                raise Rejection(400, 'upstream_policy_refused_no_replay')
             closed = self.server.closed.get(record["session_pool_key"])
             if closed is not None:
                 # Asked before readiness: an unready seat answers 503, and a pool
@@ -1014,6 +1021,14 @@ class NativeHandler(RelayHandler):
                 ):
                     record["first_content_ms"] = round((time.monotonic() - started) * 1000)
                 collect(observation, event)
+                if (event["type"] == "message_stop" and observation.message
+                        and observation.message.get("stop_reason") == "refusal"):
+                    record["model_refusal"] = True
+                    scope = record["session_pool_key"]
+                    # Search/legacy paths may have no configuration-channel store.
+                    # Publish the hold before the terminal reaches the client.
+                    if not self.policy_closed(scope):
+                        self.server.closed.close(scope, "model_policy_refusal")
                 sent_events.append(event)
                 encoded = (
                     "event: "
@@ -1043,7 +1058,8 @@ class NativeHandler(RelayHandler):
                             record["thinking_dropped"] = dropped
                 if event["type"] == "message_stop":
                     record["complete"] = True
-            if record["complete"] and account == self.server.reply_account():
+            if (record["complete"] and not record.get("model_refusal")
+                    and account == self.server.reply_account()):
                 self.server.replies.store(record["session_pool_key"], request_signature,
                                           body["model"], observation.message, sent_events,
                                           config=request_signature)
@@ -1081,7 +1097,13 @@ class NativeHandler(RelayHandler):
                     else "native_transport_error"
                 )
             )
-            if expired.is_set():
+            # Use the existing closed-session envelope understood by every gateway.
+            # A queued request can reach this point after a sibling was refused.
+            if code == "upstream_policy_refused_no_replay":
+                exc = SessionClosed({"session_closed": True, "upstream_status": 403,
+                                     "upstream_type": "model_policy_refusal"})
+                code = exc.code
+            elif expired.is_set():
                 code = "native_request_deadline"
             if code == LAUNCH_REFUSED and launch_epoch is not None and not launch_settled:
                 self.server.launches.failed(launch_epoch)
