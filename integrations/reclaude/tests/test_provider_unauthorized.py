@@ -157,6 +157,36 @@ class Evidence(unittest.TestCase):
     def request(self):
         return signature(history_shape(self.body['messages']))
 
+    def test_revocation_needs_current_grant_proxy_and_structured_provider_error(self):
+        from native_bridge_session import grant_token_revoked
+        active = self.refuse(first={'status': 401, 'phase': 'http'})
+        self.assertTrue(active.unauthorized_upstream())
+        active.policy_log = active.directory / 'test.debug'
+        dispatch = active.directory / 'dispatch'
+        receipt = dispatch / (active.last_grant_id + '.consumed.json')
+        data = read_json(receipt)
+        receipt.write_text(json.dumps(dict(data, at_ms=1704067200000)))
+        error = {'type': 'error', 'error': {'type': 'authentication_error',
+                                            'message': 'OAuth access token has been revoked.'}}
+        prefix = '2024-01-01T00:00:00.100Z [ERROR] API error (attempt 1/1): 401 401 '
+        line = prefix + json.dumps(error)
+        active.policy_log.write_text(line)
+        self.assertTrue(grant_token_revoked(active))
+        active.grant_debug_start = len(line)
+        self.assertFalse(grant_token_revoked(active))
+        active.grant_debug_start = 0
+        for wrong in ('text ' + line, line.replace('2024-', '2023-'),
+                      line.replace('revoked', 'expired'), line.replace('authentication_error', 'api_error')):
+            active.policy_log.write_text(wrong)
+            self.assertFalse(grant_token_revoked(active))
+        active.policy_log.write_text(line)
+        original = active.grant_issuer
+        active.grant_issuer = ('different', 'identity')
+        self.assertFalse(grant_token_revoked(active))
+        active.grant_issuer = original
+        (dispatch / (active.last_grant_id + '.first-error.json')).unlink()
+        self.assertFalse(grant_token_revoked(active))
+
     def test_the_closed_channel_proves_the_refusal_and_is_a_known_end(self):
         active = self.refuse()
         self.assertEqual(self.proof(active), (self.request(), self.request(), None))
@@ -296,6 +326,26 @@ class OverHttp(unittest.TestCase):
             return self.post(self.body(session))
         finally:
             self.refuse = None
+
+    def test_confirmed_revocation_survives_hold_and_restart_without_closing_conversation(self):
+        from unittest.mock import patch
+        with patch('native_http.grant_token_revoked', return_value=True):
+            status, doc = self.refused(str(uuid.uuid4()))
+        self.assertEqual(status, 503)
+        self.assertNotIn('retry', doc['error']['details'])
+        self.assertTrue((self.root / 'auth-latch.json').exists())
+        self.assertTrue(self.server.latched)
+        self.assertTrue(self.audit()[-1]['oauth_token_revoked'])
+        self.assertFalse(self.audit()[-1]['retry_same_request'])
+        self.assertIsNone(self.server.closed.get(self.audit()[-1]['session_pool_key']))
+        self.server.refusals.until = None
+        self.assertEqual(self.post(self.body())[0], 503)
+        self.stop()
+        self.start()
+        self.assertTrue(self.server.latched)
+        before = len(self.created)
+        self.assertEqual(self.post(self.body())[0], 503)
+        self.assertEqual(len(self.created), before)
 
     def test_the_caller_gets_a_503_that_a_pool_continues_elsewhere_and_the_seat_holds(self):
         session = str(uuid.uuid4())

@@ -109,6 +109,48 @@ class ProviderUnauthorized(ContractError):
         self.details = {'upstream_type': 'authentication_error', 'upstream_status': 401, 'unbilled': True}
 
 
+def grant_token_revoked(session):
+    """Check a proven unauthorized turn against the current CLI's provider error.
+
+    Only the current grant's first HTTP failure and a fresh, structured CLI
+    error can latch a login. Neither tool text nor a bare 401 is sufficient.
+    """
+    from datetime import datetime, timezone
+
+    try:
+        grant = session.last_grant_id
+        base = session.directory / "dispatch"
+        first = json.loads((base / (grant + ".first-error.json")).read_bytes())
+        receipt = json.loads((base / (grant + ".consumed.json")).read_bytes())
+        if (first.get("id") != grant or first.get("phase") != "http"
+                or first.get("status") != 401 or receipt.get("id") != grant
+                or receipt.get("session_id") != session.native_id
+                or type(receipt.get("at_ms")) is not int):
+            return False
+        with session.policy_log.open("rb") as log:
+            end = log.seek(0, 2)
+            log.seek(max(session.grant_debug_start, end - 262144))
+            lines = log.read(262144).splitlines()
+        for line in reversed(lines):
+            match = re.fullmatch(
+                rb"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) "
+                rb"\[ERROR\] API error \(attempt 1/1\): 401 401 (\{.*\})", line)
+            if not match:
+                continue
+            stamp = datetime.strptime(match[1].decode(), "%Y-%m-%dT%H:%M:%S.%fZ")
+            at = round(stamp.replace(tzinfo=timezone.utc).timestamp() * 1000)
+            if not receipt["at_ms"] <= at <= time.time() * 1000 + 1000:
+                continue
+            data = json.loads(match[2])
+            return (data.get("type") == "error"
+                    and data.get("error") == {"type": "authentication_error",
+                                              "message": "OAuth access token has been revoked."}
+                    and session.grant_issuer == _account_ids(session.history_profile))
+    except (OSError, TypeError, AttributeError, ValueError, RecursionError):
+        pass
+    return False
+
+
 class PromptTooLong(ContractError):
     """The provider refused this turn's input for its length. Nothing ran."""
 
@@ -1995,6 +2037,12 @@ class Session:
         blocked = getattr(self, 'dispatch_blocked', None)
         if blocked is not None and blocked():
             raise ContractError("native_account_not_ready_no_dispatch")
+        # The CLI may serve multiple grants. Never use an earlier log entry.
+        self.grant_issuer = _account_ids(getattr(self, "history_profile", None))
+        try:
+            self.grant_debug_start = self.policy_log.stat().st_size
+        except (AttributeError, OSError):
+            self.grant_debug_start = 0
         self.last_grant_id = str(uuid.uuid4())
         if self.channel_store is not None:
             self.channel_store.bind(self, self.caller_request_sha, self.last_grant_id)
