@@ -121,7 +121,7 @@ def daemon_observation(state):
 
 
 def status(config):
-    native = NativeHealth(config["home"], config["binding"])
+    native = NativeHealth(config["home"], config["binding"], account_state=config["state_dir"])
     inspection = json.loads(run(["docker", "inspect", config["container"]]))[0]
     active = subprocess.run(["systemctl", "is-active", "--quiet", config["unit"]]).returncode == 0
     state = native.state()

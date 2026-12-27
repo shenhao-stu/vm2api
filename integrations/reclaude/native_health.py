@@ -1,7 +1,9 @@
 """Native account and control-plane readiness; never reauthorize automatically."""
 
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
 import math
 from pathlib import Path
 import re
@@ -63,13 +65,67 @@ def current_account_needs_review(error, daemon_started_at):
 
 
 class NativeHealth:
-    def __init__(self, home, binding, unanswered_grace_seconds=0, clock=time.monotonic):
+    def __init__(self, home, binding, unanswered_grace_seconds=0, clock=time.monotonic, *, account_state=None):
         """`unanswered_grace_seconds` is how long syncs may go unanswered before the seat is
         unready. It needs a process that keeps reading: one reading alone allows none."""
         self.home, self.binding = Path(home), str(binding)
         self.unanswered_grace_seconds, self.clock = unanswered_grace_seconds, clock
         self.unanswered_since = None
         self.lock = threading.Lock()
+        self.retired = (Path(account_state) / "retired-accounts" if account_state is not None else None)
+
+    def _retirement_marker(self, issuer=None):
+        # Check the grant's org + account together. Key the exclusion on the
+        # account alone so moving the old login to another org cannot clear it.
+        profile = self.home / ".rec/claude/accounts" / self.binding / "config/.claude.json"
+        account = json.loads(profile.read_bytes())["oauthAccount"]
+        org, user = account["organizationUuid"], account["accountUuid"]
+        if any(not isinstance(x, str) or not x or x != x.strip() for x in (org, user)):
+            raise ValueError("invalid_account_identity")
+        user = user.lower()
+        if issuer is not None:
+            org_key = hashlib.sha256(org.lower().encode()).hexdigest()[:16]
+            pair = json.dumps([org_key, user], separators=(",", ":")).encode()
+            if issuer != (org_key, hashlib.sha256(pair).hexdigest()):
+                raise ValueError("grant_issuer_changed")
+        return self.retired / hashlib.sha256(user.encode()).hexdigest()
+
+    def retire_issuer(self, issuer):
+        """Record only a confirmed upstream revocation. Existence is the marker."""
+        if self.retired is None or not issuer:
+            raise ValueError("missing_grant_issuer")
+        marker = self._retirement_marker(issuer)
+        self.retired.mkdir(mode=0o700, exist_ok=True)
+        if self.retired.is_symlink():
+            raise ValueError("invalid_retirement_directory")
+        try:
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        for folder in (self.retired, self.retired.parent):
+            fd = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def retired_account(self):
+        if self.retired is None:
+            return False
+        try:
+            self.retired.lstat()
+        except FileNotFoundError:
+            return False
+        if self.retired.is_symlink() or not self.retired.is_dir():
+            raise ValueError("invalid_retirement_directory")
+        marker = self._retirement_marker()
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return False
+        return True
 
     def awaiting_answer(self, error):
         """Whether the syncs since the last answered one are all unanswered and still recent."""
@@ -140,7 +196,7 @@ class NativeHealth:
             error = str(identity.get("last_error") or "").lower()
             if any(k in error for k in ("device_revoked", "invalid_sk", "auth_revoked")):
                 return True
-            return bool(revoked or event or current_account_refusal(
+            return bool(revoked or event or self.retired_account() or current_account_refusal(
                 identity.get("last_error"), state["daemon"]["started_at_ms"]))
         except (OSError, KeyError, TypeError, ValueError):
             return True
@@ -184,6 +240,8 @@ class NativeHealth:
             error = str(identity.get("last_error") or "").lower()
             if revoked or any(k in error for k in ("device_revoked", "invalid_sk", "auth_revoked")):
                 failed.append("native_device_revoked")
+            elif same_binding and self.retired_account():
+                failed.append("native_account_unavailable")
             elif same_binding and (refusal := current_account_refusal(
                 identity.get("last_error"), state["daemon"].get("started_at_ms")
             )):

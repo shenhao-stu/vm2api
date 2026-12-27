@@ -1086,14 +1086,18 @@ class NativeHandler(RelayHandler):
                 session.close(graceful=True)
         except Exception as exc:
             if isinstance(exc, ProviderUnauthorized) and grant_token_revoked(session):
-                # Use the existing seat-local, restart-safe authorization latch.
-                # Management pauses only this seat. Never close a caller session.
+                # A revoked upstream login and a revoked device have different
+                # lifetimes. Keep the old login out even after verified swaps.
                 record["oauth_token_revoked"] = True
                 try:
-                    self.server.latch()
-                except OSError:
-                    # latch() blocks admission in memory before attempting disk I/O.
-                    record["auth_latch_write_failed"] = True
+                    self.server.relay.retire_issuer(session.grant_issuer)
+                except (AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError):
+                    # Ambiguous identity or unavailable storage: fail closed.
+                    record["issuer_retirement_failed"] = True
+                    try:
+                        self.server.latch()
+                    except OSError:
+                        record["auth_latch_write_failed"] = True
             if session and not isinstance(exc, RequestRejected):
                 session.failed = True
                 session.close()
@@ -1373,7 +1377,8 @@ def main():
         p.error("configuration channels require an account budget, not a per-CLI session budget")
     limits = Limits(models=tuple(args.model), concurrency=args.concurrency,
                     body_bytes=args.max_body_mib * 1024 * 1024)
-    health = NativeHealth(args.home, args.binding, UNANSWERED_SYNC_GRACE_SECONDS)
+    health = NativeHealth(args.home, args.binding, UNANSWERED_SYNC_GRACE_SECONDS,
+                          account_state=args.root)
     env = {
         "HOME": str(args.home),
         "USER": "reclaude",
