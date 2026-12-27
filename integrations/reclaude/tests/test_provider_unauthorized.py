@@ -327,6 +327,27 @@ class OverHttp(unittest.TestCase):
         finally:
             self.refuse = None
 
+    def test_proven_login_revocation_keeps_the_device_eligible_for_verified_swap(self):
+        from unittest.mock import patch
+        from native_health import NativeHealth
+        from native_bridge_session import _account_ids
+        config = self.root / ".rec/claude/accounts/123/config"
+        config.mkdir(parents=True)
+        profile = config / ".claude.json"
+        profile.write_text(json.dumps({"oauthAccount": {"organizationUuid": "A", "accountUuid": "X"}}))
+        native = NativeHealth(self.root, 123, account_state=self.root)
+        with patch("native_http.grant_token_revoked", return_value=True), \
+                patch.object(refusals.RefusingSession, "grant_issuer", _account_ids(config), create=True), \
+                patch.object(self.health, "retire_issuer", native.retire_issuer, create=True):
+            status, doc = self.refused(str(uuid.uuid4()))
+        self.assertEqual(status, 503)
+        self.assertNotIn("retry", doc["error"]["details"])
+        self.assertTrue(native.retired_account())
+        self.assertFalse(self.server.latched)
+        self.assertFalse((self.root / "auth-latch.json").exists())
+        profile.write_text(json.dumps({"oauthAccount": {"organizationUuid": "B", "accountUuid": "Y"}}))
+        self.assertFalse(native.retired_account())
+
     def test_confirmed_revocation_survives_hold_and_restart_without_closing_conversation(self):
         from unittest.mock import patch
         with patch('native_http.grant_token_revoked', return_value=True):

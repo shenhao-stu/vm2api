@@ -496,12 +496,16 @@ order. Any other denied retry is reported as before.
 
 A verified 401 has one exception. When the consumed grant, the dispatch
 proxy's first HTTP error and the current CLI's structured provider error
-agree that the same login's OAuth access token was revoked, this seat sets
-its existing persistent authorization latch before replying. It omits the
-same-request retry hint. The latch also stops queued grants. Neither a hold
-timeout nor a restart clears it. Follow the existing authorization recovery
-procedure before returning this seat to service. Other seats, caller
-conversations and already dispatched work are unchanged.
+agree that the same login's OAuth access token was revoked, the worker
+persists an empty marker keyed by a hash of the account UUID under
+`retired-accounts/` in this seat's state directory. It omits the retry hint.
+The marker survives restarts and later swaps. The worker checks it at
+admission and dispatch, the service checks before starting and the
+management agent reports the matching account as unavailable. A different
+login must pass normal verified swap recovery before scheduling resumes.
+A missing identity cannot pass the check. Failure to identify or persist a
+revoked login falls back to the device latch. Device revocations and existing
+latches still require operator recovery. No caller conversation is closed.
 
 ## Native authorization health
 
@@ -1016,3 +1020,19 @@ Recheck the marker before granting a dispatch to a channel that was already
 leased. Other tenants and other sessions remain independent.
 Never turn a provider refusal into a history mismatch, an implicit retry, or a
 new resume point; historical uncertain claims still remain blocked.
+
+### Official quota after a verified replacement
+
+The default quota reader is pinned to a billing account. For a seat with
+verified swap recovery and a carpool quota, an administrator can opt in by
+setting `follow_verified_swap: true` in both the Mac carpool reader and
+the manager's `official_quota` configuration. Set the reader's
+`scope_command` and `publish_command` to run the trusted command
+`publish_verified_quota.py CONFIG scope` and `... CONFIG publish` respectively
+over the existing SSH transport. The reader and publisher check the native
+organization before and after the browser read. The active account in the
+official organization, enabled billing account and original device must
+agree. A change during the read discards the observation. The manager
+checks the native organization again on every refresh. A stale or missing
+sample cannot release a verified swap. The publisher only reads status
+and writes the scoped quota file. It cannot start or resume a seat.

@@ -38,6 +38,48 @@ class NativeHealthTests(unittest.TestCase):
         self.write_state()
         self.health = NativeHealth(self.home, 123)
 
+
+    def test_retired_login_replacement_and_rollback_across_restarts(self):
+        from native_bridge_session import _account_ids
+        from native_service_control import prepare
+        state = self.home / "seat"
+        state.mkdir()
+        config = self.rec / "claude/accounts/123/config"
+        def switch(org, user):
+            (config / ".claude.json").write_text(json.dumps({
+                "oauthAccount": {"organizationUuid": org, "accountUuid": user}}))
+            return _account_ids(config)
+
+        issuer = switch("A", "Alice")
+        health = NativeHealth(self.home, 123, account_state=state)
+        self.assertFalse(health.dispatch_blocked())
+        health.retire_issuer(issuer)
+        health.retire_issuer(issuer)
+        restarted = NativeHealth(self.home, 123, account_state=state)
+        self.assertEqual(restarted.failed_health_checks(), ["native_account_unavailable"])
+        self.assertFalse(restarted.authorization_revoked())
+        self.assertTrue(restarted.dispatch_blocked())
+        with self.assertRaisesRegex(RuntimeError, "native_not_ready"):
+            prepare(state, self.home, 123, "127.0.0.1", 0)
+        switch("B", "Bob")
+        with self.assertRaisesRegex(ValueError, "grant_issuer_changed"):
+            restarted.retire_issuer(issuer)
+        self.assertEqual(restarted.failed_health_checks(), [])
+        self.assertFalse(restarted.dispatch_blocked())
+        prepare(state, self.home, 123, "127.0.0.1", 0)
+        (state / "auth-latch.json").touch()
+        with self.assertRaisesRegex(RuntimeError, "native_not_ready"):
+            prepare(state, self.home, 123, "127.0.0.1", 0)
+        switch("B", "ALICE")
+        self.assertTrue(restarted.dispatch_blocked())
+        self.assertFalse(NativeHealth(self.home, 123, account_state=self.home / "other").dispatch_blocked())
+        (config / ".claude.json").unlink()
+        self.assertTrue(restarted.dispatch_blocked())
+        self.assertIn("native_state_unavailable", restarted.failed_health_checks())
+        self.state["identities"]["claude"]["last_error"] = {"code": "device_revoked"}
+        self.write_state()
+        self.assertIn("native_device_revoked", restarted.failed_health_checks())
+
     def tearDown(self):
         self.temp.cleanup()
 

@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import re
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -117,7 +118,7 @@ def relay_usage(config, now=None):
             "unpriced_requests": count - priced, "first_at": first}
 
 
-def official_quota(config, now=None):
+def official_quota(config, now=None, *, native_org=None):
     """A billing reader publishes a scoped snapshot, without web credentials."""
     source = config.get("official_quota")
     if not source:
@@ -125,8 +126,15 @@ def official_quota(config, now=None):
     try:
         with Path(source["path"]).open() as stream:
             data = json.loads(stream.read(2048))
-        if (data["binding"], data["org_id"], data["account_id"]) != (
-                config["binding"], source["org_id"], source["account_id"]):
+        if (data["binding"], data["org_id"]) != (config["binding"], source["org_id"]):
+            return None
+        if source.get("follow_verified_swap") is True:
+            if (not re.fullmatch("[0-9a-f]{16}", native_org or "")
+                    or data.get("native_org") != native_org
+                    or type(data["account_id"]) is not int or data["account_id"] <= 0
+                    or data["account_id"] != data.get("current_account_id")):
+                return None
+        elif data["account_id"] != source["account_id"]:
             return None
         used, limit = data["used_usd"], data["quota_usd"]
         if any(type(n) not in (float, int) or not math.isfinite(n) for n in (used, limit)):
@@ -187,7 +195,7 @@ def metered_since(config, since_ms, now_ms):
         return None
 
 
-def seat_quota(config, now=None):
+def seat_quota(config, now=None, *, native_org=None):
     """Seat usage for scheduling decisions.
 
     The official reading is used while it is fresh. The reader depends on a
@@ -196,7 +204,7 @@ def seat_quota(config, now=None):
     only the cost metered in the new cycle counts.
     """
     now_ms = int((now if now is not None else time.time()) * 1000)
-    official = official_quota(config, now_ms / 1000)
+    official = official_quota(config, now_ms / 1000, native_org=native_org)
     if not official:
         return None
     limit, reset = official["quota_usd"], official["resets_at_ms"]
@@ -291,14 +299,15 @@ class Manager:
             self.recovery.arm(swap, r)
         guard = (guard_status(self.config, r.get("exit_guard") or {})
                  if self.config.get("guard_source") == "runtime" else guard_status(self.config))
-        seat = seat_quota(self.config)
+        scope = (r.get("account") or {}).get("org")
+        seat = seat_quota(self.config, native_org=scope)
         sub = self._pause_exhausted_seat(seat, sub)
         result = {"id": self.config["id"], "name": self.config["name"],
                   "node": self.config["node"], "kind": "reclaude_native",
                   "binding": self.config["binding"], "sub_account": self.config["sub_account"],
                   "concurrency": self.config["concurrency"], "models": self.config["models"],
                   "observed_at": time.time(), "runtime": r, "guard": guard,
-                  "usage": relay_usage(self.config), "official_quota": official_quota(self.config),
+                  "usage": relay_usage(self.config), "official_quota": official_quota(self.config, native_org=scope),
                   "seat_quota": seat, "seat_quota_paused": self.seat_pause.exists(),
                   "upstream_swap": swap,
                   "sub": sub, "authorization_latched": (self.root / "authorization-latch.json").exists()}
