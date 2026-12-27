@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from adapter import Limits, Rejection, RelayHandler, RelayServer, load_relay_key, request_trace, validate_body
 from native_bridge_session import (ContractError, NativeProviderError, NativeRateLimit, PromptTooLong, RequestRejected,
                                    Session, Turn)
-from native_bridge_session import ProviderRefusal, ProviderUnauthorized, _account_ids
+from native_bridge_session import ProviderRefusal, ProviderUnauthorized, grant_token_revoked, _account_ids
 from native_closed_sessions import CODE as SESSION_CLOSED, ClosedSessions
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
@@ -1085,6 +1085,15 @@ class NativeHandler(RelayHandler):
                 session.suspended = True
                 session.close(graceful=True)
         except Exception as exc:
+            if isinstance(exc, ProviderUnauthorized) and grant_token_revoked(session):
+                # Use the existing seat-local, restart-safe authorization latch.
+                # Management pauses only this seat. Never close a caller session.
+                record["oauth_token_revoked"] = True
+                try:
+                    self.server.latch()
+                except OSError:
+                    # latch() blocks admission in memory before attempting disk I/O.
+                    record["auth_latch_write_failed"] = True
             if session and not isinstance(exc, RequestRejected):
                 session.failed = True
                 session.close()
@@ -1165,6 +1174,9 @@ class NativeHandler(RelayHandler):
                 status, code, error_details = 400, PROMPT_TOO_LONG, None
                 record.pop("no_replay", None)
                 record["prompt_limit"] = too_long
+            elif not committed and record.get("oauth_token_revoked"):
+                # No automatic retry hint for a confirmed credential revocation.
+                record.update(native_error=code, retry_same_request=False)
             elif not committed and isinstance(exc, ProviderUnauthorized):
                 # The provider refused the login of the account behind this seat on
                 # the one request sent: nothing ran and nothing was counted. That is
@@ -1381,7 +1393,7 @@ def main():
     def factory(directory, body):
         session = build_session(directory, body)
         session.usage_observer = observers.get("usage")
-        session.dispatch_blocked = health.dispatch_blocked
+        session.dispatch_blocked = lambda: server.latched or health.dispatch_blocked()
         return session
 
     def build_session(directory, body):
@@ -1416,7 +1428,7 @@ def main():
             session_budget_usd=args.session_budget_usd,
         )
         session.usage_observer = observers.get("usage")
-        session.dispatch_blocked = health.dispatch_blocked
+        session.dispatch_blocked = lambda: server.latched or health.dispatch_blocked()
         return session
 
     def proof():

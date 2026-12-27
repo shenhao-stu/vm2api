@@ -494,6 +494,15 @@ time its health shows the account's state. The conversation is not closed, and
 the same request is admitted here again, at most twice, once the account is in
 order. Any other denied retry is reported as before.
 
+A verified 401 has one exception. When the consumed grant, the dispatch
+proxy's first HTTP error and the current CLI's structured provider error
+agree that the same login's OAuth access token was revoked, this seat sets
+its existing persistent authorization latch before replying. It omits the
+same-request retry hint. The latch also stops queued grants. Neither a hold
+timeout nor a restart clears it. Follow the existing authorization recovery
+procedure before returning this seat to service. Other seats, caller
+conversations and already dispatched work are unchanged.
+
 ## Native authorization health
 
 The account credentials, `claude/current` and daemon binding set must agree with
