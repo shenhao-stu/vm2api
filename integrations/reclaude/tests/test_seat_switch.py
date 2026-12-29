@@ -427,6 +427,11 @@ class SeatSwitch(unittest.TestCase):
         status, said = self.a.post(self.ask(*history), GatewayRefusal(turns=2))
         self.assertEqual((status, said['code'], said['details']['retry'], said['details']['unbilled']),
                          (503, 'native_upstream_gateway_error', 'same_request', True))
+        for seat, switched_on in ((self.a, True), (self.b, False)):
+            connection = http.client.HTTPConnection(*seat.server.server_address, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request('GET', '/healthz')
+            self.assertIs(json.loads(connection.getresponse().read())['gateway_failover'], switched_on)
         kept = self.b.turn(self.ask(*history), [thinking('signed-by-b'), text('second')])
         # The next request, back at the seat that has no answer to the last one.
         self.a.turn(self.ask(*history, kept, user('three')), [text('third')])

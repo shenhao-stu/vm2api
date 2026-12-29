@@ -173,3 +173,89 @@ audited requests of all seats (2026-11-03 to 12-28) the same request came again
 about 940 times, all within one hour of its end but for one after 2.0 and one
 after 7.9 hours. It is also longer than an answer is kept to serve a repeat (30
 minutes) and than a request may run (10 minutes).
+
+## Cold start after a reboot
+
+`cold-start/` holds a host script and two unit overrides, the same for every
+seat, and an example of the one file each seat has of its own. They are not
+installed anywhere yet (2026-12-29).
+
+What went wrong on 2026-12-18: the containers came back by themselves, their
+daemon did not (PID 1 is `sleep`), and two workers started on the healthy state
+the last daemon had written. The units of two seats gave up and are
+`failed` to this day. The ingress units named the namespaces of the old
+containers.
+`prepare` no longer accepts such a state, so **after a reboot no worker starts
+until something has started the daemon**. Install both together.
+
+The order, each step waiting for the one before it:
+
+1. The exit container and the seat's container are running. The script waits
+   two minutes for each and starts neither. Containers with restart policy `no`
+   are started by hand, the exit first.
+2. `/run/reclaude-seats/<ingress>.netns` is linked to the container's present
+   namespace. If it was another one, the ingress is stopped (it holds the old
+   one) and its socket started again.
+3. `native_service_control.py daemon`: with no daemon alive, the seat's exit is
+   compared with `EXIT_IP` and the versioned executable is started with
+   `RECLAUDE_AUTO_UPDATE=0`. A running daemon is left as it is. Two are left to
+   a person, as is a seat with an authentication latch. Nothing is ever killed.
+4. The daemon has synced since its own start and health passes (90 seconds).
+5. `prepare`, then the HTTP worker.
+6. **A person** looks at the seat and resumes it in the manager. No script
+   touches scheduling or `management-paused`.
+
+Install after the seat has the worker files of this version, one seat at a time,
+with the seat paused in Sub2API and its worker stopped:
+
+```sh
+install -m 755 cold-start/reclaude-seat-start /usr/local/sbin/
+install -d -m 700 /etc/reclaude-seats
+install -m 600 cold-start/seat.env.example /etc/reclaude-seats/<seat>.env   # then fill it in
+install -D -m 644 cold-start/95-cold-start.conf /etc/systemd/system/reclaude-native-http-<seat>.service.d/95-cold-start.conf
+install -D -m 644 cold-start/95-ingress-netns.conf /etc/systemd/system/<ingress>.service.d/95-ingress-netns.conf
+systemctl daemon-reload
+systemctl show -p NetworkNamespacePath --value <ingress>.service    # /run/reclaude-seats/<ingress>.netns
+/usr/local/sbin/reclaude-seat-start reclaude-native-http-<seat>     # by hand once: it must end with 0
+systemctl start reclaude-native-http-<seat>.service
+```
+
+`<seat>` is what follows `reclaude-native-http-` in the unit. `WORK` and the name
+of the ingress differ between seats: read them from the units. A unit that is not
+enabled is started by hand, or enabled. A worker that had failed before needs
+`systemctl reset-failed` first. The units have not been loaded by a real systemd
+yet; try them on a seat that serves nobody.
+
+To undo: remove both overrides, `systemctl daemon-reload`, and restart the
+ingress and the worker. The unit's own `prepare` line and the namespace of
+`90-netns.conf` apply again; that one is right only until the container
+starts anew.
+
+## Let a proved 502 go to another account
+
+`--gateway-failover` (see NATIVE-CLI.md) is off in the code. The user decided on
+2026-12-29 to switch it on, with one change of seat per request at the most. The
+seat cannot count where a request has been, so the gateway has to.
+
+**The gateway first, the seats after it.** With a seat switched on and no limit
+in the gateway, one request could go through ten accounts, which is Sub2API's
+default. Before the first seat, read back on the gateway that a 503
+`native_upstream_gateway_error` moves a request to another account once and that
+a second one is returned to the caller.
+
+Per seat, paused and with its worker stopped:
+
+1. Add `--gateway-failover` to the end of the last `ExecStart` that applies:
+   `systemctl cat reclaude-native-http-<seat>` shows it, today in
+   `99-reclaude-213.conf`. Do not add a second override with a copy of the line.
+2. `systemctl daemon-reload`, start the worker.
+3. The seat's `/healthz` (`health_url` in its management configuration) says
+   `"gateway_failover": true`. This is what the running worker does, not what a
+   file says.
+4. Resume the seat. From then on such a turn has `"status": 503` and
+   `"gateway_failover": true` in `state/audit.jsonl`; without the option it is a
+   400. The seat takes the conversation's next request as usual, whether another
+   seat answered the last one or none did (`tests/test_seat_switch.py`).
+
+To switch it off for one seat, remove the word and repeat steps 2 and 3
+(`false`). To roll the gateway back, switch it off on **every** seat first.

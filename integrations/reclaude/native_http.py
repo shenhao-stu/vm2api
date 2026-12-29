@@ -658,6 +658,7 @@ class NativeHandler(RelayHandler):
             "memory_high_bytes": self.server.memory_high_bytes,
             "host_memory_low_bytes": self.server.host_memory_low_bytes,
             "history_import_enabled": self.server.pool.allow_history_import,
+            "gateway_failover": self.server.gateway_failover,
             "launch_backoff": self.server.launches.snapshot(),
             "plan_usage": self.server.usage.snapshot(),
             "performance": self.server.performance.snapshot(),
