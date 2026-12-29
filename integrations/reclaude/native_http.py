@@ -25,7 +25,7 @@ from native_bridge_session import ProviderRefusal, ProviderUnauthorized, grant_t
 from native_closed_sessions import CODE as SESSION_CLOSED, ClosedSessions
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
-from native_health import NativeHealth, UNANSWERED_SYNC_GRACE_SECONDS, validate_official
+from native_health import DAEMON_STALE, NativeHealth, UNANSWERED_SYNC_GRACE_SECONDS, validate_official
 from native_bridge_session import REQUEST_FIELDS, history_shape, signature, unknown_field_message, with_inline_tools
 from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
 from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
@@ -36,8 +36,8 @@ from native_performance import PerformanceWindow
 from native_prompt_limit import CODE as PROMPT_TOO_LONG, LongPrompts
 from native_body_delta import FIELDS as BODY_FIELDS, HEADER as BODY_HEADER, KEPT as BODY_KEPT, STORED as BODY_STORED
 from native_body_delta import MISMATCH as BODY_MISMATCH, BodyStore
-from native_retention import Retention
-from native_usage import UsageStore, UsageSync, probe as usage_probe
+from native_retention import Retention, lost_channels
+from native_usage import UsageProbeError, UsageStore, UsageSync, windows_from_report, probe as usage_probe
 from native_web_search import Searches, SearchSession, server_tool
 
 # Refusals that start nothing and clear once another turn on this relay ends.
@@ -88,6 +88,7 @@ class NativeServer(RelayServer):
         profile=None,
         body_delta=True,
         keep_alive_seconds=0,
+        gateway_failover=False,
     ):
         if type(memory_high_bytes) is not int or memory_high_bytes < 0:
             raise ValueError("invalid_memory_high_bytes")
@@ -145,11 +146,14 @@ class NativeServer(RelayServer):
         # Bodies a gateway asked to have kept, so that its next body can arrive as what differs.
         self.bodies = BodyStore(root / "bodies") if body_delta else None
         self.maintenance_error = None
+        # Conversations this relay can only refuse; see native_lost_conversations.py.
+        self.lost_conversations, self.lost_due = None, 0
         self.tenant = hashlib.sha256(key.encode()).hexdigest()
         self.require_principal = require_principal
         self.proof = proof
         self.profile = profile
         self.allow_prewarm = allow_prewarm
+        self.gateway_failover = gateway_failover
         self.stop_reaper = threading.Event()
         self.max_requests = max_requests
         self.accepted = 0
@@ -158,7 +162,7 @@ class NativeServer(RelayServer):
         self.management_pause = root / "management-paused"
         self.replies = ReplyCache(root / "replies")
         self.closed = ClosedSessions(root / "closed-sessions.json")
-        self.refusals = RefusalHold()
+        self.refusals = RefusalHold(evidence_required=profile is not None)
         self.long_prompts = LongPrompts()
         self.launches = LaunchBackoff()
         self.performance = PerformanceWindow()
@@ -167,8 +171,9 @@ class NativeServer(RelayServer):
         self.usage = UsageStore(root / "usage-windows.safe.json", usage_sync_seconds)
         self.usage_sync = None
         if read_usage is not None:
-            self.usage_sync = UsageSync(self.usage, read_usage, self.usage_ready,
-                                        root / "usage-sync.request", usage_sync_seconds)
+            self.usage_sync = UsageSync(self.usage, lambda: self.take_reading(read_usage), self.usage_ready,
+                                        root / "usage-sync.request", usage_sync_seconds,
+                                        awaited=self.refusals.reading_due)
             self.usage_sync.start()
         # A caller whose turn may belong to a busy channel, or whose relay has no
         # free CLI or memory, waits here for a bounded time instead of being refused.
@@ -189,9 +194,38 @@ class NativeServer(RelayServer):
 
     def usage_ready(self):
         """A reading starts a CLI of its own: not while launches are paused or memory is short."""
+        launches = self.launches.snapshot()
         return (not self.latched and not self.relay.failed_health_checks()
-                and not self.launches.snapshot()["failures"]
+                and not launches["retry_in_seconds"] and not launches["probing"]
                 and not self.short_of_memory())
+
+    def take_reading(self, read):
+        """One /usage reading: the provider's answer to this account through the seat's own CLI.
+
+        After a refused turn it is the evidence that ends the hold. After refused launches it
+        is the one launch on trial.
+
+        A request is that launch while requests come. A manager or a pool that sends none here
+        would leave the pause standing for good (33871, 2026-12-23: 2 h 45 min), so the reading
+        that falls due anyway may end it. None is taken earlier for this. A whole report means
+        that the CLI started and the provider answered this account; anything else lengthens
+        the pause, as a refused request does.
+        """
+        epoch = self.launches.admit()[0] if self.launches.snapshot()["failures"] else 0
+        if epoch is None:
+            raise UsageProbeError("usage_probe_launches_paused")
+        asked_at = self.refusals.clock()
+        try:
+            report = read()
+            windows_from_report(report, 0)
+        except BaseException:
+            if epoch:
+                self.launches.failed(epoch)
+            raise
+        if epoch:
+            self.launches.succeeded()
+        self.refusals.proved(asked_at)
+        return report
 
     def reap(self):
         while not self.stop_reaper.wait(30):
@@ -219,6 +253,12 @@ class NativeServer(RelayServer):
         self.maintenance_error = error
         if self.bodies is not None:
             self.bodies.sweep()
+        if time.monotonic() >= self.lost_due:
+            self.lost_due = time.monotonic() + 600
+            try:
+                self.lost_conversations = len(lost_channels(self.pool.root))
+            except OSError:
+                self.lost_conversations = None
         # Not while a release holds this relay: it compares the grants and receipts
         # before and after its restart, and they must be the same files.
         held = self.retention is None or self.management_pause.exists()
@@ -618,9 +658,11 @@ class NativeHandler(RelayHandler):
             "memory_high_bytes": self.server.memory_high_bytes,
             "host_memory_low_bytes": self.server.host_memory_low_bytes,
             "history_import_enabled": self.server.pool.allow_history_import,
+            "gateway_failover": self.server.gateway_failover,
             "launch_backoff": self.server.launches.snapshot(),
             "plan_usage": self.server.usage.snapshot(),
             "performance": self.server.performance.snapshot(),
+            "lost_conversations": self.server.lost_conversations,
         })
 
     def caller_gone(self):
@@ -718,7 +760,8 @@ class NativeHandler(RelayHandler):
                     and not server.management_pause.exists()
                     and not server.maintenance_error
                     and server.refusals.admit() is not None
-                    and not server.relay.failed_health_checks() and server.proof()
+                    # A dead daemon cannot start a turn. Whose the finished answer is stays the same.
+                    and server.relay.failed_health_checks() in ([], [DAEMON_STALE]) and server.proof()
                     and server.closed.get(scope) is None
                     and not self.policy_closed(scope)
                     and account == server.reply_account())
@@ -769,6 +812,32 @@ class NativeHandler(RelayHandler):
         except OSError:
             record["status"] = 499
         return True
+
+    def refuse_running(self, record, body):
+        """Before any refusal that a pool takes as leave to run the request elsewhere.
+
+        A repeat of a request that is running here is not one of those: it was dispatched
+        and will be paid for, whatever has become of the seat since, and whether or not its
+        account can still be read. Its caller gets the 429 of a busy conversation, which
+        moves nothing to another account, and tries again.
+        """
+        for request, account in self.server.replies.running_in(record["session_pool_key"]):
+            if request == reply_signature(body, account):
+                raise Rejection(429, "session_busy")
+
+    def refuse_unready(self, record, failed, tenant, body, original_body):
+        """The 503 of an unready seat.
+
+        Where only the daemon died the account is in order. A request this seat has already
+        run is then answered as before: from the finished turn, or with the refusal to run it
+        twice.
+        """
+        record["readiness_failures"] = failed
+        self.refuse_running(record, original_body)
+        claim = self.server.pool.claim(tenant, body) if failed == [DAEMON_STALE] else None
+        if claim in REPLAYABLE:
+            raise RequestRejected(claim)
+        raise Rejection(503, "native_not_ready")
 
     def do_POST(self):
         self.request_body_read = False
@@ -893,22 +962,19 @@ class NativeHandler(RelayHandler):
             failed = self.server.relay.failed_health_checks()
             if "native_device_revoked" in failed:
                 self.server.latch()
-            if failed or not self.server.proof():
-                record["readiness_failures"] = failed or ["official_proof_unavailable"]
-                raise Rejection(503, "native_not_ready")
             account = self.server.reply_account()
-            if account is None:
-                record["readiness_failures"] = ["native_identity_not_ready"]
-                raise Rejection(503, "native_not_ready")
-            if not prewarm:
+            if account is not None and not prewarm:
                 request_signature = reply_signature(original_body, account)
+            if failed or not self.server.proof():
+                self.refuse_unready(record, failed or ["official_proof_unavailable"], tenant, body, original_body)
+            if account is None:
+                self.refuse_unready(record, ["native_identity_not_ready"], tenant, body, original_body)
             hold_token = self.server.refusals.admit()
             if hold_token is None:
                 # The provider has just refused a turn here outright. A turn sent
                 # now would be refused too and its conversation closed with it;
                 # the 503 of an unready seat lets a pool use another account.
-                record["readiness_failures"] = [REFUSAL_HOLD]
-                raise Rejection(503, "native_not_ready")
+                self.refuse_unready(record, [REFUSAL_HOLD], tenant, body, original_body)
             closed = None if prewarm else self.server.usage.closed_window(body["model"])
             if closed is not None:
                 # The account's own window is closed and its reading is recent. The
@@ -917,6 +983,7 @@ class NativeHandler(RelayHandler):
                 # lets a pool continue the same request on another account.
                 if self.serve_replay(body, record, "native_rate_limit", started, account, request_signature):
                     return
+                self.refuse_running(record, original_body)
                 record["quota_admission"] = closed[0]
                 raise QuotaClosed(body["model"], *closed)
             launch_epoch, launch_wait = self.server.launches.admit()
@@ -930,6 +997,7 @@ class NativeHandler(RelayHandler):
                 # The pause is about starting CLIs. A conversation whose own CLI
                 # is already running starts nothing, so it is still served. Its
                 # outcome neither ends nor lengthens the pause.
+                self.refuse_running(record, original_body)
                 if prewarm or not self.server.pool.running(tenant, body):
                     raise Rejection(503, LAUNCH_REFUSED)
                 record["launch_backoff_bypassed"] = True
@@ -979,7 +1047,7 @@ class NativeHandler(RelayHandler):
                 ):
                     raise Rejection(429, "canary_budget_consumed")
                 self.server.accepted += 1
-            reply_key = self.server.replies.begin(record["session_pool_key"], request_signature)
+            reply_key = self.server.replies.begin(record["session_pool_key"], request_signature, account)
             iterator = session.request(body)
             first = next(iterator)
             record["first_event_ms"] = round((time.monotonic() - started) * 1000)
@@ -1209,6 +1277,12 @@ class NativeHandler(RelayHandler):
                     status = 400
                     error_details = {**error_details, "retry": "same_request"}
                     record["retry_same_request"] = True
+                    if self.server.gateway_failover:
+                        # Unless the operator has accepted what cannot be seen from here: the
+                        # provider may have worked on the turn before its gateway gave up. Then
+                        # the 503 of a refused login: a pool continues on another account.
+                        status = 503
+                        error_details["unbilled"] = record["gateway_failover"] = True
                 elif (isinstance(exc, NativeRateLimit) and upstream_status is None
                         and (reset_seconds := quota_failover(session, exc)) is not None):
                     # The provider refused the turn at its usage window: nothing was
@@ -1352,6 +1426,7 @@ def main():
     # After this many seconds without a reading the relay reads /usage through a CLI
     # of its own; turns count as readings. 0 reads only on request.
     p.add_argument("--usage-sync-seconds", type=int, default=1800)
+    # Without the reader nothing but a restart ends the hold after an outright refusal.
     p.add_argument("--no-usage-sync", action="store_true")
     # A caller's web search is run by a CLI of its own with the CLI's WebSearch tool.
     # With --no-web-search such a request is refused, as before 2026-12-14.
@@ -1363,6 +1438,9 @@ def main():
     # A gateway may send a body as what differs from one this relay kept for it.
     # With --no-body-delta nothing is kept and every body arrives whole.
     p.add_argument("--no-body-delta", action="store_true")
+    # A turn the provider's gateway refused with 502 or 503, with nothing produced or counted,
+    # may then be run by a pool on another account. Without it the caller has to send it again.
+    p.add_argument("--gateway-failover", action="store_true")
     # A streamed answer leaves its connection open this long for the gateway's next request.
     # Longer than a gateway keeps an idle connection itself (90 seconds); 0 closes every one.
     p.add_argument("--keep-alive-seconds", type=int, default=150)
@@ -1378,7 +1456,7 @@ def main():
     limits = Limits(models=tuple(args.model), concurrency=args.concurrency,
                     body_bytes=args.max_body_mib * 1024 * 1024)
     health = NativeHealth(args.home, args.binding, UNANSWERED_SYNC_GRACE_SECONDS,
-                          account_state=args.root)
+                          account_state=args.root, proc="/proc")
     env = {
         "HOME": str(args.home),
         "USER": "reclaude",
@@ -1480,6 +1558,7 @@ def main():
         profile=args.home / ".rec/claude/accounts" / str(args.binding) / "config",
         body_delta=not args.no_body_delta,
         keep_alive_seconds=args.keep_alive_seconds,
+        gateway_failover=args.gateway_failover,
     )
     observers["usage"] = server.usage.observe_turn
 

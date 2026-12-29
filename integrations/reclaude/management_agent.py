@@ -19,6 +19,20 @@ def run(args, timeout=15):
     return subprocess.check_output(args, text=True, timeout=timeout).strip()
 
 
+# What systemd says of a unit that runs, and of one that has stopped. One that is starting or
+# stopping, and an answer systemd did not give, are neither: the caller is told None.
+UNIT_STATES = {"active": True, "reloading": True, "inactive": False, "failed": False}
+
+
+def unit_active(unit):
+    # The exit code is no answer: it is not 0 either when systemd cannot be asked.
+    try:
+        answer = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return UNIT_STATES.get(answer.stdout.strip())
+
+
 def health(config):
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(config["health_url"], timeout=5) as response:
@@ -42,7 +56,7 @@ def account_windows(config):
 
 
 # What the worker reports about itself and is passed on as it is: bounded figures only.
-WORKER_REPORTS = ("plan_usage", "performance", "pool", "launch_backoff")
+WORKER_REPORTS = ("plan_usage", "performance", "pool", "launch_backoff", "provider_refusal")
 
 
 def exit_addresses(config):
@@ -123,13 +137,14 @@ def daemon_observation(state):
 def status(config):
     native = NativeHealth(config["home"], config["binding"], account_state=config["state_dir"])
     inspection = json.loads(run(["docker", "inspect", config["container"]]))[0]
-    active = subprocess.run(["systemctl", "is-active", "--quiet", config["unit"]]).returncode == 0
+    active = unit_active(config["unit"])
     state = native.state()
-    h = health(config) if active else {"ok": False, "active_requests": 0}
+    h = {"ok": False, "active_requests": 0} if active is False else health(config)
     failed = native.failed_health_checks()
     reports = {key: h[key] for key in WORKER_REPORTS if isinstance(h.get(key), dict)}
-    if type(h.get("execution_slots")) is int:
-        reports["execution_slots"] = h["execution_slots"]
+    for key in ("execution_slots", "lost_conversations"):
+        if type(h.get(key)) is int:
+            reports[key] = h[key]
     sync = account_sync_status(state, failed, h) if active else None
     if sync and state == native.state():
         reports["account_sync"] = sync
@@ -176,7 +191,8 @@ def execute(config, action):
         was_paused = pause.exists()
         pause.touch(mode=0o600)
         until = time.monotonic() + 55
-        while before["http_active"]:
+        # A worker that answers is drained, whether or not systemd could say that it runs.
+        while before["http_active"] or before["http_active"] is None and "pool" in before:
             h = health(config)
             pending = h.get("pool", {}).get("pending_tools_sessions")
             if type(pending) is not int or pending != 0:

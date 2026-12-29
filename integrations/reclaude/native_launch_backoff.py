@@ -3,7 +3,8 @@
 A launch whose policy stays unconfirmed sends the provider dozens of rejected
 calls and cannot succeed until the provider answers again. After such a launch
 the relay refuses requests for a growing pause, then admits a single probe: the
-probe's outcome either clears the pause or doubles it.
+probe's outcome either clears the pause or doubles it. The probe is the next
+request, or the relay's own /usage reading if that falls due first.
 """
 
 import math

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   canResumeSchedule,
+  canStopRelay,
+  canSyncUsage,
   relayAvailability,
   relayState,
   relayTone,
@@ -247,6 +249,53 @@ describe('seat health', () => {
       'seat_quota:caution',
       'launch:warn',
     ])
+  })
+
+  it('does not call a worker stopped when its state is not known', () => {
+    const relay = relayFixture({ runtime: { http_active: null } })
+    expect(relayState(relay, NOW)).toBe('Worker 状态未知')
+    expect(relayAvailability(relay, NOW)).toBe('unknown')
+    expect(
+      healthChecks(relay).find((check) => check.key === 'worker')
+    ).toMatchObject({ cls: 'none', text: 'Worker 状态未知' })
+    expect(canStopRelay(relay)).toBe(true)
+    expect(canResumeSchedule(relay)).toBe(false)
+    const stopped = relayFixture({ runtime: { http_active: false } })
+    expect(relayState(stopped, NOW)).toBe('已暂停')
+  })
+
+  it('says that a refused seat waits for a reading, and lets one be asked for', () => {
+    const worker = (holding: boolean) => {
+      const relay = relayFixture({
+        runtime: {
+          http_ready: false,
+          provider_refusal: { holding, seconds_left: 0 },
+        },
+      })
+      expect(canSyncUsage(relay)).toBe(true)
+      expect(canResumeSchedule(relay)).toBe(false)
+      return healthChecks(relay).find((check) => check.key === 'worker')
+    }
+    expect(worker(true)).toMatchObject({ cls: 'warn', text: '上游拒绝后停接' })
+    expect(worker(false)).toMatchObject({ cls: 'warn', text: 'Worker 未就绪' })
+  })
+
+  it('says why the manager stopped scheduling a seat that could not serve', () => {
+    const notice = (faults: string[]) =>
+      seatNotices(
+        relayFixture({ seat_fault_pause: { at: NOW / 1000, faults } }),
+        NOW
+      ).find((item) => item.key === 'seat_fault')
+    expect(notice(['daemon_stale', 'launch_failures'])?.text).toBe(
+      '席位无法服务，已自动停调：守护进程无心跳、CLI 连续启动失败'
+    )
+    expect(notice(['http_stopped'])?.hint).toBe('启动后需人工恢复调度')
+    expect(notice([])?.text).toContain('原因读不到')
+    expect(
+      seatNotices(relayFixture({ seat_fault_pause: null }), NOW).some(
+        (item) => item.key === 'seat_fault'
+      )
+    ).toBe(false)
   })
 
   it('reads the upstream swap record from the relay item or, on older backends, from runtime', () => {

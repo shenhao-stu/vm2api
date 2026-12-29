@@ -1,5 +1,6 @@
 """Loopback management API using the existing main panel's live admin auth."""
 import argparse
+from contextlib import suppress
 import http.server
 import json
 import os
@@ -21,6 +22,8 @@ ONBOARDING = PREFIX + "/onboarding"
 # only after ten minutes as not known.
 READ_EVERY, READ_AGAIN = 30, (5, 10, 15)
 CURRENT_SECONDS, STANDS_SECONDS = 90, 600
+# Readings failed in a row, about two minutes of them, before that is written down once.
+UNREAD_ALERT = 8
 
 
 def panel_admin(url, authorization):
@@ -46,6 +49,10 @@ def read_relay(manager, failures=0):
     except Exception as error:
         if getattr(error, "code", None) not in UNREAD:
             manager.cached = None  # it was reached, and something is wrong there
+        if failures + 1 == UNREAD_ALERT:
+            # Not known to be the seat's fault: its scheduling stays as it is, and someone should look.
+            with suppress(OSError):
+                manager.record("seat_state_unknown", unread=failures + 1)
         return failures + 1, READ_AGAIN[min(failures, len(READ_AGAIN) - 1)]
     if failures and before:
         seconds = round(time.time() - before["observed_at"])

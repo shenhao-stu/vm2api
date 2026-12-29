@@ -489,8 +489,12 @@ zero tokens, CLI totals equal to the earlier completed turns, and the dispatch
 proxy's `first-error.json` agreeing where it exists), the caller gets `503
 native_account_unauthorized_not_ready` with `retry: same_request`. A pool
 continues the same request on another account. The seat takes nothing new for
-the refusal hold (180 s, doubling while refusals follow each other), by which
-time its health shows the account's state. The conversation is not closed, and
+the refusal hold: 180 s at least, doubling while refusals follow each other, and
+then until its own CLI has read a whole `/usage` report that it asked for after
+the last refusal. The reading that falls due next is taken at the end of that
+time, and the interval runs from there; while it fails, the next follows after
+7.5, 15 and then every 30 minutes. `sync_usage` in the console asks for one at
+once. With `--no-usage-sync`, or an interval of 0, nothing is read by itself. The conversation is not closed, and
 the same request is admitted here again, at most twice, once the account is in
 order. Any other denied retry is reported as before.
 
@@ -838,6 +842,21 @@ a quota window or replace the first status. The public error retains
 `native_request_consumed_no_replay`. An exact retry of an indexed claim
 without a terminal receipt also returns a non-retryable 400.
 This receipt records dispatch, not upstream billing.
+
+A 502 or 503 with the full proof of `unbilled_gateway_failure` (a single
+attempt refused at the response headers, no stream event, zero tokens on the
+turn, CLI totals equal to the earlier completed turns) is `400
+native_upstream_gateway_error` with `details.retry = "same_request"`: the
+caller may send it again, at most twice per conversation on this seat. With
+`--gateway-failover` it is a 503 with `unbilled: true` as well, and a pool
+continues the same request on another account. The option is off by default.
+The proof is what this side can see. It cannot show whether the provider had
+begun on the turn before its gateway gave up: of 105 such refusals half came
+36 seconds or more after the dispatch (2026-12). The audit files of all seats
+hold 320 with the full proof (2026-11-20 to 12-19). In 93 the same request was
+answered later on the same seat, and each of those answers wrote prompt cache. A 504, or anything less than
+the full proof, stays consumed. This seat cannot count the accounts a request
+has been to; the pool in front must limit that.
 
 For a fresh instruction, retain the local conversation and let the shared pool
 choose an available account. If the original session remains held, Claude Code

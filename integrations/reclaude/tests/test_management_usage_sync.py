@@ -46,18 +46,19 @@ class AgentUsage(unittest.TestCase):
         inspection = '[{"State": {"Running": true, "StartedAt": "t"}, "HostConfig": {"Memory": 1}}]'
         health = {"ok": True, "active_requests": 2, "plan_usage": PLAN, "performance": {"requests": 3},
                   "pool": {"capacity": 10}, "launch_backoff": {"failures": 0}, "execution_slots": 10,
+                  "lost_conversations": 35,
                   "models": ["m"], "unexpected": {"x": 1}, "performance_text": "not a report"}
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(agent, "run", return_value=inspection), patch.object(agent, "health", return_value=health), \
                 patch.object(agent.subprocess, "run") as active, patch.object(agent, "NativeHealth") as native:
-            active.return_value.returncode = 0
+            active.return_value.stdout = "active\n"
             native.return_value.state.return_value = {"daemon": {"pid": 7, "started_at_ms": 8}}
             native.return_value.failed_health_checks.return_value = []
             native.return_value.authorization_revoked.return_value = False
             result = agent.status({"home": directory, "binding": 1, "container": "c", "unit": "u",
                                    "state_dir": directory, "auth_latches": []})
-        self.assertEqual((result["plan_usage"], result["performance"], result["pool"], result["execution_slots"]),
-                         (PLAN, {"requests": 3}, {"capacity": 10}, 10))
+        self.assertEqual((result["plan_usage"], result["performance"], result["pool"], result["execution_slots"],
+                          result["lost_conversations"]), (PLAN, {"requests": 3}, {"capacity": 10}, 10, 35))
         self.assertNotIn("unexpected", result)
         self.assertNotIn("models", result)
         self.assertEqual((result["http_ready"], result["active_requests"]), (True, 2))
@@ -113,6 +114,15 @@ class ManagerUsage(unittest.TestCase):
         self.f.r["http_ready"] = True
         self.f.s["schedulable"] = False
         self.assertIs(self.f.action("sync_usage")["sub"]["schedulable"], False)
+
+    def test_a_seat_that_waits_for_a_reading_may_be_asked_for_one(self):
+        # It holds after a refusal, so it is not ready, and nothing but this reading ends that.
+        self.f.r.update(http_ready=False, provider_refusal={"holding": False})
+        with self.assertRaises(ManagementError):
+            self.f.action("sync_usage")
+        self.f.r["provider_refusal"] = {"holding": True, "awaits_reading": True}
+        self.f.action("sync_usage")
+        self.assertEqual([c for c in self.f.calls if c[1] == "sync_usage"], [("runtime", "sync_usage")])
 
 
 if __name__ == "__main__":

@@ -2256,7 +2256,10 @@ class Session:
         return True
 
     def tool_results_need_restart(self, blocks, results):
-        return any(b.get("type") == "text" for b in blocks) or any(
+        # What the caller put beside its results (text, an image, a document) has no place in
+        # the answer to an MCP call. Text alone was taken until 2026-12-29: an image stopped six
+        # conversations on four seats, some until the user went back a few messages.
+        return any(b.get("type") != "tool_result" for b in blocks) or any(
             c["type"] != "text" for result in results.values() for c in result["content"]
         )
 
@@ -2363,13 +2366,13 @@ class Session:
                 results = {}
                 if self.pending_ids:
                     if (
-                        any(b.get("type") not in {"text", "tool_result"} for b in blocks)
+                        any(b.get("type") not in {"text", "image", "document", "tool_result"} for b in blocks)
                         or len(set(ids)) != len(ids)
                         or set(ids) != self.pending_ids
                     ):
                         raise ContractError("tool_result_set_mismatch")
                     for block in blocks:
-                        if block.get("type") == "text":
+                        if block.get("type") != "tool_result":
                             continue
                         content = text_blocks(block.get("content", ""))
                         results[block["tool_use_id"]] = {

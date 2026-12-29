@@ -1,0 +1,36 @@
+#!/bin/bash
+# Bring one seat to where its HTTP worker may start: container and exit running, ingress in the
+# container's namespace, one daemon with a fresh sync, health. Installed as
+# /usr/local/sbin/reclaude-seat-start and run as root by the worker's own unit (95-cold-start.conf).
+# It never starts a container, never lifts a pause and never touches scheduling.
+set -euo pipefail
+seat=${1#reclaude-native-http-}
+. "/etc/reclaude-seats/$seat.env"
+
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+
+for name in "$EGRESS" "$CONTAINER"; do
+  for _ in $(seq 60); do running "$name" && break; sleep 2; done
+  running "$name" || { echo "not running: $name" >&2; exit 1; }
+done
+
+# The namespace is a new one after every start of the container.
+if [ -n "${INGRESS:-}" ]; then
+  sandbox=$(docker inspect -f '{{.NetworkSettings.SandboxKey}}' "$CONTAINER")
+  [ -e "$sandbox" ] || { echo "namespace missing: $sandbox" >&2; exit 1; }
+  link=/run/reclaude-seats/$INGRESS.netns
+  if [ "$(readlink "$link" || true)" != "$sandbox" ]; then
+    mkdir -p "${link%/*}"
+    ln -sfn "$sandbox" "$link"
+    systemctl stop "$INGRESS.service"
+    systemctl reset-failed "$INGRESS.service" "$INGRESS.socket" || true
+    systemctl start "$INGRESS.socket"
+  fi
+fi
+
+control() {
+  docker exec -w "$WORK" "$CONTAINER" python3 native_service_control.py "$@" \
+    --root "$WORK/state" --home /home/reclaude --binding "$BINDING" --host "$HOST" --port "$PORT"
+}
+control daemon --reclaude "$RECLAUDE" --exit-ip "$EXIT_IP"
+control prepare

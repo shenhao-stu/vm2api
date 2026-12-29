@@ -104,6 +104,29 @@ class ParallelSubagentTests(unittest.TestCase):
                 with self.pool.lease('tenant', switched):
                     self.fail('results owned by a busy channel were decided without it')
 
+    def test_subagents_whose_calls_were_made_on_another_seat_run_side_by_side(self):
+        def arriving(n, *more):
+            return {**self.subagent(n), 'messages': [
+                user('subtask %d' % n), {'role': 'assistant', 'content': calls('there_%d' % n)},
+                results('there_%d' % n), *more]}
+        with ExitStack() as stack:
+            children = [stack.enter_context(self.pool.lease('tenant', arriving(n))) for n in range(4)]
+            self.assertEqual(len({s.directory for s in children}), 4)
+            self.completed(children[0], arriving(0), calls('here'), pending=('here',))
+            # What may belong to one of them waits for it, in whatever shape it comes.
+            said = arriving(1)
+            said['messages'][-1]['content'].append({'type': 'text', 'text': 'and one more thing'})
+            compacted = {**said, 'messages': [user('a summary'), *said['messages'][1:]]}
+            mixed = {**self.subagent(9), 'messages': [
+                user('subtask 9'), {'role': 'assistant', 'content': calls('here', 'there_9')},
+                results('here', 'there_9')]}
+            same_start = {**self.subagent(1), 'messages': [
+                user('subtask 1'), {'role': 'assistant', 'content': calls('there_too')}, results('there_too')]}
+            for body in (arriving(1), {**arriving(1), 'model': 'sonnet'}, said, compacted, mixed, same_start):
+                with self.assertRaisesRegex(ContractError, '^session_busy$'):
+                    with self.pool.lease('tenant', body):
+                        self.fail('a turn that a busy channel may own ran beside it')
+
     def test_subagent_continues_its_own_tools_while_its_parent_runs(self):
         body = self.subagent(1, model='haiku')
         with self.pool.lease('tenant', body) as child:

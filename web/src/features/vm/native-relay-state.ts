@@ -127,6 +127,8 @@ export type NativeRelay = {
   upstream_swap?: UpstreamSwap | null
   /** 席位额度用尽后由管理端自动暂停调度，额度恢复后自动恢复。 */
   seat_quota_paused?: boolean
+  /** 席位连续多次读数都带故障后由管理端停调；`faults` 是停调时的故障名。 */
+  seat_fault_pause?: { at: number | null; faults: string[] } | null
   /** 超过十分钟读不到才有；在那之前给的是最近一次读数。 */
   management_unavailable?: boolean
   /** 管理连接正中断、下面都是旧读数时才有：读数距今多少秒。 */
@@ -146,6 +148,8 @@ export type NativeRelay = {
     pool?: RelayPool | null
     execution_slots?: number
     launch_backoff?: LaunchBackoff | null
+    /** 上游拒绝过这个席位的请求：至少停 3 分钟，并等 CLI 读到一次 /usage 才恢复。 */
+    provider_refusal?: { holding: boolean; seconds_left: number } | null
     upstream_swap?: UpstreamSwap | null
     account?: RelayAccount | null
     official_windows?: {
@@ -156,7 +160,8 @@ export type NativeRelay = {
       stale: boolean
     } | null
     container_running: boolean
-    http_active: boolean
+    /** null：管理端问不到，或正在启动、停止。既不算运行，也不算已停止。 */
+    http_active: boolean | null
     http_ready: boolean
     management_paused?: boolean
     active_requests: number | null
@@ -184,7 +189,7 @@ export function canResumeSchedule(relay: NativeRelay) {
     !runtime.management_paused &&
     !runtime.failed_checks.length &&
     runtime.container_running &&
-    runtime.http_active &&
+    runtime.http_active === true &&
     runtime.http_ready &&
     relay.guard.ready &&
     !relay.guard.latched &&
@@ -285,11 +290,13 @@ function verdict(relay: NativeRelay, now: number): Verdict {
   if (relay.sub.schedulable == null)
     return { text: '调度状态未知', cls: 'none', availability: 'unknown' }
   if (
-    !runtime.http_active ||
+    runtime.http_active === false ||
     runtime.management_paused ||
     !relay.sub.schedulable
   )
     return { text: '已暂停', cls: 'off', availability: 'paused' }
+  if (runtime.http_active !== true)
+    return { text: 'Worker 状态未知', cls: 'none', availability: 'unknown' }
   const scheduled = scheduleLabel(relay, now)
   if (scheduled === '冷却中')
     return { text: '额度冷却', cls: 'caution', availability: 'cooling' }
@@ -365,7 +372,7 @@ export function canStartRelay(relay: NativeRelay) {
 
 /** worker 已经停了、调度也关着的席位没有可停的东西。 */
 export function canStopRelay(relay: NativeRelay) {
-  return !!relay.runtime.http_active || !!relay.sub.schedulable
+  return relay.runtime.http_active !== false || !!relay.sub.schedulable
 }
 
 export function canSyncUsage(relay: NativeRelay) {

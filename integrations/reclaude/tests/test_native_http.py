@@ -770,6 +770,54 @@ class NativeHTTPTests(unittest.TestCase):
                 self.assertEqual((row.get("retry_same_request"), row.get("no_replay")),
                                  (True, None) if "retry" in details else (None, True))
 
+    def test_a_proved_gateway_refusal_goes_to_another_account_only_where_that_is_switched_on(self):
+        original = FixtureSession.request
+        self.server.pool.capacity = 10
+        self.server.gateway_failover = True
+
+        def refused(status, streamed=False):
+            def request(session, body):
+                stream = original(session, body)
+                first = next(stream)
+                stream.close()
+                receipt, = (session.directory / "dispatch").glob("*.consumed.json")
+                grant = receipt.name.split(".")[0]
+                receipt.write_text(json.dumps({"id": grant}))
+                receipt.with_name(grant + ".gateway-error.json").write_text(
+                    json.dumps({"id": grant, "status": status}))
+                if streamed:
+                    yield first
+                raise ContractError("native_turn_failed")
+                yield
+            return request
+
+        for status, proved, expected, code in (
+                (502, True, 503, "native_upstream_gateway_error"),
+                (503, True, 503, "native_upstream_gateway_error"),
+                (502, False, 400, "native_request_consumed_no_replay"),
+                (504, True, 400, "native_request_consumed_no_replay")):
+            self.identity = str(uuid.uuid4())
+            with self.subTest(status=status, proved=proved), \
+                    patch.object(FixtureSession, "request", refused(status)), \
+                    patch("native_http.refused_unbilled", return_value=proved):
+                http_status, data = self.request()
+                error = json.loads(data)["error"]
+                self.assertEqual((http_status, error["code"]), (expected, code))
+                self.assertEqual(error["details"], {
+                    "upstream_type": "gateway_error", "upstream_status": status,
+                    **({"unbilled": True, "retry": "same_request"} if expected == 503 else {"no_replay": True})})
+                row = self.audit(1)[-1]
+                self.assertEqual((row["status"], row["attempts"], row.get("gateway_failover")),
+                                 (expected, 1, True if expected == 503 else None))
+                self.assertNotIn("refusal_hold_seconds", row)  # it says nothing about the account
+        # Once the caller has any of the answer, nothing is said after the 200.
+        self.identity = str(uuid.uuid4())
+        with patch.object(FixtureSession, "request", refused(502, streamed=True)), \
+                patch("native_http.refused_unbilled", return_value=True):
+            http_status, data = self.request({**self.body(), "stream": True})
+        self.assertEqual(http_status, 200)
+        self.assertNotIn(b"same_request", data)
+
     def test_refusal_messages_keep_the_code_and_say_what_to_do(self):
         def consumed(session, body):
             raise RequestRejected("request_already_consumed")

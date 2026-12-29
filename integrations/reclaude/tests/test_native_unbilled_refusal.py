@@ -86,8 +86,12 @@ class UnbilledRefusalTests(unittest.TestCase):
         self.refused_tool_turn()
         changed = copy.deepcopy(self.body)
         changed['messages'][-1]['content'][0]['content'] = 'another result'
+        # One call was made here and one on another seat: what was made here still decides.
+        mixed = copy.deepcopy(self.body)
+        mixed['messages'][-2]['content'].append({'type': 'tool_use', 'id': 'toolu_there', 'name': 'Read', 'input': {}})
+        mixed['messages'][-1]['content'].append({'type': 'tool_result', 'tool_use_id': 'toolu_there', 'content': 'x'})
         with self.pool.lease('tenant-a', self.peer()):
-            for body in (changed, {**self.body, 'system': 'changed system'}):
+            for body in (changed, mixed, {**self.body, 'system': 'changed system'}):
                 with self.assertRaisesRegex(ContractError, '^session_busy$'):
                     with self.pool.lease('tenant-a', body):
                         self.fail('a different turn has no refusal proof')

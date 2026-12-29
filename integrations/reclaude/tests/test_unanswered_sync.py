@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -56,12 +57,16 @@ class UnansweredSyncTests(unittest.TestCase):
         (rec / "logs").mkdir()
         (rec / "logs/daemon.log").write_text("")
         self.clock = Clock()
+        self.beat = int(time.time() * 1000)
         self.health = NativeHealth(self.home, 123, 180, self.clock)
 
     def daemon(self, error, healthy=None, running=True):
+        self.beat += 60000  # every sync, answered or not, comes with a heartbeat
         (self.home / ".rec/state.json").write_text(json.dumps({
-            "daemon": {"running": running, "pid": 42, "leak_report": True, "started_at_ms": 1793400000000},
-            "identities": {"claude": {"gateway": {"healthy": error is None if healthy is None else healthy},
+            "daemon": {"running": running, "pid": 42, "leak_report": True, "started_at_ms": 1793400000000,
+                       "last_alive_at_ms": self.beat},
+            "identities": {"claude": {"gateway": {"healthy": error is None if healthy is None else healthy,
+                                                  "last_check_at_ms": self.beat},
                                       "last_error": error, "bindings": {"123": {"device_id": 123}}}}}))
 
     def checks(self, health=None):
@@ -90,6 +95,7 @@ class UnansweredSyncTests(unittest.TestCase):
         self.clock.now += 0.1
         self.assertEqual(self.checks(), ["native_unavailable", "native_identity_error"])
         self.clock.now += 600
+        self.daemon(failed_sync(UNANSWERED[2], 1793400780000))  # it goes on trying, once a minute
         self.assertEqual(self.checks(), ["native_unavailable", "native_identity_error"])
 
     def test_an_answered_sync_starts_the_grace_again(self):

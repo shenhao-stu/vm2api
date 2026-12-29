@@ -1,11 +1,20 @@
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from copy import deepcopy
 
 from native_http import NativeHealth
+
+
+def daemon_proc(home, pid=42, argv=("/opt/native/reclaude-v2.1.3", "_daemon")):
+    """A /proc in which `pid` runs `argv`. A zombie's command line is empty."""
+    entry = home / "proc" / str(pid)
+    entry.mkdir(parents=True, exist_ok=True)
+    (entry / "cmdline").write_bytes(b"".join(arg.encode() + b"\0" for arg in argv))
+    return home / "proc"
 
 
 class NativeHealthTests(unittest.TestCase):
@@ -26,18 +35,19 @@ class NativeHealthTests(unittest.TestCase):
                 "pid": 42,
                 "leak_report": True,
                 "started_at_ms": 1793400000000,
+                "last_alive_at_ms": int(time.time() * 1000),
             },
             "identities": {
                 "claude": {
-                    "gateway": {"healthy": True},
+                    "gateway": {"healthy": True, "last_check_at_ms": int(time.time() * 1000)},
                     "last_error": None,
                     "bindings": {"123": {"device_id": 123}},
                 }
             },
         }
         self.write_state()
+        self.proc = daemon_proc(self.home)
         self.health = NativeHealth(self.home, 123)
-
 
     def test_retired_login_replacement_and_rollback_across_restarts(self):
         from native_bridge_session import _account_ids
@@ -60,16 +70,16 @@ class NativeHealthTests(unittest.TestCase):
         self.assertFalse(restarted.authorization_revoked())
         self.assertTrue(restarted.dispatch_blocked())
         with self.assertRaisesRegex(RuntimeError, "native_not_ready"):
-            prepare(state, self.home, 123, "127.0.0.1", 0)
+            prepare(state, self.home, 123, "127.0.0.1", 0, self.proc)
         switch("B", "Bob")
         with self.assertRaisesRegex(ValueError, "grant_issuer_changed"):
             restarted.retire_issuer(issuer)
         self.assertEqual(restarted.failed_health_checks(), [])
         self.assertFalse(restarted.dispatch_blocked())
-        prepare(state, self.home, 123, "127.0.0.1", 0)
+        prepare(state, self.home, 123, "127.0.0.1", 0, self.proc)
         (state / "auth-latch.json").touch()
         with self.assertRaisesRegex(RuntimeError, "native_not_ready"):
-            prepare(state, self.home, 123, "127.0.0.1", 0)
+            prepare(state, self.home, 123, "127.0.0.1", 0, self.proc)
         switch("B", "ALICE")
         self.assertTrue(restarted.dispatch_blocked())
         self.assertFalse(NativeHealth(self.home, 123, account_state=self.home / "other").dispatch_blocked())

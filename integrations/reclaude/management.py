@@ -226,6 +226,63 @@ def seat_quota(config, now=None, *, native_org=None):
             "cycle_reset": cycle_reset, "remaining": (limit - used) / limit}
 
 
+# A seat whose worker is down, whose daemon is dead, whose version is refused or whose CLIs
+# cannot start answers nothing itself, and every request sent to it is sent again elsewhere.
+# It is read every half minute; the console and an action read in between, and those readings
+# add nothing. Four in a row are a minute and a half, longer than a restart takes. After a
+# gap the count starts again: what happened in it is not known.
+FAULT_READS, READ_GAP_SECONDS, STREAK_GAP_SECONDS = 4, 20, 180
+# Each launch the provider refuses is tried again after a growing pause, so three in a row
+# take at least 90 seconds. On eight seats (2026-11-18 to 12-23) shorter runs ended by
+# themselves within minutes; runs of three lasted from 10 minutes to 13 hours.
+LAUNCH_FAULT_FAILURES = 3
+
+
+def seat_faults(runtime):
+    """The faults a reading shows, [] for a seat that shows none, None when it does not tell."""
+    checks, launches = runtime.get("failed_checks"), runtime.get("launch_backoff")
+    active = runtime.get("http_active")
+    failures = launches.get("failures") if isinstance(launches, dict) else None
+    faults = [name for name, seen in (
+        ("http_stopped", active is False),
+        ("daemon_stale", "native_daemon_stale" in (checks or ())),
+        ("upgrade_required", (runtime.get("daemon_observation") or {}).get("upgrade_required") is True),
+        ("launch_failures", type(failures) is int and failures >= LAUNCH_FAULT_FAILURES)) if seen]
+    if (not faults and (active is not True or not isinstance(checks, list) or "native_state_unavailable" in checks
+                        or runtime.get("http_ready") is not True and launches is None)):
+        return None
+    return faults
+
+
+def seat_marks(runtime):
+    """The seat's own stamps. Compared only with each other: its clock is not this machine's."""
+    daemon = runtime.get("daemon_observation") or {}
+    return {"alive_ms": daemon.get("alive_ms"), "gateway_ms": daemon.get("gateway_ms"),
+            "usage": (runtime.get("plan_usage") or {}).get("sync") or {}}
+
+
+def faults_repaired(pause, runtime):
+    """Whether the seat has shown, since the pause, that each fault behind it is over.
+
+    A dead daemon: it has written a heartbeat. A refused version: the provider has answered
+    a sync of this daemon. Refused launches: the seat's own CLI has started and read /usage,
+    begun after the pause. That is the nearest evidence there is without a request; launches
+    that fail again pause the seat again. A stopped worker does not come back by itself
+    (systemd has given up, or someone stopped it), so whoever starts it decides.
+    """
+    def moved(before, now):
+        return type(before) is int and type(now) is int and now > before
+
+    marks, usage = seat_marks(runtime), seat_marks(runtime)["usage"]
+    failures = (runtime.get("launch_backoff") or {}).get("failures")
+    shown = {"daemon_stale": moved(pause["alive_ms"], marks["alive_ms"]),
+             "upgrade_required": moved(pause["gateway_ms"], marks["gateway_ms"]),
+             "launch_failures": (usage.get("last_error") is None and failures == 0
+                                 and moved(pause["usage"].get("last_attempt_at_ms") or 0, usage.get("last_attempt_at_ms"))
+                                 and moved(usage.get("last_attempt_at_ms"), usage.get("last_success_at_ms")))}
+    return bool(pause["faults"]) and all(shown.get(name) for name in pause["faults"])
+
+
 class Manager:
     def __init__(self, config, call=command):
         self.config, self.call = config, call
@@ -235,6 +292,8 @@ class Manager:
         self.lock = threading.Lock()
         self.cached = None
         self.exit_retry_at = 0
+        # Consecutive readings that say the same of the seat; see seat_faults.
+        self.faulty, self.streak, self.counted_at, self.unknown = None, 0, 0, 0
         from verified_swap import Recovery
         self.recovery = Recovery(self)
 
@@ -293,6 +352,9 @@ class Manager:
                 with evidence.open("x") as file:
                     json.dump(data, file)
                 self.record(data["reason"], **data)
+        if (revoked or under_review) and self.fault_pause.exists():
+            # The account is the reason now, and what ends our pause does not end that.
+            self._end_fault_pause("seat_fault_pause_superseded", reason="account_refused")
         swap = self._account_swap(under_review, r)
         if (under_review and not revoked and (owned_pause or self.recovery.pending.exists())
                 and sub.get("schedulable") is False):
@@ -302,6 +364,7 @@ class Manager:
         scope = (r.get("account") or {}).get("org")
         seat = seat_quota(self.config, native_org=scope)
         sub = self._pause_exhausted_seat(seat, sub)
+        sub = self._pause_faulty_seat(r, sub)
         result = {"id": self.config["id"], "name": self.config["name"],
                   "node": self.config["node"], "kind": "reclaude_native",
                   "binding": self.config["binding"], "sub_account": self.config["sub_account"],
@@ -309,10 +372,12 @@ class Manager:
                   "observed_at": time.time(), "runtime": r, "guard": guard,
                   "usage": relay_usage(self.config), "official_quota": official_quota(self.config, native_org=scope),
                   "seat_quota": seat, "seat_quota_paused": self.seat_pause.exists(),
+                  "seat_fault_pause": self._fault_pause_reason(),
                   "upstream_swap": swap,
                   "sub": sub, "authorization_latched": (self.root / "authorization-latch.json").exists()}
         if not self.recovery.pending.exists():
             self._resume_reset_seat(result)
+            self._resume_repaired_seat(result)
             if not self.recovery.policy.exists():
                 self._resume_swapped_seat(result)
         self.cached = result
@@ -321,6 +386,10 @@ class Manager:
     @property
     def seat_pause(self):
         return self.root / "seat-quota-pause.json"
+
+    @property
+    def fault_pause(self):
+        return self.root / "seat-fault-pause.json"
 
     def _account_swap(self, refused, runtime):
         """When the provider's account replacement began and was last seen; kept across restarts."""
@@ -443,6 +512,84 @@ class Manager:
         state["sub"], state["seat_quota_paused"] = sub, False
         self._end_seat_pause("seat_quota_resumed", **{key: seat[key] for key in ("used_usd", "quota_usd", "source")})
 
+    def _pause_faulty_seat(self, runtime, sub):
+        """Stop scheduling a seat that has shown a fault in every reading of a minute and a half."""
+        faults, now = seat_faults(runtime), time.monotonic()
+        if faults is None:
+            # Neither a fault nor health. Say so once, and count nothing.
+            self.unknown += 1
+            if self.unknown == FAULT_READS:
+                self.record("seat_state_unknown", failed_checks=runtime.get("failed_checks"),
+                            http_active=runtime.get("http_active"))
+            return sub
+        self.unknown = 0
+        if bool(faults) != self.faulty or now - self.counted_at > STREAK_GAP_SECONDS:
+            self.faulty, self.streak, self.counted_at = bool(faults), 1, now
+        elif now - self.counted_at >= READ_GAP_SECONDS:
+            self.streak, self.counted_at = self.streak + 1, now
+        if (not faults or self.streak < FAULT_READS or sub.get("schedulable") is not True
+                or self.fault_pause.exists()):
+            return sub
+        sub = self.sub("pause")
+        if sub.get("schedulable") is not False:
+            raise ManagementError("sub_pause_unconfirmed", 503)
+        data = {"at": time.time(), "sub_account": self.config["sub_account"], "faults": faults,
+                **seat_marks(runtime)}
+        temporary = self.fault_pause.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data))
+        temporary.replace(self.fault_pause)
+        self.record("seat_fault_paused", faults=faults,
+                    version=(runtime.get("daemon_observation") or {}).get("version"))
+        return sub
+
+    def _fault_pause_reason(self):
+        try:
+            pause = json.loads(self.fault_pause.read_text())
+            return {"at": pause["at"], "faults": pause["faults"]}
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return {"at": None, "faults": []}
+
+    def _end_fault_pause(self, event, **data):
+        self.fault_pause.replace(self.root / ("seat-fault-pause.%d.json" % int(time.time() * 1000)))
+        self.record(event, **data)
+
+    def _resume_repaired_seat(self, state):
+        """Undo only our own pause, on evidence against its cause. Time alone ends nothing.
+
+        Opt-in by the same file as the recovery of a replaced account: a seat without it,
+        one kept for its owner among them, stays paused until an operator resumes it.
+        """
+        if not self.fault_pause.exists():
+            return
+        if state["sub"].get("schedulable") is not False:
+            state["seat_fault_pause"] = None  # someone resumed it: that stands
+            return self._end_fault_pause("seat_fault_pause_superseded", reason="resumed")
+        if (self.faulty is not False or self.streak < FAULT_READS or self.unknown
+                or not self.recovery.policy.is_file()):
+            return
+        try:
+            pause = json.loads(self.fault_pause.read_text())
+            if not faults_repaired(pause, state["runtime"]):
+                return
+            self.require_schedule_ready(state)
+        except (ManagementError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return
+        if time.monotonic() < self.exit_retry_at:
+            return
+        try:
+            self.runtime("verify_exit")
+        except ManagementError:
+            self.exit_retry_at = time.monotonic() + 300
+            return
+        sub = self.sub("resume")
+        if not sub.get("schedulable"):
+            return
+        state["sub"], state["seat_fault_pause"] = sub, None
+        self._end_fault_pause("seat_fault_resumed", faults=pause["faults"],
+                              seconds=round(time.time() - pause["at"]))
+
     def status(self):
         if self.cached and time.time() - self.cached["observed_at"] < 15:
             return self.cached
@@ -486,6 +633,8 @@ class Manager:
             if action in ("pause_schedule", "stop") and self.seat_pause.exists():
                 # The operator wants it paused: a quota reset must not undo that.
                 self._end_seat_pause("seat_quota_pause_superseded", reason=action)
+            if action in ("pause_schedule", "stop") and self.fault_pause.exists():
+                self._end_fault_pause("seat_fault_pause_superseded", reason=action)
             if action == "pause_schedule":
                 # The native scheduler is authoritative; never stop a paid turn.
                 if self.sub("pause").get("schedulable") is not False:
@@ -497,7 +646,9 @@ class Manager:
                 raise ManagementError("replacement_verification_pending")
             if action == "sync_usage":
                 # The relay's own CLI reads /usage; no model request, no scheduling change.
-                if not state["runtime"].get("http_ready"):
+                # A seat that holds after a refusal is not ready, and waits for this very reading.
+                holding = (state["runtime"].get("provider_refusal") or {}).get("holding") is True
+                if not (state["runtime"].get("http_ready") or holding):
                     raise ManagementError("usage_sync_requires_running_relay")
                 self.runtime("sync_usage")
             elif action == "resume_schedule":

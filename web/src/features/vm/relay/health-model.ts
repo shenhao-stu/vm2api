@@ -115,13 +115,21 @@ export function healthChecks(relay: NativeRelay): HealthCheck[] {
           }
         : { key: 'native', label: '环境', cls: 'ok', text: '原生环境正常' }
   const worker: HealthCheck = !runtime.http_active
-    ? {
-        key: 'worker',
-        label: 'Worker',
-        cls: 'off',
-        text: 'Worker 已停止',
-        detail: 'Relay 工作进程没有在运行',
-      }
+    ? runtime.http_active === false
+      ? {
+          key: 'worker',
+          label: 'Worker',
+          cls: 'off',
+          text: 'Worker 已停止',
+          detail: 'Relay 工作进程没有在运行',
+        }
+      : {
+          key: 'worker',
+          label: 'Worker',
+          cls: 'none',
+          text: 'Worker 状态未知',
+          detail: '正在启动或停止，或管理端问不到 systemd',
+        }
     : runtime.management_paused
       ? {
           key: 'worker',
@@ -135,8 +143,16 @@ export function healthChecks(relay: NativeRelay): HealthCheck[] {
             key: 'worker',
             label: 'Worker',
             cls: 'warn',
-            text: 'Worker 未就绪',
-            detail: '工作进程在运行，但健康检查没有通过',
+            ...(runtime.provider_refusal?.holding
+              ? {
+                  text: '上游拒绝后停接',
+                  detail:
+                    '至少停 3 分钟，并等官方 CLI 读到一次额度才恢复；可点「同步额度」立即读取',
+                }
+              : {
+                  text: 'Worker 未就绪',
+                  detail: '工作进程在运行，但健康检查没有通过',
+                }),
           }
         : { key: 'worker', label: 'Worker', cls: 'ok', text: 'Worker 就绪' }
   return [exit, auth, native, worker]
@@ -207,6 +223,13 @@ export function upstreamSwap(
 
 export const UPSTREAM_SWAP_TEXT = '上游换号保护 · 会话已迁移'
 
+const SEAT_FAULTS: Record<string, string> = {
+  http_stopped: 'HTTP 工作进程已停止',
+  daemon_stale: '守护进程无心跳',
+  upgrade_required: '客户端版本被上游拒绝',
+  launch_failures: 'CLI 连续启动失败',
+}
+
 /** 需要管理员知道、但不属于四项健康检查的情况。 */
 export function seatNotices(relay: NativeRelay, now: number): SeatNotice[] {
   const notices: SeatNotice[] = []
@@ -266,6 +289,17 @@ export function seatNotices(relay: NativeRelay, now: number): SeatNotice[] {
       text: '席位美元额度用尽，已自动停调；额度恢复后自动恢复',
       hint: '在途请求不受影响',
     })
+  if (relay.seat_fault_pause) {
+    const faults = relay.seat_fault_pause.faults
+    notices.push({
+      key: 'seat_fault',
+      cls: 'warn',
+      text: `席位无法服务，已自动停调：${faults.map((name) => SEAT_FAULTS[name] ?? name).join('、') || '原因读不到'}`,
+      hint: faults.includes('http_stopped')
+        ? '启动后需人工恢复调度'
+        : '有恢复证据才会恢复，不按时间放行；未开启自动恢复的席位需人工恢复',
+    })
+  }
   const backoff = launchBackoffText(relay)
   if (backoff) notices.push({ key: 'launch', cls: 'warn', text: backoff })
   return notices

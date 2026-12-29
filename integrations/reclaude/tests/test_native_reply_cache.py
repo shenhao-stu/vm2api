@@ -299,13 +299,23 @@ class ReplyCacheHTTP(unittest.TestCase):
         self.assertEqual(self.dispatches(), 1)
 
     def test_recheck_authorization_after_wait_without_touching_the_owner(self):
+        self.revoked_while_a_repeat_waits(lambda: setattr(self.server, "proof", lambda: False))
+
+    def test_an_account_refused_while_a_repeat_waits_gives_it_no_answer(self):
+        self.revoked_while_a_repeat_waits(self.server.refusals.refused)
+
+    def test_an_account_under_review_while_a_repeat_waits_gives_it_no_answer(self):
+        self.revoked_while_a_repeat_waits(lambda: setattr(
+            self.server.relay, "failed_health_checks", lambda: ["native_daemon_stale", "native_account_needs_review"]))
+
+    def revoked_while_a_repeat_waits(self, change):
         worker, owner = self.in_flight()
         join = self.server.replies.join
         def revoke(*args, **kwargs):
             self.release.set()
             reply = join(*args, **kwargs)
             self.assertIsNotNone(reply)
-            self.server.proof = lambda: False
+            change()
             return reply
         with patch.object(self.server.replies, "join", side_effect=revoke) as waiting:
             status, raw = self.request(self.body(stream=True))
@@ -371,6 +381,67 @@ class ReplyCacheHTTP(unittest.TestCase):
         for _ in range(2):
             self.server.inference.release()
 
+    BUSY = {"type": "error", "error": {"type": "api_error", "code": "session_busy", "message": "session_busy"}}
+
+    def not_serving(self):
+        """Every state in which this seat tells a pool to run a request elsewhere."""
+        relay, launches = self.server.relay, self.server.launches
+        yield 503, patch.object(relay, "failed_health_checks", return_value=["native_daemon_stale"])
+        yield 503, patch.object(relay, "failed_health_checks", return_value=["native_account_needs_review"])
+        yield 503, patch.object(self.server, "proof", return_value=False)
+        # Whose seat this is cannot be read, or it is another account's by now.
+        yield 503, patch.object(self.server, "reply_account", return_value=None)
+        yield 503, patch.multiple(self.server, proof=lambda: False, reply_account=lambda: ("another", "account"))
+        yield 503, patch.object(self.server.refusals, "admit", return_value=None)
+        yield 429, patch.object(self.server.usage, "closed_window", return_value=("five_hour", 3600, None))
+        yield 503, patch.object(launches, "admit", return_value=(None, 30))
+
+    def test_a_repeat_of_a_running_request_is_not_offered_to_another_account(self):
+        # It is running here, paid for, while the seat stops serving. The caller hears that its
+        # conversation is busy, in the envelope the gateways know, and tries again.
+        worker, original = self.in_flight()
+        for number, (elsewhere, state) in enumerate(self.not_serving()):
+            with state:
+                status, raw = self.request(self.body(stream=bool(number % 2)))
+                self.assertEqual((status, json.loads(raw)), (429, self.BUSY), number)
+                for other in (self.body(max_tokens=2048), self.body(metadata={"user_id": str(uuid.uuid4())})):
+                    status, raw = self.request(other)  # not running: free to go elsewhere
+                    self.assertEqual(status, elsewhere, number)
+                    self.assertNotEqual(json.loads(raw), self.BUSY)
+        rows = self.audit(24)
+        self.assertEqual(rows[0]["readiness_failures"], ["native_daemon_stale"])
+        self.assertEqual([row["attempts"] for row in rows], [0] * 24)
+        self.assertEqual(self.dispatches(), 1)
+        self.release.set()
+        worker.join(8)
+        self.assertEqual(original["result"][0], 200)
+        self.assertEqual(self.dispatches(), 1)
+
+    def test_a_dead_daemon_leaves_what_the_seat_has_run_as_it_was(self):
+        status, first = self.request(self.body())
+        self.assertEqual(status, 200)
+        dead = patch.object(self.server.relay, "failed_health_checks", return_value=["native_daemon_stale"])
+        with dead, patch.object(self.server.pool, "claim", return_value="request_already_consumed"):
+            # Finished, and its answer is kept: the caller gets it.
+            status, again = self.request(self.body())
+            self.assertEqual((status, json.loads(again)["id"]), (200, json.loads(first)["id"]))
+            self.assertEqual(json.loads(again)["usage"], ZERO_USAGE)
+            # Consumed, and there is no answer: refused, here and everywhere.
+            status, raw = self.request(self.body(max_tokens=2048))
+            self.assertEqual((status, json.loads(raw)["error"]["code"]), (400, "request_already_consumed"))
+        with dead, patch.object(self.server.pool, "claim", return_value="native_request_consumed_no_replay"):
+            status, raw = self.request(self.body(system="other"))
+            self.assertEqual((status, json.loads(raw)["error"]["code"]), (400, "native_request_consumed_no_replay"))
+        for claim in (None, "session_busy", "native_session_evidence_unknown"):
+            with dead, patch.object(self.server.pool, "claim", return_value=claim):
+                self.assertEqual(self.request(self.body(system="new"))[0], 503, claim)
+        # A provider's refusal of the account is another matter: nothing kept is served.
+        with patch.object(self.server.pool, "claim", return_value="request_already_consumed"):
+            for checks in (["native_account_needs_review"], ["native_daemon_stale", "native_account_unavailable"]):
+                with patch.object(self.server.relay, "failed_health_checks", return_value=checks):
+                    self.assertEqual(self.request(self.body())[0], 503, checks)
+        self.assertEqual(self.dispatches(), 1)
+
     @patch("native_http.REPEAT_HEADER_BUDGET", .12)
     def test_join_timeout_keeps_owner_running_and_answer_replayable(self):
         worker, original = self.in_flight()
@@ -430,6 +501,14 @@ class ReplyCacheStore(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_what_runs_is_told_only_to_its_own_session_and_only_while_it_runs(self):
+        key = self.cache.begin("a" * 64, "1" * 64, ("binding", "org"))
+        self.cache.begin("b" * 64, "2" * 64)
+        self.assertEqual(self.cache.running_in("a" * 64), [("1" * 64, ("binding", "org"))])
+        self.assertEqual(self.cache.running_in("c" * 64), [])
+        self.cache.finish(key)
+        self.assertEqual(self.cache.running_in("a" * 64), [])
 
     def test_rejects_unsafe_keys_and_oversized_or_unfinished_answers(self):
         for scope, request in (("../x", "b" * 64), (self.scope, "B" * 64), (self.scope, "b" * 63), (None, "b" * 64)):

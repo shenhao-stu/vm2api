@@ -19,6 +19,7 @@ from native_bridge_session import RequestRejected
 from native_http import NativeServer
 from native_launch_backoff import LAUNCH_REFUSED, PROBE_WAIT_SECONDS, LaunchBackoff
 from native_reply_cache import ZERO_USAGE
+from native_usage import UsageProbeError, UsageSync
 
 try:
     import test_native_configuration_channels as channels
@@ -364,6 +365,83 @@ class RunningCLI(unittest.TestCase):
         session.failed = True
         self.assertFalse(self.pool.running("tenant-a", following))
         session.failed, session.process = False, None  # the stand-in cannot be closed
+
+
+class ReadingOnTrial(unittest.TestCase):
+    """No request comes to a seat that is not scheduled; its own reading then ends the pause."""
+
+    tearDown, body, request = BackoffHTTP.tearDown, BackoffHTTP.body, BackoffHTTP.request
+
+    REPORT = {"rate_limits": {"limits": [{"kind": "weekly_all", "percent": 12, "resets_at": None}]}}
+
+    def setUp(self):
+        BackoffHTTP.setUp(self)
+        self.answers, self.taken = self.REPORT, 0
+        self.sync = UsageSync(self.server.usage, lambda: self.server.take_reading(self.read),
+                              self.server.usage_ready, self.root / "usage-sync.request", 600)
+
+    def read(self):
+        self.taken += 1
+        if isinstance(self.answers, Exception):
+            raise self.answers
+        return self.answers
+
+    def refuse(self):
+        self.unconfirmed = True
+        self.assertEqual(self.request()[0], 503)
+
+    def snapshot(self):
+        launches = self.server.launches.snapshot()
+        return launches["failures"], launches["retry_in_seconds"], launches["probing"]
+
+    def test_none_is_taken_before_the_pause_has_run_out(self):
+        self.refuse()
+        self.assertEqual(self.sync.run_once(), "usage_probe_relay_not_ready")
+        self.clock.now += 29
+        self.assertEqual(self.sync.run_once(), "usage_probe_relay_not_ready")
+        self.assertEqual((self.taken, self.snapshot()), (0, (1, 1, False)))
+        with self.assertRaises(UsageProbeError):
+            self.server.take_reading(self.read)
+        self.assertEqual(self.taken, 0)
+
+    def test_a_whole_report_ends_the_pause(self):
+        self.refuse()
+        self.clock.now += 30
+        self.assertIsNone(self.sync.run_once())
+        self.assertEqual((self.taken, self.snapshot()), (1, (0, 0, False)))
+        self.unconfirmed = False
+        self.assertEqual(self.request()[0], 200)
+
+    def test_anything_else_lengthens_it(self):
+        self.refuse()
+        for number, answer in enumerate((UsageProbeError("usage_probe_no_report"), {}, {"rate_limits": {"limits": []}}), 2):
+            self.clock.now += 900
+            self.answers = answer
+            self.assertIsNotNone(self.sync.run_once())
+            self.assertEqual(self.snapshot(), (number, 30 * 2 ** (number - 1), False))
+
+    def test_it_and_a_request_do_not_try_at_once(self):
+        self.refuse()
+        self.clock.now += 30
+        self.assertEqual(self.server.launches.admit(), (1, 0))  # a request is on trial
+        self.assertEqual(self.sync.run_once(), "usage_probe_relay_not_ready")
+        self.assertEqual(self.taken, 0)
+
+    def test_without_a_pause_a_failed_reading_pauses_nothing(self):
+        self.answers = UsageProbeError("usage_probe_timeout")
+        self.assertEqual(self.sync.run_once(), "usage_probe_timeout")
+        self.assertEqual(self.snapshot(), (0, 0, False))
+
+    def test_the_worker_reads_through_it(self):
+        self.server.server_close()
+        server = NativeServer(("127.0.0.1", 0), Health(), "k" * 40, self.root / "other", lambda *_: None,
+                              limits=Limits(models=("claude-sonnet-5-5",)), read_usage=self.read)
+        self.addCleanup(server.server_close)
+        server.launches = LaunchBackoff(base_seconds=1, max_seconds=1, clock=self.clock)
+        server.launches.failed(0)
+        self.clock.now += 1
+        self.assertIsNone(server.usage_sync.run_once())
+        self.assertEqual(server.launches.snapshot()["failures"], 0)
 
 
 if __name__ == "__main__":
