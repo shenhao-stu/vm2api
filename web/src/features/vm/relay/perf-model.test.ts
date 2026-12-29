@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   canResumeSchedule,
   canStopRelay,
+  canSyncUsage,
   relayAvailability,
   relayState,
   relayTone,
@@ -261,6 +262,22 @@ describe('seat health', () => {
     expect(canResumeSchedule(relay)).toBe(false)
     const stopped = relayFixture({ runtime: { http_active: false } })
     expect(relayState(stopped, NOW)).toBe('已暂停')
+  })
+
+  it('says that a refused seat waits for a reading, and lets one be asked for', () => {
+    const worker = (holding: boolean) => {
+      const relay = relayFixture({
+        runtime: {
+          http_ready: false,
+          provider_refusal: { holding, seconds_left: 0 },
+        },
+      })
+      expect(canSyncUsage(relay)).toBe(true)
+      expect(canResumeSchedule(relay)).toBe(false)
+      return healthChecks(relay).find((check) => check.key === 'worker')
+    }
+    expect(worker(true)).toMatchObject({ cls: 'warn', text: '上游拒绝后停接' })
+    expect(worker(false)).toMatchObject({ cls: 'warn', text: 'Worker 未就绪' })
   })
 
   it('says why the manager stopped scheduling a seat that could not serve', () => {

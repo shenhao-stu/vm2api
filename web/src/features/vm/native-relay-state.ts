@@ -148,6 +148,8 @@ export type NativeRelay = {
     pool?: RelayPool | null
     execution_slots?: number
     launch_backoff?: LaunchBackoff | null
+    /** 上游拒绝过这个席位的请求：至少停 3 分钟，并等 CLI 读到一次 /usage 才恢复。 */
+    provider_refusal?: { holding: boolean; seconds_left: number } | null
     upstream_swap?: UpstreamSwap | null
     account?: RelayAccount | null
     official_windows?: {

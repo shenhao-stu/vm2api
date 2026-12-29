@@ -10,10 +10,17 @@ So the first refusal stops the seat at once. Callers get the 503 of a seat that
 is not ready, and a pool continues them on another account, never refused and
 never closed.
 
-The hold ends by itself. An account taken out of service fails the health
-checks by then, and those keep the seat closed. Otherwise the next turn is
-sent: a refusal straight after a hold doubles the next hold, an answered turn
-returns it to the first length.
+A hold lasts three minutes at least, and time alone does not end it on a seat
+with an account of its own. 34064, 2026-12-23: a 401 at 15:30:52, the hold over
+at 15:33:52, two more turns sent at 15:34:16 and both refused. The control
+plane's syncs were clean throughout; it named the account a second later. So the
+provider must first have answered this account again: with a whole /usage report
+to the seat's own CLI, asked for after the last refusal. The seat takes that
+reading when it falls due, or when an operator asks for one; none is added here.
+
+A refusal straight after a hold doubles the next one, an answered turn returns
+it to the first length. A worker without an account of its own (an API key) has
+no such report, and its hold still ends with the time.
 """
 import threading
 import time
@@ -24,28 +31,36 @@ LONGEST_SECONDS = 1800.0
 
 
 class RefusalHold:
-    def __init__(self, first_seconds=FIRST_SECONDS, longest_seconds=LONGEST_SECONDS, clock=time.monotonic):
+    def __init__(self, first_seconds=FIRST_SECONDS, longest_seconds=LONGEST_SECONDS, clock=time.monotonic,
+                 *, evidence_required=False):
         if not 0 < first_seconds <= longest_seconds:
             raise ValueError("invalid_refusal_hold")
         self.first_seconds, self.longest_seconds, self.clock = first_seconds, longest_seconds, clock
+        self.evidence_required = evidence_required
         self.lock = threading.Lock()
         self.until = None  # when the current hold ends
+        self.unproved = None  # when the last refusal came that no evidence has followed yet
         self.streak = 0    # holds with no answered turn between them
         self.count = 0     # holds since this process started
 
     def _left(self):
         return 0.0 if self.until is None else max(0.0, self.until - self.clock())
 
+    def _holding(self):
+        return self._left() > 0 or self.unproved is not None
+
     def admit(self):
         """A token for a turn that may be sent now, or None while the seat holds."""
         with self.lock:
-            return None if self._left() > 0 else self.count
+            return None if self._holding() else self.count
 
     def refused(self):
         """The provider refused a turn outright. Returns the seconds the seat holds from now."""
         with self.lock:
-            left = self._left()
-            if left > 0:
+            holding, left = self._holding(), self._left()
+            if self.evidence_required:
+                self.unproved = self.clock()
+            if holding:
                 # A turn that was already on its way when the hold began: the same event.
                 return round(left)
             self.streak += 1
@@ -53,6 +68,12 @@ class RefusalHold:
             seconds = min(self.longest_seconds, self.first_seconds * 2 ** min(self.streak - 1, 16))
             self.until = self.clock() + seconds
             return round(seconds)
+
+    def proved(self, asked_at):
+        """The provider gave this account a whole report, asked for at `asked_at` on this clock."""
+        with self.lock:
+            if self.unproved is not None and asked_at > self.unproved:
+                self.unproved = None
 
     def answered(self, token):
         """The provider answered a turn admitted with `token`.
@@ -67,4 +88,5 @@ class RefusalHold:
     def snapshot(self):
         with self.lock:
             left = self._left()
-            return {"holding": left > 0, "seconds_left": round(left), "streak": self.streak, "holds": self.count}
+            return {"holding": self._holding(), "seconds_left": round(left), "streak": self.streak,
+                    "holds": self.count, **({"awaits_reading": True} if self.unproved is not None else {})}

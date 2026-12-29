@@ -489,8 +489,11 @@ zero tokens, CLI totals equal to the earlier completed turns, and the dispatch
 proxy's `first-error.json` agreeing where it exists), the caller gets `503
 native_account_unauthorized_not_ready` with `retry: same_request`. A pool
 continues the same request on another account. The seat takes nothing new for
-the refusal hold (180 s, doubling while refusals follow each other), by which
-time its health shows the account's state. The conversation is not closed, and
+the refusal hold: 180 s at least, doubling while refusals follow each other, and
+then until its own CLI has read a whole `/usage` report that it asked for after
+the last refusal. The hold adds no reading: the next one falls due within 30
+minutes, and `sync_usage` in the console asks for it at once. With
+`--no-usage-sync` only a restart ends the hold. The conversation is not closed, and
 the same request is admitted here again, at most twice, once the account is in
 order. Any other denied retry is reported as before.
 

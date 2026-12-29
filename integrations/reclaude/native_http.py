@@ -158,7 +158,7 @@ class NativeServer(RelayServer):
         self.management_pause = root / "management-paused"
         self.replies = ReplyCache(root / "replies")
         self.closed = ClosedSessions(root / "closed-sessions.json")
-        self.refusals = RefusalHold()
+        self.refusals = RefusalHold(evidence_required=profile is not None)
         self.long_prompts = LongPrompts()
         self.launches = LaunchBackoff()
         self.performance = PerformanceWindow()
@@ -195,7 +195,10 @@ class NativeServer(RelayServer):
                 and not self.short_of_memory())
 
     def take_reading(self, read):
-        """One /usage reading. After refused launches it is the one launch on trial.
+        """One /usage reading: the provider's answer to this account through the seat's own CLI.
+
+        After a refused turn it is the evidence that ends the hold. After refused launches it
+        is the one launch on trial.
 
         A request is that launch while requests come. A manager or a pool that sends none here
         would leave the pause standing for good (33871, 2026-12-23: 2 h 45 min), so the reading
@@ -206,6 +209,7 @@ class NativeServer(RelayServer):
         epoch = self.launches.admit()[0] if self.launches.snapshot()["failures"] else 0
         if epoch is None:
             raise UsageProbeError("usage_probe_launches_paused")
+        asked_at = self.refusals.clock()
         try:
             report = read()
             windows_from_report(report, 0)
@@ -215,6 +219,7 @@ class NativeServer(RelayServer):
             raise
         if epoch:
             self.launches.succeeded()
+        self.refusals.proved(asked_at)
         return report
 
     def reap(self):
@@ -1401,6 +1406,7 @@ def main():
     # After this many seconds without a reading the relay reads /usage through a CLI
     # of its own; turns count as readings. 0 reads only on request.
     p.add_argument("--usage-sync-seconds", type=int, default=1800)
+    # Without the reader nothing but a restart ends the hold after an outright refusal.
     p.add_argument("--no-usage-sync", action="store_true")
     # A caller's web search is run by a CLI of its own with the CLI's WebSearch tool.
     # With --no-web-search such a request is refused, as before 2026-12-14.

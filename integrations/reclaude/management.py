@@ -646,7 +646,9 @@ class Manager:
                 raise ManagementError("replacement_verification_pending")
             if action == "sync_usage":
                 # The relay's own CLI reads /usage; no model request, no scheduling change.
-                if not state["runtime"].get("http_ready"):
+                # A seat that holds after a refusal is not ready, and waits for this very reading.
+                holding = (state["runtime"].get("provider_refusal") or {}).get("holding") is True
+                if not (state["runtime"].get("http_ready") or holding):
                     raise ManagementError("usage_sync_requires_running_relay")
                 self.runtime("sync_usage")
             elif action == "resume_schedule":

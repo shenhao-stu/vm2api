@@ -12,7 +12,10 @@ import unittest
 import uuid
 
 from native_bridge_session import ContractError, NativeProviderError, NativeRateLimit, ProviderRefusal
+from native_bridge_session import ProviderUnauthorized
+from native_http import NativeServer
 from native_refusal_hold import FAILED_CHECK, FIRST_SECONDS, LONGEST_SECONDS, RefusalHold
+from native_usage import UsageProbeError, UsageSync
 from test_provider_refusal_closes_session import OverHttp
 
 
@@ -81,6 +84,57 @@ class Hold(unittest.TestCase):
         for first, longest in ((0, 10), (-1, 10), (20, 10)):
             with self.assertRaises(ValueError):
                 RefusalHold(first, longest)
+
+
+class HoldUntilProved(unittest.TestCase):
+    """A seat with an account of its own: the time is the least, not the end."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.hold = RefusalHold(clock=self.clock, evidence_required=True)
+
+    def test_time_alone_does_not_end_it(self):
+        self.assertEqual(self.hold.refused(), 180)
+        self.clock.now += 7 * 86400
+        self.assertIsNone(self.hold.admit())
+        self.assertEqual(self.hold.snapshot(),
+                         {"holding": True, "seconds_left": 0, "streak": 1, "holds": 1, "awaits_reading": True})
+
+    def test_a_report_asked_for_after_the_refusal_ends_it_but_not_before_its_time(self):
+        self.hold.refused()
+        self.clock.now += 60
+        self.hold.proved(self.clock.now)
+        self.assertIsNone(self.hold.admit())
+        self.assertEqual(self.hold.snapshot(), {"holding": True, "seconds_left": 120, "streak": 1, "holds": 1})
+        self.clock.now += 120
+        self.assertEqual(self.hold.admit(), 1)
+
+    def test_a_report_asked_for_before_the_last_refusal_proves_nothing(self):
+        asked = self.clock.now
+        self.hold.refused()
+        self.hold.proved(asked)  # asked at the very moment, too
+        self.assertTrue(self.hold.snapshot()["awaits_reading"])
+        self.clock.now += 30
+        asked = self.clock.now
+        self.clock.now += 5
+        self.hold.refused()      # a turn that was on its way: the same hold, but the account is still refused
+        self.hold.proved(asked)
+        self.clock.now += 1000
+        self.assertIsNone(self.hold.admit())
+        self.assertEqual(self.hold.snapshot()["holds"], 1)
+
+    def test_a_late_refusal_after_the_time_does_not_count_as_a_new_hold(self):
+        self.hold.refused()
+        self.clock.now += 500
+        self.assertEqual(self.hold.refused(), 0)
+        self.clock.now += 1
+        self.hold.proved(self.clock.now)
+        self.assertEqual(self.hold.admit(), 1)
+        self.assertEqual(self.hold.refused(), 360)  # refused straight after the hold
+
+    def test_a_report_without_a_refusal_changes_nothing(self):
+        self.hold.proved(self.clock.now)
+        self.assertEqual(self.hold.admit(), 0)
 
 
 class OverHttpHold(OverHttp):
@@ -167,6 +221,68 @@ class OverHttpHold(OverHttp):
             self.assertNotIn("refusal_hold_seconds", self.audit()[-1])
             self.assertEqual(self.server.refusals.snapshot()["holds"], 0, error)
             self.assertEqual(self.post(self.body())[0], 200, error)
+
+    REPORT = {"rate_limits": {"limits": [{"kind": "weekly_all", "percent": 12, "resets_at": None}]}}
+
+    def own_account(self):
+        """The hold of a seat with a profile, and the reading it takes when one falls due."""
+        self.server.refusals = RefusalHold(clock=self.clock, evidence_required=True)
+        self.answers, self.taken = self.REPORT, 0
+
+        def read():
+            self.taken += 1
+            self.clock.now += 5
+            if isinstance(self.answers, Exception):
+                raise self.answers
+            return self.answers
+
+        return UsageSync(self.server.usage, lambda: self.server.take_reading(read), self.server.usage_ready,
+                         self.root / "usage-sync.request", 600)
+
+    def test_a_refused_login_is_used_again_only_after_it_has_answered(self):
+        # 34064, 2026-12-23: the hold ran out, and two more turns went to the same refused login.
+        for error, status in ((ProviderUnauthorized(), 503), (ProviderRefusal("verification_required"), 400)):
+            sync = self.own_account()
+            _, answer = self.refuse_one(error)
+            self.assertEqual(answer[0], status)
+            launched = len(self.created)
+            self.clock.now += 3600
+            for failure in (UsageProbeError("usage_probe_no_report"), {}, {"rate_limits": {"limits": []}}):
+                self.answers = failure
+                self.assertIsNotNone(sync.run_once())
+                self.assertEqual(self.post(self.body())[0], 503)
+            self.assertEqual((self.health_answer()[1]["failed"], len(self.created)), ([FAILED_CHECK], launched))
+            self.answers = self.REPORT
+            self.assertIsNone(sync.run_once())
+            self.assertEqual(self.taken, 4)
+            self.assertEqual(self.post(self.body())[0], 200)
+            self.assertEqual(self.health_answer()[1]["failed"], [])
+
+    def test_a_reading_under_way_when_the_refusal_comes_is_not_its_evidence(self):
+        self.own_account()
+
+        def read():
+            self.clock.now += 5
+            self.server.refusals.refused()
+            self.clock.now += 5
+            return self.REPORT
+
+        self.server.take_reading(read)
+        self.clock.now += 3600
+        self.assertEqual(self.post(self.body())[0], 503)
+
+    def test_a_refusal_asks_for_no_reading(self):
+        sync = self.own_account()
+        due = sync.next_at
+        self.refuse_one()
+        self.assertEqual((sync.next_at, (self.root / "usage-sync.request").exists()), (due, False))
+
+    def test_only_a_seat_with_an_account_of_its_own_needs_a_report(self):
+        for profile in (None, self.root):
+            server = NativeServer(("127.0.0.1", 0), self.health, "k" * 40, self.root / ("p" if profile else "n"),
+                                  lambda *_: None, limits=self.server.limits, profile=profile)
+            self.addCleanup(server.server_close)
+            self.assertIs(server.refusals.evidence_required, profile is not None)
 
     def test_a_restart_does_not_carry_the_hold_over(self):
         # The health checks decide for a fresh process; the closed conversation stays closed.

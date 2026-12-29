@@ -114,6 +114,15 @@ class ManagerUsage(unittest.TestCase):
         self.f.s["schedulable"] = False
         self.assertIs(self.f.action("sync_usage")["sub"]["schedulable"], False)
 
+    def test_a_seat_that_waits_for_a_reading_may_be_asked_for_one(self):
+        # It holds after a refusal, so it is not ready, and nothing but this reading ends that.
+        self.f.r.update(http_ready=False, provider_refusal={"holding": False})
+        with self.assertRaises(ManagementError):
+            self.f.action("sync_usage")
+        self.f.r["provider_refusal"] = {"holding": True, "awaits_reading": True}
+        self.f.action("sync_usage")
+        self.assertEqual([c for c in self.f.calls if c[1] == "sync_usage"], [("runtime", "sync_usage")])
+
 
 if __name__ == "__main__":
     unittest.main()

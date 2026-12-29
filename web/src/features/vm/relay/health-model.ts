@@ -143,8 +143,16 @@ export function healthChecks(relay: NativeRelay): HealthCheck[] {
             key: 'worker',
             label: 'Worker',
             cls: 'warn',
-            text: 'Worker 未就绪',
-            detail: '工作进程在运行，但健康检查没有通过',
+            ...(runtime.provider_refusal?.holding
+              ? {
+                  text: '上游拒绝后停接',
+                  detail:
+                    '至少停 3 分钟，并等官方 CLI 读到一次额度才恢复；可点「同步额度」立即读取',
+                }
+              : {
+                  text: 'Worker 未就绪',
+                  detail: '工作进程在运行，但健康检查没有通过',
+                }),
           }
         : { key: 'worker', label: 'Worker', cls: 'ok', text: 'Worker 就绪' }
   return [exit, auth, native, worker]

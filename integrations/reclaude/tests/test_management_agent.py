@@ -51,6 +51,11 @@ class UnitState(unittest.TestCase):
         out, asked = self.status(False, {"ok": True})
         self.assertEqual((out["http_active"], out["http_ready"], asked), (False, False, False))
 
+    def test_status_tells_that_the_worker_holds_after_a_refusal(self):
+        holding = {"holding": True, "seconds_left": 0, "streak": 1, "holds": 1, "awaits_reading": True}
+        out, _ = self.status(True, {"ok": False, "failed": ["native_provider_refusal_hold"], "provider_refusal": holding})
+        self.assertEqual((out["http_ready"], out["provider_refusal"]), (False, holding))
+
 
 class PendingToolDrainTests(unittest.TestCase):
     def stop(self, state, *answers):

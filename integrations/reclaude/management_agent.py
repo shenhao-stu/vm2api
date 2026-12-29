@@ -56,7 +56,7 @@ def account_windows(config):
 
 
 # What the worker reports about itself and is passed on as it is: bounded figures only.
-WORKER_REPORTS = ("plan_usage", "performance", "pool", "launch_backoff")
+WORKER_REPORTS = ("plan_usage", "performance", "pool", "launch_backoff", "provider_refusal")
 
 
 def exit_addresses(config):
