@@ -54,6 +54,7 @@ UNANSWERED_SYNC_GRACE_SECONDS = 180
 # that died or hangs. All else in the file, `running` and `healthy` included, is then only
 # what it wrote last.
 HEARTBEAT_LIMIT_SECONDS = 240
+DAEMON_STALE = "native_daemon_stale"
 
 
 def daemon_process(proc, pid):
@@ -285,7 +286,7 @@ class NativeHealth:
             if not state["daemon"]["running"] or not (identity["gateway"]["healthy"] or awaiting):
                 failed.append("native_unavailable")
             if self.daemon_stale(state):
-                failed.append("native_daemon_stale")
+                failed.append(DAEMON_STALE)
             if not state["daemon"].get("leak_report"):
                 failed.append("native_reporting_unavailable")
             current = (self.home / ".rec/claude/current").read_text().strip()

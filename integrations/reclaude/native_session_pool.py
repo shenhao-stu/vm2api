@@ -240,6 +240,27 @@ class SessionPool:
             if self.entries.get(key) is entry:
                 self.entries.pop(key)
 
+    def _decision(self, tenant, body, key):
+        """What lease() would decide now, or None where no channel decides. Called under the lock; reads only."""
+        if self.channel_store is None:
+            return None
+        import native_bridge_session as native
+        from native_channel_policy import select_channel
+        snapshot = self.channel_store.snapshot(key, self.entries, self.capacity, requested_model=body["model"])
+        return None if snapshot is None else select_channel(
+            tenant, body, snapshot, native=native, session_identity=session_identity,
+            allow_history_import=self.allow_history_import, check_capacity=False, aside=False)
+
+    def claim(self, tenant, body):
+        """The code lease() would refuse this request with, or None. Creates and marks nothing."""
+        try:
+            native_options(body)
+            with self.lock:
+                decision = None if self.stopped else self._decision(tenant, body, session_key(tenant, body))
+            return decision.code if decision is not None and decision.action == 'reject' else None
+        except (ContractError, OSError, ValueError, KeyError, TypeError):
+            return None
+
     def running(self, tenant, body):
         """Whether lease() would hand this request a CLI that is already up.
 
@@ -252,20 +273,11 @@ class SessionPool:
             with self.lock:
                 if self.stopped:
                     return False
-                if self.channel_store is not None:
-                    import native_bridge_session as native
-                    from native_channel_policy import select_channel
-                    snapshot = self.channel_store.snapshot(
-                        key, self.entries, self.capacity, requested_model=body["model"])
-                    if snapshot is not None:
-                        decision = select_channel(
-                            tenant, body, snapshot, native=native,
-                            session_identity=session_identity,
-                            allow_history_import=self.allow_history_import, check_capacity=False,
-                            aside=False)
-                        if decision.action == 'reject':
-                            return False
-                        key = decision.channel_key
+                decision = self._decision(tenant, body, key)
+                if decision is not None:
+                    if decision.action == 'reject':
+                        return False
+                    key = decision.channel_key
                 entry = self.entries.get(key)
                 if entry is None or entry.session.failed:
                     return False

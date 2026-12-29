@@ -165,6 +165,10 @@ class ReplyCache:
             self.running[key] = threading.Event()
         return key
 
+    def is_running(self, scope, request):
+        with self.lock:
+            return (scope, request) in self.running
+
     def finish(self, key):
         if key is None:
             return

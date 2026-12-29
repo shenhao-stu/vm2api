@@ -53,6 +53,21 @@ class ChannelTests(unittest.TestCase):
             with self.pool.lease('tenant', different):
                 self.fail('uncertain scope leased')
 
+    def test_a_claim_is_told_without_taking_or_changing_anything(self):
+        other = {**self.body, 'messages': [{'role': 'user', 'content': 'another request'}]}
+        files = sorted((self.root / 'sessions').rglob('*'))
+        self.assertIsNone(self.pool.claim('tenant', self.body))
+        self.assertEqual(files, sorted((self.root / 'sessions').rglob('*')))
+        with self.pool.lease('tenant', self.body) as session:
+            self.completed(session, self.body)
+        files = sorted((str(p), p.stat().st_mtime_ns) for p in (self.root / 'sessions').rglob('*'))
+        self.assertEqual(self.pool.claim('tenant', self.body), 'request_already_consumed')
+        self.assertIsNone(self.pool.claim('tenant', other))
+        self.assertIsNone(self.pool.claim('someone else', self.body))
+        self.assertIsNone(self.pool.claim('tenant', {**self.body, 'messages': 'not a history'}))
+        self.assertEqual(files, sorted((str(p), p.stat().st_mtime_ns) for p in (self.root / 'sessions').rglob('*')))
+        self.assertFalse(any(entry.busy for entry in self.pool.entries.values()))
+
     def tearDown(self):
         self.pool.close()
         self.temp.cleanup()

@@ -25,7 +25,7 @@ from native_bridge_session import ProviderRefusal, ProviderUnauthorized, grant_t
 from native_closed_sessions import CODE as SESSION_CLOSED, ClosedSessions
 from native_bridge_session import POLICY_PROBE_SECONDS, POLICY_WAIT_SECONDS
 from native_session_pool import SessionPool, host_memory_low, memory_pressure, session_key
-from native_health import NativeHealth, UNANSWERED_SYNC_GRACE_SECONDS, validate_official
+from native_health import DAEMON_STALE, NativeHealth, UNANSWERED_SYNC_GRACE_SECONDS, validate_official
 from native_bridge_session import REQUEST_FIELDS, history_shape, signature, unknown_field_message, with_inline_tools
 from native_reply_cache import REPLAYABLE, ZERO_USAGE, ReplyCache, without_usage
 from native_launch_backoff import LAUNCH_REFUSED, LaunchBackoff
@@ -742,7 +742,8 @@ class NativeHandler(RelayHandler):
                     and not server.management_pause.exists()
                     and not server.maintenance_error
                     and server.refusals.admit() is not None
-                    and not server.relay.failed_health_checks() and server.proof()
+                    # A dead daemon cannot start a turn. Whose the finished answer is stays the same.
+                    and server.relay.failed_health_checks() in ([], [DAEMON_STALE]) and server.proof()
                     and server.closed.get(scope) is None
                     and not self.policy_closed(scope)
                     and account == server.reply_account())
@@ -793,6 +794,30 @@ class NativeHandler(RelayHandler):
         except OSError:
             record["status"] = 499
         return True
+
+    def refuse_running(self, record, request):
+        """Before any refusal that a pool takes as leave to run the request elsewhere.
+
+        A repeat of a request that is running here is not one of those: it was dispatched
+        and will be paid for, whatever has become of the seat since. Its caller gets the 429
+        of a busy conversation, which moves nothing to another account, and tries again.
+        """
+        if request is not None and self.server.replies.is_running(record["session_pool_key"], request):
+            raise Rejection(429, "session_busy")
+
+    def refuse_unready(self, record, failed, tenant, body, request):
+        """The 503 of an unready seat.
+
+        Where only the daemon died the account is in order. A request this seat has already
+        run is then answered as before: from the finished turn, or with the refusal to run it
+        twice.
+        """
+        record["readiness_failures"] = failed
+        self.refuse_running(record, request)
+        claim = self.server.pool.claim(tenant, body) if failed == [DAEMON_STALE] else None
+        if claim in REPLAYABLE:
+            raise RequestRejected(claim)
+        raise Rejection(503, "native_not_ready")
 
     def do_POST(self):
         self.request_body_read = False
@@ -917,22 +942,20 @@ class NativeHandler(RelayHandler):
             failed = self.server.relay.failed_health_checks()
             if "native_device_revoked" in failed:
                 self.server.latch()
-            if failed or not self.server.proof():
-                record["readiness_failures"] = failed or ["official_proof_unavailable"]
-                raise Rejection(503, "native_not_ready")
             account = self.server.reply_account()
+            if account is not None and not prewarm:
+                request_signature = reply_signature(original_body, account)
+            if failed or not self.server.proof():
+                self.refuse_unready(record, failed or ["official_proof_unavailable"], tenant, body, request_signature)
             if account is None:
                 record["readiness_failures"] = ["native_identity_not_ready"]
                 raise Rejection(503, "native_not_ready")
-            if not prewarm:
-                request_signature = reply_signature(original_body, account)
             hold_token = self.server.refusals.admit()
             if hold_token is None:
                 # The provider has just refused a turn here outright. A turn sent
                 # now would be refused too and its conversation closed with it;
                 # the 503 of an unready seat lets a pool use another account.
-                record["readiness_failures"] = [REFUSAL_HOLD]
-                raise Rejection(503, "native_not_ready")
+                self.refuse_unready(record, [REFUSAL_HOLD], tenant, body, request_signature)
             closed = None if prewarm else self.server.usage.closed_window(body["model"])
             if closed is not None:
                 # The account's own window is closed and its reading is recent. The
@@ -941,6 +964,7 @@ class NativeHandler(RelayHandler):
                 # lets a pool continue the same request on another account.
                 if self.serve_replay(body, record, "native_rate_limit", started, account, request_signature):
                     return
+                self.refuse_running(record, request_signature)
                 record["quota_admission"] = closed[0]
                 raise QuotaClosed(body["model"], *closed)
             launch_epoch, launch_wait = self.server.launches.admit()
@@ -954,6 +978,7 @@ class NativeHandler(RelayHandler):
                 # The pause is about starting CLIs. A conversation whose own CLI
                 # is already running starts nothing, so it is still served. Its
                 # outcome neither ends nor lengthens the pause.
+                self.refuse_running(record, request_signature)
                 if prewarm or not self.server.pool.running(tenant, body):
                     raise Rejection(503, LAUNCH_REFUSED)
                 record["launch_backoff_bypassed"] = True
