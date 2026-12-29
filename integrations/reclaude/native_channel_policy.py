@@ -270,13 +270,19 @@ def appended_text_prior(consumed, messages, final_user, signature):
 
 
 def independent_tool_retry(snapshot, concurrent, identity, request, results):
-    """A retired channel has no pending IDs after eviction. Its refusal proof survives.
+    """Tool results that no idle channel waits for, and that still belong to no busy one.
+
+    A retired channel has no pending IDs after eviction. Its refusal proof survives.
+    Or no channel here issued any of the calls: the conversation was on another
+    seat until now. Its subagents then arrive one beside the other, each with
+    results for calls made there, and need not wait for each other.
 
     Only skip the wait behind unrelated anchors. The normal admission checks
     below still require a fresh channel and enforce the original retry limit.
     """
-    if (not results or (request, identity) not in snapshot.unbilled_retries
-            or not results <= snapshot.issued_tool_ids - snapshot.abandoned_tool_ids
+    refused = ((request, identity) in snapshot.unbilled_retries
+               and results <= snapshot.issued_tool_ids - snapshot.abandoned_tool_ids)
+    if (not results or not (refused or not results & snapshot.issued_tool_ids)
             or not concurrent or len(snapshot.inflight_requests) != len(concurrent)
             or snapshot.inflight_result_ids is None or results & snapshot.inflight_result_ids
             or results & snapshot.streaming_tools):
