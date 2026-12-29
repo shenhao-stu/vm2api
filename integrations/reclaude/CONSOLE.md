@@ -259,6 +259,37 @@ not a revocation and no latch is set.
   client whose own login moved to another organization; a caller using an API key
   through the relay never receives it.
 
+### When a seat cannot serve
+
+The manager reads a seat every half minute. A seat that shows one of these faults in
+four readings in a row (a minute and a half) stops being scheduled, and
+`seat-fault-pause.json` keeps the reason. Turns already running are not touched.
+
+| Fault | What the reading says | What brings the seat back |
+| --- | --- | --- |
+| `http_stopped` | systemd reports the worker's unit inactive | an operator (`start` or `resume_schedule`) |
+| `daemon_stale` | the check `native_daemon_stale` | a heartbeat written after the pause |
+| `upgrade_required` | the provider answers the account sync with 426 | a later sync it answers |
+| `launch_failures` | three or more launches refused in a row | a launch count of 0 and a `/usage` reading begun after the pause |
+
+- A reading that fails, a worker that does not answer or a state that cannot be read is
+  neither a fault nor health. It pauses nothing and brings nothing back; the audit
+  event `seat_state_unknown` reports it once. A broken line to the machine therefore
+  never stops a seat.
+- Only this pause is undone by itself: four readings without a fault, the evidence in the
+  table for every fault recorded, the checks of a manual resume and a fresh exit check.
+  Time alone brings nothing back, and a restarted manager counts anew.
+- It is opt-in by the seat's `verified-swap.json`. A seat without that file, one kept for
+  its owner among them, stays paused until an operator resumes it.
+- A seat that was not scheduled when the fault appeared gets no record and is never
+  started. An operator's pause, stop or resume during the pause ends the record and
+  stands. So does an account the provider refuses meanwhile. A change made directly in
+  Sub2API is noticed when the seat is found scheduled; one that is taken back between
+  two readings is not.
+
+Status reports `seat_fault_pause` (`at`, `faults`) while it lasts. Audit events are
+`seat_fault_paused`, `seat_fault_resumed` and `seat_fault_pause_superseded`.
+
 A launch waits at most 30 seconds for the provider's policy confirmation, and 15
 when it only probes whether launches may resume (800 launches confirmed in 2 s at
 the median and 13 s at the most). A caller used to wait 90.

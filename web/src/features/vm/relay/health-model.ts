@@ -207,6 +207,13 @@ export function upstreamSwap(
 
 export const UPSTREAM_SWAP_TEXT = '上游换号保护 · 会话已迁移'
 
+const SEAT_FAULTS: Record<string, string> = {
+  http_stopped: 'HTTP 工作进程已停止',
+  daemon_stale: '守护进程无心跳',
+  upgrade_required: '客户端版本被上游拒绝',
+  launch_failures: 'CLI 连续启动失败',
+}
+
 /** 需要管理员知道、但不属于四项健康检查的情况。 */
 export function seatNotices(relay: NativeRelay, now: number): SeatNotice[] {
   const notices: SeatNotice[] = []
@@ -266,6 +273,17 @@ export function seatNotices(relay: NativeRelay, now: number): SeatNotice[] {
       text: '席位美元额度用尽，已自动停调；额度恢复后自动恢复',
       hint: '在途请求不受影响',
     })
+  if (relay.seat_fault_pause) {
+    const faults = relay.seat_fault_pause.faults
+    notices.push({
+      key: 'seat_fault',
+      cls: 'warn',
+      text: `席位无法服务，已自动停调：${faults.map((name) => SEAT_FAULTS[name] ?? name).join('、') || '原因读不到'}`,
+      hint: faults.includes('http_stopped')
+        ? '启动后需人工恢复调度'
+        : '有恢复证据才会恢复，不按时间放行；未开启自动恢复的席位需人工恢复',
+    })
+  }
   const backoff = launchBackoffText(relay)
   if (backoff) notices.push({ key: 'launch', cls: 'warn', text: backoff })
   return notices

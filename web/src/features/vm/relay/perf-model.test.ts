@@ -249,6 +249,24 @@ describe('seat health', () => {
     ])
   })
 
+  it('says why the manager stopped scheduling a seat that could not serve', () => {
+    const notice = (faults: string[]) =>
+      seatNotices(
+        relayFixture({ seat_fault_pause: { at: NOW / 1000, faults } }),
+        NOW
+      ).find((item) => item.key === 'seat_fault')
+    expect(notice(['daemon_stale', 'launch_failures'])?.text).toBe(
+      '席位无法服务，已自动停调：守护进程无心跳、CLI 连续启动失败'
+    )
+    expect(notice(['http_stopped'])?.hint).toBe('启动后需人工恢复调度')
+    expect(notice([])?.text).toContain('原因读不到')
+    expect(
+      seatNotices(relayFixture({ seat_fault_pause: null }), NOW).some(
+        (item) => item.key === 'seat_fault'
+      )
+    ).toBe(false)
+  })
+
   it('reads the upstream swap record from the relay item or, on older backends, from runtime', () => {
     const record = {
       active: true,
