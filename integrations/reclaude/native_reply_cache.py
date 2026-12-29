@@ -56,6 +56,7 @@ class ReplyCache:
         self.max_waiters, self.clock = max_waiters, clock
         self.lock = threading.Lock()
         self.running = {}
+        self.accounts = {}  # of each running request, the account it began on
         self.waiting = set()
 
     def path(self, scope, request):
@@ -156,24 +157,27 @@ class ReplyCache:
             return None
         return reply
 
-    def begin(self, scope, request):
+    def begin(self, scope, request, account=None):
         """Mark the dispatching request so one identical repeat can join it."""
         key = (scope, request)
         with self.lock:
             if key in self.running:
                 return None
             self.running[key] = threading.Event()
+            self.accounts[key] = account
         return key
 
-    def is_running(self, scope, request):
+    def running_in(self, scope):
+        """What runs in this session: each request, with the account it began on."""
         with self.lock:
-            return (scope, request) in self.running
+            return [(request, account) for (owner, request), account in self.accounts.items() if owner == scope]
 
     def finish(self, key):
         if key is None:
             return
         with self.lock:
             finished = self.running.pop(key, None)
+            self.accounts.pop(key, None)
         if finished:
             finished.set()
 

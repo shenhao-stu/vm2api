@@ -389,6 +389,9 @@ class ReplyCacheHTTP(unittest.TestCase):
         yield 503, patch.object(relay, "failed_health_checks", return_value=["native_daemon_stale"])
         yield 503, patch.object(relay, "failed_health_checks", return_value=["native_account_needs_review"])
         yield 503, patch.object(self.server, "proof", return_value=False)
+        # Whose seat this is cannot be read, or it is another account's by now.
+        yield 503, patch.object(self.server, "reply_account", return_value=None)
+        yield 503, patch.multiple(self.server, proof=lambda: False, reply_account=lambda: ("another", "account"))
         yield 503, patch.object(self.server.refusals, "admit", return_value=None)
         yield 429, patch.object(self.server.usage, "closed_window", return_value=("five_hour", 3600, None))
         yield 503, patch.object(launches, "admit", return_value=(None, 30))
@@ -405,9 +408,9 @@ class ReplyCacheHTTP(unittest.TestCase):
                     status, raw = self.request(other)  # not running: free to go elsewhere
                     self.assertEqual(status, elsewhere, number)
                     self.assertNotEqual(json.loads(raw), self.BUSY)
-        rows = self.audit(18)
+        rows = self.audit(24)
         self.assertEqual(rows[0]["readiness_failures"], ["native_daemon_stale"])
-        self.assertEqual([row["attempts"] for row in rows], [0] * 18)
+        self.assertEqual([row["attempts"] for row in rows], [0] * 24)
         self.assertEqual(self.dispatches(), 1)
         self.release.set()
         worker.join(8)
@@ -498,6 +501,14 @@ class ReplyCacheStore(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_what_runs_is_told_only_to_its_own_session_and_only_while_it_runs(self):
+        key = self.cache.begin("a" * 64, "1" * 64, ("binding", "org"))
+        self.cache.begin("b" * 64, "2" * 64)
+        self.assertEqual(self.cache.running_in("a" * 64), [("1" * 64, ("binding", "org"))])
+        self.assertEqual(self.cache.running_in("c" * 64), [])
+        self.cache.finish(key)
+        self.assertEqual(self.cache.running_in("a" * 64), [])
 
     def test_rejects_unsafe_keys_and_oversized_or_unfinished_answers(self):
         for scope, request in (("../x", "b" * 64), (self.scope, "B" * 64), (self.scope, "b" * 63), (None, "b" * 64)):
