@@ -113,13 +113,19 @@ class ConfigurationCompatibilityTests(unittest.TestCase):
     def test_pending_mixed_results_require_exact_ids_before_any_mutation(self):
         follow = self.checkpoint(pending=True)
         follow['max_tokens'] = 2048
-        follow['messages'][-1]['content'] = [{'type': 'tool_result', 'tool_use_id': 'another_session', 'content': 'result'}, {'type': 'text', 'text': 'user text'}]
         saved = (self.path / 'continuation.json').read_bytes()
-        with self.assertRaisesRegex(ContractError, 'tool_result_set_mismatch'):
-            list(self.session.request(follow))
-        self.assertEqual(self.session.pending_ids, {'tool_fixture'})
-        self.assertFalse(self.session.failed)
-        self.assertEqual((self.path / 'continuation.json').read_bytes(), saved)
+        own, other = ({'type': 'tool_result', 'tool_use_id': i, 'content': 'result'}
+                      for i in ('tool_fixture', 'another_session'))
+        image = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'aGVsbG8='}}
+        for content in ([other, {'type': 'text', 'text': 'user text'}], [other, image], [image], [own, own, image],
+                        [own, {'type': 'tool_reference', 'tool_name': 'Read'}]):
+            with self.subTest(content=[b['type'] for b in content]):
+                follow['messages'][-1]['content'] = content
+                with self.assertRaisesRegex(ContractError, 'tool_result_set_mismatch'):
+                    list(self.session.request(follow))
+                self.assertEqual(self.session.pending_ids, {'tool_fixture'})
+                self.assertFalse(self.session.failed)
+                self.assertEqual((self.path / 'continuation.json').read_bytes(), saved)
 
     def test_legacy_checkpoint_requires_exact_old_configuration_before_migration(self):
         follow = self.checkpoint()

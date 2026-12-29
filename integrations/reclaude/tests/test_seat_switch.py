@@ -299,6 +299,35 @@ class SeatSwitch(unittest.TestCase):
         self.assertEqual(self.b.imported()[0], ('user', [PIXEL, PAGES, text('compare')]))
         self.assertEqual(self.b.sent(), [text('and this?'), PIXEL])
 
+    def test_an_image_or_document_beside_a_result_is_taken_where_the_call_was_made_and_elsewhere(self):
+        for beside in ([PIXEL], [PAGES], [PIXEL, text('what is this?'), PAGES]):
+            self.body['metadata'] = {'user_id': str(uuid.uuid4())}
+            kept = self.a.turn(self.ask(user('look')), [call('toolu_a'), call('toolu_b')])
+            channel = self.a.session
+            asked = user(result('toolu_a', [text('1')]), result('toolu_b', [text('2')]), *beside)
+            for seat in (self.a, self.b):
+                with self.subTest(beside=[b['type'] for b in beside], seat=seat.root.name):
+                    before = seat.dispatches()
+                    again = seat.turn(self.ask(user('look'), kept, asked), [text('seen')])
+                    self.assertEqual(seat.sent(), asked['content'])
+                    self.assertEqual(seat.dispatches(), before + 1)
+                    # The same request once more gets the answer it had. It does not run again.
+                    self.assertEqual(seat.post(self.ask(user('look'), kept, asked)), (200, again))
+                    self.assertEqual(seat.dispatches(), before + 1)
+                if seat is self.a:  # its own conversation went on, started again at the call
+                    self.assertIs(seat.session, channel)
+                    self.assertEqual((channel.cold_reason, channel.pending_ids), ('tool_restart', set()))
+                    self.assertEqual(list(channel.directory.glob('*.result.json')), [])
+            self.a.turn(self.ask(user('look'), kept, asked, again, user('and now?')), [text('done')])
+            self.assertIs(self.a.session, channel)
+
+    def test_what_is_beside_a_result_does_not_excuse_a_missing_one(self):
+        kept = self.a.turn(self.ask(user('look')), [call('toolu_a'), call('toolu_b')])
+        status, said = self.a.post(self.ask(user('look'), kept, user(result('toolu_a'), PIXEL)))
+        self.assertEqual((status, said['code']), (400, 'imported_tool_result_set_mismatch'))
+        self.a.turn(self.ask(user('look'), kept, user(result('toolu_a'), result('toolu_b'), PIXEL)), [text('seen')])
+        self.assertEqual(self.a.dispatches(), 2)
+
     def test_web_search_blocks_of_an_earlier_turn_become_text(self):
         # Written by an account that runs the provider's search itself; a seat never answers with them.
         found = [{'type': 'web_search_result', 'title': 'Release notes', 'url': 'https://example.com/n',

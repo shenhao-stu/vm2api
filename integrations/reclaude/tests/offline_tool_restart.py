@@ -3,8 +3,8 @@
 Synthetic loopback responses, no outbound network. NATIVE_CLI selects the binary;
 Linux additionally requires NATIVE_NETWORK_ISOLATED=1 and --network=none.
 
-A turn's tool results reach a new CLI process whenever the caller adds text to
-them, or the process that issued the calls was retired while the caller ran
+A turn's tool results reach a new CLI process whenever the caller adds text or an
+image to them, or the process that issued the calls was retired while the caller ran
 them. The process that issued the calls is stopped first. On a seat it takes
 about two seconds to leave and records the calls it was waiting for as failed;
 here, with nothing to flush, it is gone before it writes that, so the record is
@@ -23,6 +23,8 @@ from native_history import transcript_path
 os.umask(0o077)
 root = Path(tempfile.mkdtemp(prefix='reclaude-tool-restart-'))
 calls, tools_asked = [], [1]
+# One white pixel.
+PIXEL = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==')
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -146,7 +148,7 @@ def stopped_as_on_a_seat(session):
 def conversation(name, how, parallel, removed):
     """Three rounds of results, each reaching a CLI process other than the one that issued the calls.
 
-    `how` is why: the caller added text to its results ('text'), or the process
+    `how` is why: the caller added text ('text') or an image ('image') to its results, or the process
     was retired while the caller ran the tools ('retired'). `removed` is whether
     the relay removes what the stopped process recorded, as it does.
     """
@@ -179,6 +181,9 @@ def conversation(name, how, parallel, removed):
             returned += [c['content'] for c in content]
             if how == 'text':
                 content.append({'type': 'text', 'text': 'NOTE_' + turn})
+            elif how == 'image':
+                content.append({'type': 'image', 'source': {
+                    'type': 'base64', 'media_type': 'image/png', 'data': PIXEL}})
             else:
                 session.expire_tool_wait()
             answered = run(session, {**base, 'messages': history + [{'role': 'user', 'content': content}]})
@@ -188,6 +193,8 @@ def conversation(name, how, parallel, removed):
                             'reason': session.cold_reason, 'removed': session.unsent_results,
                             'results_missing': sum(not any(r in g for g in got) for r in returned),
                             'results_not_the_callers': sum(not any(r in g for r in returned) for g in got),
+                            'image_sent_once': sum(PIXEL in json.dumps(b) for b in uncached(
+                                answered['messages'][-1]['content'])) == (how == 'image'),
                             'own_thinking_sent': sum(b.get('type') == 'thinking' for b in sent)})
             asked = answered
         # What the processes that were stopped left on record for the calls they were waiting for.
@@ -208,11 +215,11 @@ def conversation(name, how, parallel, removed):
 try:
     report = {how + ('-parallel' if parallel > 1 else '') + ('' if removed else '-records-left'):
               conversation(how + str(parallel) + str(removed), how, parallel, removed)
-              for removed in (False, True) for how in ('text', 'retired') for parallel in (1, 3)}
+              for removed in (False, True) for how in ('text', 'image', 'retired') for parallel in (1, 3)}
 
     def whole(turns):
         return all(turn['shared'] == turn['messages_before'] and not turn['results_missing']
-                   and not turn['results_not_the_callers'] for turn in turns[:-1])
+                   and not turn['results_not_the_callers'] and turn['image_sent_once'] for turn in turns[:-1])
     # With the records left, the fault this guards against must show: otherwise the run proves nothing.
     ok = (all(whole(turns) for name, turns in report.items() if not name.endswith('-records-left'))
           and not any(whole(turns) for name, turns in report.items() if name.endswith('-records-left')))
