@@ -37,7 +37,7 @@ from native_prompt_limit import CODE as PROMPT_TOO_LONG, LongPrompts
 from native_body_delta import FIELDS as BODY_FIELDS, HEADER as BODY_HEADER, KEPT as BODY_KEPT, STORED as BODY_STORED
 from native_body_delta import MISMATCH as BODY_MISMATCH, BodyStore
 from native_retention import Retention
-from native_usage import UsageStore, UsageSync, probe as usage_probe
+from native_usage import UsageProbeError, UsageStore, UsageSync, windows_from_report, probe as usage_probe
 from native_web_search import Searches, SearchSession, server_tool
 
 # Refusals that start nothing and clear once another turn on this relay ends.
@@ -167,7 +167,7 @@ class NativeServer(RelayServer):
         self.usage = UsageStore(root / "usage-windows.safe.json", usage_sync_seconds)
         self.usage_sync = None
         if read_usage is not None:
-            self.usage_sync = UsageSync(self.usage, read_usage, self.usage_ready,
+            self.usage_sync = UsageSync(self.usage, lambda: self.take_reading(read_usage), self.usage_ready,
                                         root / "usage-sync.request", usage_sync_seconds)
             self.usage_sync.start()
         # A caller whose turn may belong to a busy channel, or whose relay has no
@@ -189,9 +189,33 @@ class NativeServer(RelayServer):
 
     def usage_ready(self):
         """A reading starts a CLI of its own: not while launches are paused or memory is short."""
+        launches = self.launches.snapshot()
         return (not self.latched and not self.relay.failed_health_checks()
-                and not self.launches.snapshot()["failures"]
+                and not launches["retry_in_seconds"] and not launches["probing"]
                 and not self.short_of_memory())
+
+    def take_reading(self, read):
+        """One /usage reading. After refused launches it is the one launch on trial.
+
+        A request is that launch while requests come. A manager or a pool that sends none here
+        would leave the pause standing for good (33871, 2026-12-23: 2 h 45 min), so the reading
+        that falls due anyway may end it. None is taken earlier for this. A whole report means
+        that the CLI started and the provider answered this account; anything else lengthens
+        the pause, as a refused request does.
+        """
+        epoch = self.launches.admit()[0] if self.launches.snapshot()["failures"] else 0
+        if epoch is None:
+            raise UsageProbeError("usage_probe_launches_paused")
+        try:
+            report = read()
+            windows_from_report(report, 0)
+        except BaseException:
+            if epoch:
+                self.launches.failed(epoch)
+            raise
+        if epoch:
+            self.launches.succeeded()
+        return report
 
     def reap(self):
         while not self.stop_reaper.wait(30):
