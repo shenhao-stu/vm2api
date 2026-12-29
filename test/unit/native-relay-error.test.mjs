@@ -262,3 +262,50 @@ test('a history from another service keeps its type, and is not sent again', () 
   }
   for (const status of [403, 429, 502]) assert.equal(safeNativeRelayError(status, { code: 'foreign_turn' }, 'm'), null)
 })
+
+// What a seat answers with --gateway-failover when the provider's gateway turned a turn
+// away with 502 or 503 and the seat proved that nothing was produced or counted.
+const gatewayRefusal = {
+  type: 'api_error',
+  code: 'native_upstream_gateway_error',
+  message:
+    'native_upstream_gateway_error：上游网关拒绝了这次调用，没有产生输出，也没有计入用量。可以原样重试；连续失败时请稍后再试。',
+  details: { upstream_type: 'gateway_error', upstream_status: 502, retry: 'same_request', unbilled: true },
+}
+
+test('a proved gateway refusal keeps the mark that lets a pool move it once', () => {
+  assert.deepEqual(safeNativeRelayError(503, gatewayRefusal, 'claude-opus-5-5'), gatewayRefusal)
+  const secret = {
+    ...gatewayRefusal,
+    message: 'Bearer sk-secret',
+    details: { ...gatewayRefusal.details, upstream_status: 429, url: 'sk-secret' },
+  }
+  assert.deepEqual(safeNativeRelayError(503, secret, 'claude-opus-5-5'), {
+    type: 'api_error',
+    code: 'native_upstream_gateway_error',
+    message: 'native_upstream_gateway_error',
+    details: { upstream_type: 'gateway_error', retry: 'same_request', unbilled: true },
+  })
+})
+
+test('a gateway refusal without the full mark keeps its old shape', () => {
+  const { unbilled: _u, ...unproved } = gatewayRefusal.details
+  const { retry: _r, ...unadvised } = gatewayRefusal.details
+  for (const details of [
+    unproved,
+    unadvised,
+    undefined,
+    null,
+    { ...gatewayRefusal.details, unbilled: 'true' },
+    { ...gatewayRefusal.details, unbilled: 1 },
+    { ...gatewayRefusal.details, retry: true },
+  ]) {
+    assert.equal(safeNativeRelayError(503, { ...gatewayRefusal, details }, 'claude-opus-5-5'), null)
+  }
+  for (const status of [400, 429, 500, 502, 504]) {
+    assert.equal(safeNativeRelayError(status, gatewayRefusal, 'claude-opus-5-5'), null)
+  }
+  for (const code of ['native_not_ready', 'native_account_unauthorized_not_ready', undefined]) {
+    assert.equal(safeNativeRelayError(503, { ...gatewayRefusal, code }, 'claude-opus-5-5'), null)
+  }
+})

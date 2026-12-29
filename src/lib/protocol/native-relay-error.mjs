@@ -21,19 +21,35 @@ export function safeNativeRelayError(status, error, model) {
   // The provider refused the conversation outright. The caller in front of the
   // pool reads `session_closed` and stops the conversation on every account.
   const closed = status === 400 && code === 'upstream_refused_session_closed'
-  if (!consumed && !closed && !(status === 429 && code === 'native_rate_limit')) return null
+  const refused = isUnbilledGatewayRefusal(status, error)
+  if (!consumed && !closed && !refused && !(status === 429 && code === 'native_rate_limit')) return null
 
   const details = consumed ? { no_replay: true } : {}
   const quota = error?.details
   let message = code
   if (
-    (consumed || closed) &&
+    (consumed || closed || refused) &&
     typeof error?.message === 'string' &&
     error.message.startsWith(`${code}：`) &&
     error.message.length <= 240 &&
     !/[\u0000-\u001f\u007f]/.test(error.message)
   ) {
     message = error.message
+  }
+  if (refused) {
+    // The pool reads the last two fields: it may run this request on one other account.
+    const upstream = quota.upstream_status
+    return {
+      type: 'api_error',
+      code,
+      message,
+      details: {
+        upstream_type: 'gateway_error',
+        ...(upstream === 502 || upstream === 503 ? { upstream_status: upstream } : {}),
+        retry: 'same_request',
+        unbilled: true,
+      },
+    }
   }
   if (closed) {
     const reason = quota?.upstream_type
@@ -120,5 +136,20 @@ export function isUnbilledModelQuotaRefusal(error, model) {
     Number.isSafeInteger(quota.reset_seconds) &&
     quota.reset_seconds > 0 &&
     quota.reset_seconds <= 7 * 24 * 60 * 60
+  )
+}
+
+/**
+ * The provider's gateway turned the turn away, and the relay proved that nothing
+ * was produced or counted. A relay says so only when its operator allows a pool to
+ * run such a request on another account; without all three marks it stays an
+ * ordinary error.
+ */
+function isUnbilledGatewayRefusal(status, error) {
+  return (
+    status === 503 &&
+    error?.code === 'native_upstream_gateway_error' &&
+    error.details?.unbilled === true &&
+    error.details.retry === 'same_request'
   )
 }
