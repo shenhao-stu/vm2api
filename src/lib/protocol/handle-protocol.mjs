@@ -1590,7 +1590,8 @@ export function createHandleProtocol(deps) {
             boundAccountId: keptAccount,
             boundVmId: keptVm,
             vmId: selected.vmId,
-            epoch: extra.freshSlot ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}` : 'pending',
+            // Requests that give up the same session id side by side move to the same next one.
+            epoch: extra.freshSlot ? `after:${extra.retiredSession || attemptStartedAt}` : 'pending',
           })
           if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
           const credMode = credentialModeFromOauth(selected.vm?.claude || {})

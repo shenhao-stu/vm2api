@@ -1867,7 +1867,7 @@ function parallelSession(t) {
   const runner = new FailoverRunner({ scheduler: new Scheduler([candidate(1)]), stickyRouter })
   const started = []
   const finish = {}
-  const send = (id, opening, { hold = true, turn = 1 } = {}) =>
+  const send = (id, opening, { hold = true, turn = 1, emptyFirst = null, retired = {} } = {}) =>
     runner.run({
       requestId: id,
       canonicalBody: {
@@ -1884,14 +1884,16 @@ function parallelSession(t) {
       },
       model: 'claude-opus-test',
       stickyKey: 'session',
-      applyAttempt: (body, _selected, extra) => ({
-        body,
-        meta: { sessionId: extra.stickyBound?.sessionId || `minted-by-${id}` },
-      }),
-      callAttempt: ({ attemptMeta }) => {
+      applyAttempt: (body, _selected, extra) => {
+        if (extra.freshSlot) retired[id] = extra.retiredSession
+        const kept = extra.freshSlot ? `after-${extra.retiredSession}` : extra.stickyBound?.sessionId
+        return { body, meta: { sessionId: kept || `minted-by-${id}` } }
+      },
+      callAttempt: ({ attemptMeta, attemptNo }) => {
         started.push([id, attemptMeta.sessionId])
         if (!hold) return success()
-        return new Promise((resolve) => (finish[id] = () => resolve(success())))
+        const reply = emptyFirst && attemptNo === 1 ? emptyFirst : success()
+        return new Promise((resolve) => (finish[id] = () => resolve(reply)))
       },
     })
   const settle = () => new Promise((resolve) => setTimeout(resolve, 15))
@@ -1990,4 +1992,18 @@ test('helpers that arrive together after a VM move share one outbound session id
   assert.equal(new Set(sent).size, 1)
   assert.notEqual(sent[0], 'previous-outbound')
   assert.equal(stickyRouter.resolve(stickyKey).sessionId, sent[0])
+})
+
+test('helpers whose replies come back empty together move to one replacement session id', async (t) => {
+  const { runner, send, finish, settle } = parallelSession(t)
+  runner.reloadConfig({ same_account_retry_delay_ms: 1 })
+  const retired = {}
+  const empty = { ok: false, status: 502, terminalState: 'incomplete', body: { error: { code: 'empty_response' } } }
+  const all = ['main', 'helper-1', 'helper-2'].map((id) => send(id, id, { emptyFirst: empty, retired }))
+  await settle()
+  Object.values(finish).forEach((done) => done())
+  await settle()
+  Object.values(finish).forEach((done) => done())
+  for (const result of await Promise.all(all)) assert.equal(result.ok, true)
+  assert.deepEqual(retired, { main: 'minted-by-main', 'helper-1': 'minted-by-main', 'helper-2': 'minted-by-main' })
 })
