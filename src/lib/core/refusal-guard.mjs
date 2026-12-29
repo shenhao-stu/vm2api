@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto'
 import { isUsagePolicyErrorMessage, makeRefusalGuardError, REFUSAL_GUARD_MESSAGE } from './errors.mjs'
 import { extractPrompt, normalizeText } from './distill-detect.mjs'
-import { resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
+import { extractCallerSession, resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
 import { encodeSignature, refusalSignature, refusalUserDocument } from './refusal-similarity.mjs'
 
 export { REFUSAL_GUARD_MESSAGE }
@@ -18,6 +18,8 @@ export const REFUSAL_GUARD_SETTING = 'refusal_guard_enabled'
 export const REFUSAL_SIMILARITY_SETTING = 'refusal_similarity_enabled'
 export const REFUSAL_SIMILARITY_VALUE_SETTING = 'refusal_similarity'
 export const REFUSAL_DEVICE_BLOCK_SETTING = 'refusal_device_block_enabled'
+/** Ids of the API keys whose bans cover one session instead of the whole device. Set by the operator. */
+export const REFUSAL_SESSION_BAN_KEYS_SETTING = 'refusal_session_ban_key_ids'
 export const REFUSAL_SESSION_QUARANTINE_SETTING = 'pro_session_quarantine_enabled'
 export const REFUSAL_SIMILARITY_CHOICES = Object.freeze([80, 85, 90, 95])
 
@@ -114,6 +116,12 @@ function refusalBlockSuffix(match) {
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 80)
+    if (String(match.deviceId || '').startsWith(SESSION_BAN_PREFIX)) {
+      return {
+        message: ` 该会话此前已被封禁${ban ? `（${ban}）` : ''}，请新建会话。`,
+        details: ban ? { reason: 'session', ban_reason: ban } : { reason: 'session' },
+      }
+    }
     return {
       message: ban ? ` 该设备此前已被封禁（${ban}）。` : ' 该设备此前已被封禁。',
       details: ban ? { reason: 'device', ban_reason: ban } : { reason: 'device' },
@@ -160,6 +168,18 @@ export function inboundRefusalDeviceId({ inbound, body, headers } = {}) {
   return id
 }
 
+const SESSION_BAN_PREFIX = 'session:'
+
+/**
+ * The id a ban is stored under. With `sessionOnly` it is the caller's session, and a ban on the device
+ * itself no longer applies. A request without a session is then blocked alone and leaves no ban.
+ */
+export function inboundRefusalBanId({ inbound, body, headers, sessionOnly = false } = {}) {
+  if (!sessionOnly) return inboundRefusalDeviceId({ inbound, body, headers })
+  const id = extractCallerSession({ inbound, body, headers }).trim()
+  return id.length < DEVICE_ID_MIN || id.length > DEVICE_ID_MAX ? '' : SESSION_BAN_PREFIX + id
+}
+
 export function refusalPromptSignature(inbound, body = inbound) {
   return encodeSignature(refusalSignature(refusalUserDocument(inbound, body)))
 }
@@ -173,16 +193,19 @@ export function isProSessionQuarantineEnabled(readSetting) {
 }
 
 /** Panel policy. Missing settings stay on, with similarity at 90. */
-export function refusalGuardPolicy(readSetting) {
+export function refusalGuardPolicy(readSetting, apiKeyId = '') {
   const read = typeof readSetting === 'function' ? readSetting : () => undefined
   const raw = read(REFUSAL_SIMILARITY_VALUE_SETTING, 90)
   const similarity = REFUSAL_SIMILARITY_CHOICES.includes(Number(raw)) ? Number(raw) : 90
+  const sessionKeys = read(REFUSAL_SESSION_BAN_KEYS_SETTING, [])
+  const perSession = !!apiKeyId && Array.isArray(sessionKeys) && sessionKeys.includes(apiKeyId)
   return {
     enabled: isRefusalGuardEnabled(readSetting),
     similarity_enabled: flagOn(read(REFUSAL_SIMILARITY_SETTING, true)),
     similarity,
     device_block_enabled: flagOn(read(REFUSAL_DEVICE_BLOCK_SETTING, true)),
     session_quarantine_enabled: isProSessionQuarantineEnabled(read),
+    ...(perSession ? { ban_session_only: true } : {}),
   }
 }
 
@@ -235,8 +258,9 @@ export function matchStoredRefusal({
   similarityEnabled = true,
   similarity = 0.9,
   deviceBlockEnabled = true,
+  sessionOnly = false,
 } = {}) {
-  const deviceId = inboundRefusalDeviceId({ inbound, body, headers })
+  const deviceId = inboundRefusalBanId({ inbound, body, headers, sessionOnly })
   if (deviceBlockEnabled && deviceId && typeof devices?.get === 'function') {
     const banned = devices.get(deviceId)
     if (banned) return { kind: 'device', deviceId, row: banned }
