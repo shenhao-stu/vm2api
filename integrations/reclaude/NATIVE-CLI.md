@@ -842,6 +842,19 @@ a quota window or replace the first status. The public error retains
 without a terminal receipt also returns a non-retryable 400.
 This receipt records dispatch, not upstream billing.
 
+A 502 or 503 with the full proof of `unbilled_gateway_failure` (a single
+attempt refused at the response headers, no stream event, zero tokens on the
+turn, CLI totals equal to the earlier completed turns) is `400
+native_upstream_gateway_error` with `details.retry = "same_request"`: the
+caller may send it again, at most twice per conversation on this seat. With
+`--gateway-failover` it is a 503 with `unbilled: true` as well, and a pool
+continues the same request on another account. The option is off by default.
+The proof is what this side can see. It cannot show whether the provider had
+begun on the turn before its gateway gave up: of 105 such refusals half came
+36 seconds or more after the dispatch (2026-12). A 504, or anything less than
+the full proof, stays consumed. This seat cannot count the accounts a request
+has been to; the pool in front must limit that.
+
 For a fresh instruction, retain the local conversation and let the shared pool
 choose an available account. If the original session remains held, Claude Code
 supports `claude --resume <session-id> --fork-session` to carry the local

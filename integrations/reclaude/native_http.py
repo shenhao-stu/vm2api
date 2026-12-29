@@ -88,6 +88,7 @@ class NativeServer(RelayServer):
         profile=None,
         body_delta=True,
         keep_alive_seconds=0,
+        gateway_failover=False,
     ):
         if type(memory_high_bytes) is not int or memory_high_bytes < 0:
             raise ValueError("invalid_memory_high_bytes")
@@ -150,6 +151,7 @@ class NativeServer(RelayServer):
         self.proof = proof
         self.profile = profile
         self.allow_prewarm = allow_prewarm
+        self.gateway_failover = gateway_failover
         self.stop_reaper = threading.Event()
         self.max_requests = max_requests
         self.accepted = 0
@@ -1264,6 +1266,12 @@ class NativeHandler(RelayHandler):
                     status = 400
                     error_details = {**error_details, "retry": "same_request"}
                     record["retry_same_request"] = True
+                    if self.server.gateway_failover:
+                        # Unless the operator has accepted what cannot be seen from here: the
+                        # provider may have worked on the turn before its gateway gave up. Then
+                        # the 503 of a refused login: a pool continues on another account.
+                        status = 503
+                        error_details["unbilled"] = record["gateway_failover"] = True
                 elif (isinstance(exc, NativeRateLimit) and upstream_status is None
                         and (reset_seconds := quota_failover(session, exc)) is not None):
                     # The provider refused the turn at its usage window: nothing was
@@ -1419,6 +1427,9 @@ def main():
     # A gateway may send a body as what differs from one this relay kept for it.
     # With --no-body-delta nothing is kept and every body arrives whole.
     p.add_argument("--no-body-delta", action="store_true")
+    # A turn the provider's gateway refused with 502 or 503, with nothing produced or counted,
+    # may then be run by a pool on another account. Without it the caller has to send it again.
+    p.add_argument("--gateway-failover", action="store_true")
     # A streamed answer leaves its connection open this long for the gateway's next request.
     # Longer than a gateway keeps an idle connection itself (90 seconds); 0 closes every one.
     p.add_argument("--keep-alive-seconds", type=int, default=150)
@@ -1536,6 +1547,7 @@ def main():
         profile=args.home / ".rec/claude/accounts" / str(args.binding) / "config",
         body_delta=not args.no_body_delta,
         keep_alive_seconds=args.keep_alive_seconds,
+        gateway_failover=args.gateway_failover,
     )
     observers["usage"] = server.usage.observe_turn
 
