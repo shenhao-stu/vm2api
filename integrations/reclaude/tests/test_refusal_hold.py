@@ -8,14 +8,16 @@ callers get the 503 of an unready seat, and a pool runs them elsewhere.
 """
 import http.client
 import json
+import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 from native_bridge_session import ContractError, NativeProviderError, NativeRateLimit, ProviderRefusal
 from native_bridge_session import ProviderUnauthorized
 from native_http import NativeServer
 from native_refusal_hold import FAILED_CHECK, FIRST_SECONDS, LONGEST_SECONDS, RefusalHold
-from native_usage import UsageProbeError, UsageSync
+from native_usage import UsageProbeError, UsageStore, UsageSync
 from test_provider_refusal_closes_session import OverHttp
 
 
@@ -227,6 +229,8 @@ class OverHttpHold(OverHttp):
     def own_account(self):
         """The hold of a seat with a profile, and the reading it takes when one falls due."""
         self.server.refusals = RefusalHold(clock=self.clock, evidence_required=True)
+        self.server.usage = UsageStore(self.root / "usage-windows.safe.json", 1800,
+                                       clock=lambda: 1797000000.0 + self.clock.now)
         self.answers, self.taken = self.REPORT, 0
 
         def read():
@@ -237,10 +241,11 @@ class OverHttpHold(OverHttp):
             return self.answers
 
         return UsageSync(self.server.usage, lambda: self.server.take_reading(read), self.server.usage_ready,
-                         self.root / "usage-sync.request", 600)
+                         self.root / "usage-sync.request", 1800, clock=self.clock,
+                         awaited=self.server.refusals.reading_due)
 
     def test_a_refused_login_is_used_again_only_after_it_has_answered(self):
-        # 34064, 2026-12-23: the hold ran out, and two more turns went to the same refused login.
+        # 34065, 2026-12-23: the hold ran out, and two more turns went to the same refused login.
         for error, status in ((ProviderUnauthorized(), 503), (ProviderRefusal("verification_required"), 400)):
             sync = self.own_account()
             _, answer = self.refuse_one(error)
@@ -271,11 +276,78 @@ class OverHttpHold(OverHttp):
         self.clock.now += 3600
         self.assertEqual(self.post(self.body())[0], 503)
 
-    def test_a_refusal_asks_for_no_reading(self):
+    def until_due(self, sync):
+        """Seconds until the loop takes the next reading; it looks every two."""
+        start = self.clock.now
+        while not sync.due():
+            self.clock.now += 2
+            self.assertLess(self.clock.now, start + 7200)
+        return self.clock.now - start
+
+    def test_the_next_reading_is_taken_when_the_time_is_over_and_not_one_more(self):
         sync = self.own_account()
-        due = sync.next_at
+        self.until_due(sync)
+        self.assertIsNone(sync.run_once())
+        self.assertEqual(self.until_due(sync), 1800)
+        self.assertIsNone(sync.run_once())
+        self.clock.now += 100
         self.refuse_one()
-        self.assertEqual((sync.next_at, (self.root / "usage-sync.request").exists()), (due, False))
+        self.assertEqual(self.until_due(sync), 180)
+        self.assertIsNone(sync.run_once())
+        self.assertEqual(self.post(self.body())[0], 200)  # back after its three minutes
+        # The interval runs from there: one reading in it, as without the refusal.
+        self.assertEqual(self.until_due(sync), 1800)
+
+    def test_an_account_that_stays_refused_is_read_ever_less_often(self):
+        sync = self.own_account()
+        self.refuse_one()
+        self.answers = UsageProbeError("usage_probe_no_report")
+        waits = []
+        for _ in range(6):
+            waits.append(self.until_due(sync))
+            self.assertIsNotNone(sync.run_once())
+        self.assertEqual(waits, [180, 450, 900, 1800, 1800, 1800])
+        self.assertEqual(self.post(self.body())[0], 503)
+        self.answers = self.REPORT
+        self.until_due(sync)
+        self.assertIsNone(sync.run_once())
+        self.assertEqual(self.post(self.body())[0], 200)
+        self.refuse_one()  # it had answered since: from the start again
+        self.assertEqual(self.until_due(sync), 180)
+        self.answers = UsageProbeError("usage_probe_no_report")
+        self.assertIsNotNone(sync.run_once())
+        self.assertEqual(self.until_due(sync), 450)
+
+    def test_a_reading_that_cannot_be_taken_yet_is_tried_again_in_a_minute(self):
+        sync = self.own_account()
+        self.refuse_one()
+        self.until_due(sync)
+        with patch.object(self.server.relay, "failed_health_checks", return_value=["native_account_needs_review"]):
+            self.assertEqual(sync.run_once(), "usage_probe_relay_not_ready")
+        self.assertEqual((self.taken, self.until_due(sync)), (0, 60))
+
+    def test_a_relay_that_reads_only_on_request_still_does(self):
+        sync = self.own_account()
+        sync.interval = 0
+        self.refuse_one()
+        self.clock.now += 7200
+        self.assertFalse(sync.due())
+        (self.root / "usage-sync.request").touch()
+        self.assertTrue(sync.due())
+        self.assertIsNone(sync.run_once())
+        self.assertEqual(self.post(self.body())[0], 200)
+
+    def test_the_worker_reads_for_its_own_hold(self):
+        with patch("native_http.UsageSync") as reader:
+            server = NativeServer(("127.0.0.1", 0), self.health, "k" * 40, self.root / "own", lambda *_: None,
+                                  limits=self.server.limits, profile=self.root, read_usage=lambda: self.REPORT)
+            self.addCleanup(server.server_close)
+        awaited = reader.call_args.kwargs["awaited"]
+        self.assertIsNone(awaited())
+        server.refusals.refused()
+        self.assertEqual(awaited(), server.refusals.until)
+        server.refusals.proved(time.monotonic() + 1)
+        self.assertIsNone(awaited())
 
     def test_only_a_seat_with_an_account_of_its_own_needs_a_report(self):
         for profile in (None, self.root):

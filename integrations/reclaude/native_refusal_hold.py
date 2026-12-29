@@ -11,12 +11,17 @@ is not ready, and a pool continues them on another account, never refused and
 never closed.
 
 A hold lasts three minutes at least, and time alone does not end it on a seat
-with an account of its own. 34064, 2026-12-23: a 401 at 15:30:52, the hold over
+with an account of its own. 34065, 2026-12-23: a 401 at 15:30:52, the hold over
 at 15:33:52, two more turns sent at 15:34:16 and both refused. The control
 plane's syncs were clean throughout; it named the account a second later. So the
 provider must first have answered this account again: with a whole /usage report
-to the seat's own CLI, asked for after the last refusal. The seat takes that
-reading when it falls due, or when an operator asks for one; none is added here.
+to the seat's own CLI, asked for after the last refusal.
+
+The reading that falls due next is taken when the hold's time is over, so that
+a seat in order is back in three to four minutes. Of the eight refusals known to
+be a 401 by 2026-12-29, seven were the end of the account. Three of those seats
+were asked for a report later, and none came (33871, 34050, 34059). After the
+eighth the next turn was answered, four minutes on (34053, 2026-12-17 09:05).
 
 A refusal straight after a hold doubles the next one, an answered turn returns
 it to the first length. A worker without an account of its own (an API key) has
@@ -74,6 +79,11 @@ class RefusalHold:
         with self.lock:
             if self.unproved is not None and asked_at > self.unproved:
                 self.unproved = None
+
+    def reading_due(self):
+        """When the hold's time ends, on this clock, if only a report is wanted then; else None."""
+        with self.lock:
+            return None if self.unproved is None else self.until
 
     def answered(self, token):
         """The provider answered a turn admitted with `token`.

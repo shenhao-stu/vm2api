@@ -415,14 +415,23 @@ class UsageSync(threading.Thread):
     A reading starts a CLI, so it waits while launches are paused, while the
     relay is not ready, and while memory is short. A failure is retried later;
     it never touches a caller's request.
+
+    `awaited` gives the time from which something waits for the next reading,
+    or None. The reading that falls due is then taken at that time instead, and
+    the interval runs from there. While it fails, the time to the next doubles
+    from that of any failed reading up to the interval.
     """
 
-    def __init__(self, store, run_probe, ready, request_file, interval_seconds, clock=time.monotonic):
+    def __init__(self, store, run_probe, ready, request_file, interval_seconds, clock=time.monotonic,
+                 awaited=lambda: None):
         super().__init__(daemon=True)
         self.store, self.run_probe, self.ready = store, run_probe, ready
         self.request_file, self.interval, self.clock = Path(request_file), interval_seconds, clock
         self.stopped = threading.Event()
         self.next_at = clock() + 20
+        self.awaited = awaited
+        self.failures = 0
+        self.not_before = 0.0  # an awaited reading waits for this after one that failed
         self.guard = threading.Lock()
 
     def pace(self):
@@ -449,7 +458,12 @@ class UsageSync(threading.Thread):
         """
         if self.request_file.exists():
             return True
-        if not self.interval or self.clock() < self.next_at:
+        if not self.interval:
+            return False
+        awaited = self.awaited()
+        if awaited is not None:
+            return self.clock() >= max(awaited, self.not_before)
+        if self.clock() < self.next_at:
             return False
         newest, oldest = self.store.observation_ages()
         return (newest is None or newest >= self.pace() or oldest >= 2 * self.interval
@@ -462,7 +476,7 @@ class UsageSync(threading.Thread):
         requested = self.request_file.exists()
         try:
             if not self.ready():
-                self.next_at = self.clock() + 60
+                self.next_at = self.not_before = self.clock() + 60
                 return 'usage_probe_relay_not_ready'
             started = time.monotonic()
             self.store.sync_started()
@@ -476,8 +490,14 @@ class UsageSync(threading.Thread):
             except Exception as exc:  # a reading must never take the worker down
                 error = 'usage_probe_' + type(exc).__name__
             self.store.sync_finished(error, round((time.monotonic() - started) * 1000))
-            self.next_at = self.clock() + (self.until_next() if error is None
-                                           else max(120, (self.interval or 600) / 4))
+            if error is None:
+                self.failures = 0
+                self.next_at = self.clock() + self.until_next()
+            else:
+                again = max(120, (self.interval or 600) / 4)
+                self.next_at = self.clock() + again
+                self.not_before = self.clock() + min(again * 2 ** min(self.failures, 16), max(again, self.interval))
+                self.failures += 1
             return error
         finally:
             if requested:
@@ -490,4 +510,4 @@ class UsageSync(threading.Thread):
                 if self.due():
                     self.run_once()
             except Exception:
-                self.next_at = self.clock() + 120
+                self.next_at = self.not_before = self.clock() + 120

@@ -170,7 +170,8 @@ class NativeServer(RelayServer):
         self.usage_sync = None
         if read_usage is not None:
             self.usage_sync = UsageSync(self.usage, lambda: self.take_reading(read_usage), self.usage_ready,
-                                        root / "usage-sync.request", usage_sync_seconds)
+                                        root / "usage-sync.request", usage_sync_seconds,
+                                        awaited=self.refusals.reading_due)
             self.usage_sync.start()
         # A caller whose turn may belong to a busy channel, or whose relay has no
         # free CLI or memory, waits here for a bounded time instead of being refused.

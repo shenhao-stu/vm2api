@@ -491,9 +491,10 @@ native_account_unauthorized_not_ready` with `retry: same_request`. A pool
 continues the same request on another account. The seat takes nothing new for
 the refusal hold: 180 s at least, doubling while refusals follow each other, and
 then until its own CLI has read a whole `/usage` report that it asked for after
-the last refusal. The hold adds no reading: the next one falls due within 30
-minutes, and `sync_usage` in the console asks for it at once. With
-`--no-usage-sync` only a restart ends the hold. The conversation is not closed, and
+the last refusal. The reading that falls due next is taken at the end of that
+time, and the interval runs from there; while it fails, the next follows after
+7.5, 15 and then every 30 minutes. `sync_usage` in the console asks for one at
+once. With `--no-usage-sync`, or an interval of 0, nothing is read by itself. The conversation is not closed, and
 the same request is admitted here again, at most twice, once the account is in
 order. Any other denied retry is reported as before.
 
