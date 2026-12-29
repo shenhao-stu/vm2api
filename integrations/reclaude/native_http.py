@@ -1378,7 +1378,7 @@ def main():
     limits = Limits(models=tuple(args.model), concurrency=args.concurrency,
                     body_bytes=args.max_body_mib * 1024 * 1024)
     health = NativeHealth(args.home, args.binding, UNANSWERED_SYNC_GRACE_SECONDS,
-                          account_state=args.root)
+                          account_state=args.root, proc="/proc")
     env = {
         "HOME": str(args.home),
         "USER": "reclaude",

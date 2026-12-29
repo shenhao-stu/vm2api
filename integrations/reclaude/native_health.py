@@ -47,6 +47,32 @@ UNANSWERED_SYNC = re.compile(r'(?:Get|Post) "https://[^"\s]+": \S')
 UNANSWERED_SYNC_GRACE_SECONDS = 180
 
 
+# The daemon writes its own `last_alive_at_ms` and the gateway's `last_check_at_ms` together,
+# once a minute. v2.1.3 on eight seats: every 59.9 to 60.1 s, refused syncs included, and the
+# file was never seen half written (2026-12-29). v1.10.1 logged 73,000 syncs, none more than
+# 90 s after the last but for one restart of the machine. Four missed in a row are a daemon
+# that died or hangs. All else in the file, `running` and `healthy` included, is then only
+# what it wrote last.
+HEARTBEAT_LIMIT_SECONDS = 240
+
+
+def daemon_process(proc, pid):
+    """Whether `pid` is a live ReClaude daemon in the container whose /proc this is.
+
+    PID 1 of a seat's container is `sleep`, which reaps nothing, so a daemon that died
+    keeps its PID as a zombie (eleven of them on 2026-12-29). A zombie's command line is
+    empty; a PID given to another process shows that one's.
+    """
+    if type(pid) is not int:
+        return False
+    try:
+        argv = (Path(proc) / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return (argv[0].rpartition(b"/")[2].startswith(b"reclaude")
+            and (argv[1:2] == [b"_daemon"] or argv[1:3] == [b"service", b"run"]))
+
+
 def unanswered_sync(error):
     """Whether the last account sync ended without any answer from the provider.
 
@@ -65,12 +91,16 @@ def current_account_needs_review(error, daemon_started_at):
 
 
 class NativeHealth:
-    def __init__(self, home, binding, unanswered_grace_seconds=0, clock=time.monotonic, *, account_state=None):
+    def __init__(self, home, binding, unanswered_grace_seconds=0, clock=time.monotonic, *,
+                 account_state=None, proc=None):
         """`unanswered_grace_seconds` is how long syncs may go unanswered before the seat is
-        unready. It needs a process that keeps reading: one reading alone allows none."""
-        self.home, self.binding = Path(home), str(binding)
+        unready. It needs a process that keeps reading: one reading alone allows none.
+        `proc` is /proc for a reader inside the seat's container. Outside it the daemon's PID
+        names another process, or none, and only the heartbeat tells."""
+        self.home, self.binding, self.proc = Path(home), str(binding), proc
         self.unanswered_grace_seconds, self.clock = unanswered_grace_seconds, clock
         self.unanswered_since = None
+        self.beat = self.beat_at = self.read_at = None
         self.lock = threading.Lock()
         self.retired = (Path(account_state) / "retired-accounts" if account_state is not None else None)
 
@@ -138,6 +168,30 @@ class NativeHealth:
                 self.unanswered_since = now
             return now - self.unanswered_since < self.unanswered_grace_seconds
 
+    def heartbeat_age(self, state):
+        """Seconds since the daemon's last heartbeat; one that has just started counts from its start.
+
+        A process that keeps reading counts on its own clock from the moment it saw a new
+        heartbeat, so setting the machine's clock neither closes a live seat nor keeps a dead
+        one open. The first reading has nothing but the wall clock.
+        """
+        daemon, gateway = state["daemon"], state["identities"]["claude"]["gateway"]
+        written = [daemon.get("last_alive_at_ms"), gateway.get("last_check_at_ms")]
+        beat = max(min(written) if all(type(at) is int for at in written) else 0, daemon["started_at_ms"])
+        age = max(0.0, time.time() - beat / 1000)
+        with self.lock:
+            now = self.clock()
+            if beat != self.beat:
+                if self.beat is not None:
+                    age = min(age, now - self.read_at)  # it was not there at the last reading
+                self.beat, self.beat_at = beat, now - age
+            self.read_at = now
+            return now - self.beat_at
+
+    def daemon_stale(self, state):
+        return (self.heartbeat_age(state) > HEARTBEAT_LIMIT_SECONDS
+                or self.proc is not None and not daemon_process(self.proc, state["daemon"].get("pid")))
+
     def state(self):
         return json.loads((self.home / ".rec/state.json").read_text())
 
@@ -191,6 +245,8 @@ class NativeHealth:
         """Recheck at grant time, including a launch or a wait for a lease."""
         try:
             state = self.state()
+            if self.daemon_stale(state):
+                return True
             revoked, event = self.control_signals(state)
             identity = state["identities"]["claude"]
             error = str(identity.get("last_error") or "").lower()
@@ -228,6 +284,8 @@ class NativeHealth:
             awaiting = self.awaiting_answer(identity.get("last_error"))
             if not state["daemon"]["running"] or not (identity["gateway"]["healthy"] or awaiting):
                 failed.append("native_unavailable")
+            if self.daemon_stale(state):
+                failed.append("native_daemon_stale")
             if not state["daemon"].get("leak_report"):
                 failed.append("native_reporting_unavailable")
             current = (self.home / ".rec/claude/current").read_text().strip()

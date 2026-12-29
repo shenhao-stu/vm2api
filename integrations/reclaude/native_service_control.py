@@ -18,8 +18,9 @@ def check_bind(host, port):
         sock.bind((host, port))
 
 
-def prepare(root, home, binding, host, port):
-    if NativeHealth(home, binding, account_state=root).failed_health_checks() or (root / "auth-latch.json").exists():
+def prepare(root, home, binding, host, port, proc="/proc"):
+    health = NativeHealth(home, binding, account_state=root, proc=proc)
+    if health.failed_health_checks() or (root / "auth-latch.json").exists():
         raise RuntimeError("native_not_ready")
     check_bind(host, port)
     for name in ("server.ready.safe.json", "server.stopped.safe.json"):
