@@ -1855,3 +1855,139 @@ test('when every account answers 429 the caller gets that 429, not a generic 502
   assert.equal(result.body.error.type, 'rate_limit_error')
   assert.equal(result.headers['retry-after'], '30')
 })
+
+/** One session on one account; `hold` keeps every call open until its `finish` runs. */
+function parallelSession(t) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'session-parallel-'))
+  const stickyRouter = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
+  t.after(() => {
+    stickyRouter.db.close()
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  })
+  const runner = new FailoverRunner({ scheduler: new Scheduler([candidate(1)]), stickyRouter })
+  const started = []
+  const finish = {}
+  const send = (id, opening, { hold = true, turn = 1 } = {}) =>
+    runner.run({
+      requestId: id,
+      canonicalBody: {
+        model: 'claude-opus-test',
+        messages: [
+          { role: 'user', content: opening },
+          ...(turn > 1
+            ? [
+                { role: 'assistant', content: 'ok' },
+                { role: 'user', content: `turn ${turn}` },
+              ]
+            : []),
+        ],
+      },
+      model: 'claude-opus-test',
+      stickyKey: 'session',
+      applyAttempt: (body, _selected, extra) => ({
+        body,
+        meta: { sessionId: extra.stickyBound?.sessionId || `minted-by-${id}` },
+      }),
+      callAttempt: ({ attemptMeta }) => {
+        started.push([id, attemptMeta.sessionId])
+        if (!hold) return success()
+        return new Promise((resolve) => (finish[id] = () => resolve(success())))
+      },
+    })
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 15))
+  return { runner, send, started, finish, settle }
+}
+
+test('helpers of a session run side by side under its one outbound session id', async (t) => {
+  const { runner, send, started, finish, settle } = parallelSession(t)
+  // Nothing is bound yet: the first request mints the id, the others join it.
+  const all = [send('main', 'build it'), send('helper-1', 'search a'), send('helper-2', 'search b')]
+  await settle()
+  assert.deepEqual(started, [
+    ['main', 'minted-by-main'],
+    ['helper-1', 'minted-by-main'],
+    ['helper-2', 'minted-by-main'],
+  ])
+  Object.values(finish).forEach((done) => done())
+  for (const result of await Promise.all(all)) assert.equal(result.ok, true)
+  await settle()
+  assert.equal(runner.sessionTails.size, 0, 'no queue is left behind')
+})
+
+test('turns of one conversation stay in order while its helpers run', async (t) => {
+  const { send, started, finish, settle } = parallelSession(t)
+  const first = send('turn-1', 'build it')
+  await settle()
+  const second = send('turn-2', 'build it', { turn: 2, hold: false })
+  const helper = send('helper', 'search a', { hold: false })
+  assert.equal((await helper).ok, true)
+  assert.deepEqual(
+    started.map(([id]) => id),
+    ['turn-1', 'helper'],
+  )
+  finish['turn-1']()
+  assert.equal((await first).ok, true)
+  assert.equal((await second).ok, true)
+  assert.deepEqual(
+    started.map(([id]) => id),
+    ['turn-1', 'helper', 'turn-2'],
+  )
+})
+
+test('a session that fails to open lets the next request open it', async (t) => {
+  const { runner, send, started } = parallelSession(t)
+  const scheduler = runner.scheduler
+  const select = scheduler.selectAndReserve.bind(scheduler)
+  let refused = 0
+  scheduler.selectAndReserve = async (args) =>
+    refused++ === 0 ? { ok: false, reason: 'no_eligible_accounts' } : select(args)
+  const [first, second] = await Promise.all([
+    send('main', 'build it', { hold: false }),
+    send('helper', 'search a', { hold: false }),
+  ])
+  assert.equal(first.ok, false)
+  assert.equal(second.ok, true)
+  assert.deepEqual(started, [['helper', 'minted-by-helper']])
+})
+
+test('helpers that arrive together after a VM move share one outbound session id', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'session-moved-'))
+  const stickyRouter = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
+  t.after(() => {
+    stickyRouter.db.close()
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  })
+  const stickyKey = stickyRouter.canonicalSessionKey('moved-caller')
+  stickyRouter.bind(stickyKey, { accountId: 'account-1', vmId: 'vm-09', sessionId: 'previous-outbound' })
+  const runner = new FailoverRunner({ scheduler: new Scheduler([candidate(1)]), stickyRouter })
+  const sent = []
+  const send = (id, opening) =>
+    runner.run({
+      requestId: id,
+      canonicalBody: { model: 'claude-opus-test', messages: [{ role: 'user', content: opening }] },
+      model: 'claude-opus-test',
+      stickyKey,
+      applyAttempt: async (body, selected, extra) => {
+        const bound = extra.stickyBound
+        const sessionId = resolveOutboundSessionId('moved-caller', {
+          accountId: selected.accountId,
+          boundSessionId: bound?.sessionId,
+          boundAccountId: bound?.accountId,
+          boundVmId: bound?.vmId,
+          vmId: selected.vmId,
+          epoch: 'pending',
+        })
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return { body, meta: { sessionId } }
+      },
+      callAttempt: ({ attemptMeta }) => {
+        sent.push(attemptMeta.sessionId)
+        return success()
+      },
+    })
+  await Promise.all([send('main', 'build it'), send('helper-1', 'search a'), send('helper-2', 'search b')])
+  await send('later', 'search c')
+  assert.equal(new Set(sent).size, 1)
+  assert.notEqual(sent[0], 'previous-outbound')
+  assert.equal(stickyRouter.resolve(stickyKey).sessionId, sent[0])
+})
