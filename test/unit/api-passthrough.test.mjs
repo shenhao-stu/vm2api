@@ -236,6 +236,47 @@ test('consumed gateway failure keeps its first status and safe recovery guidance
   }
 })
 
+test('a proved gateway refusal reaches the pool with its mark, a refused login as before', async (t) => {
+  const send = async (enabled, status, code, details) => {
+    const { invoke, received, charges } = await fixture(t, enabled, {
+      status,
+      type: 'application/json',
+      body: JSON.stringify({ type: 'error', error: { type: 'api_error', code, message: code, details } }),
+    })
+    const response = await invoke(body)
+    assert.deepEqual([received.length, charges.length], [1, 0])
+    return [response.status, response.body]
+  }
+  const mark = { upstream_type: 'gateway_error', upstream_status: 502, retry: 'same_request', unbilled: true }
+  const code = 'native_upstream_gateway_error'
+  assert.deepEqual(await send(true, 503, code, mark), [
+    503,
+    { type: 'error', error: { type: 'api_error', code, message: code, details: mark } },
+  ])
+  const general = (status, message) => [
+    status,
+    {
+      error: {
+        type: status === 400 ? 'invalid_request_error' : 'upstream_error',
+        code: status === 400 ? 'upstream_invalid_request' : 'upstream_error',
+        message,
+        details: { upstream_type: 'api_error', upstream_status: status },
+      },
+    },
+  ]
+  // Without the option the seat answers 400, and nothing about it changes.
+  assert.deepEqual(await send(true, 400, code, { ...mark, unbilled: undefined }), general(400, code))
+  assert.deepEqual(await send(true, 503, code, { ...mark, unbilled: undefined }), general(503, code))
+  // Only a seat behind the passthrough gateway is trusted to say so.
+  assert.deepEqual(await send(false, 503, code, mark), general(503, code))
+  // A refused login needs no mark: the pool already moves an ordinary 503.
+  const login = 'native_account_unauthorized_not_ready'
+  assert.deepEqual(
+    await send(true, 503, login, { ...mark, upstream_type: 'authentication_error', upstream_status: 401 }),
+    general(503, login),
+  )
+})
+
 test('unrelated passthrough errors retain the existing bounded normalization', async (t) => {
   const { invoke } = await fixture(t, true, {
     status: 400,
