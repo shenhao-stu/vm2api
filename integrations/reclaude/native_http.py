@@ -36,7 +36,7 @@ from native_performance import PerformanceWindow
 from native_prompt_limit import CODE as PROMPT_TOO_LONG, LongPrompts
 from native_body_delta import FIELDS as BODY_FIELDS, HEADER as BODY_HEADER, KEPT as BODY_KEPT, STORED as BODY_STORED
 from native_body_delta import MISMATCH as BODY_MISMATCH, BodyStore
-from native_retention import Retention
+from native_retention import Retention, lost_channels
 from native_usage import UsageProbeError, UsageStore, UsageSync, windows_from_report, probe as usage_probe
 from native_web_search import Searches, SearchSession, server_tool
 
@@ -146,6 +146,8 @@ class NativeServer(RelayServer):
         # Bodies a gateway asked to have kept, so that its next body can arrive as what differs.
         self.bodies = BodyStore(root / "bodies") if body_delta else None
         self.maintenance_error = None
+        # Conversations this relay can only refuse; see native_lost_conversations.py.
+        self.lost_conversations, self.lost_due = None, 0
         self.tenant = hashlib.sha256(key.encode()).hexdigest()
         self.require_principal = require_principal
         self.proof = proof
@@ -251,6 +253,12 @@ class NativeServer(RelayServer):
         self.maintenance_error = error
         if self.bodies is not None:
             self.bodies.sweep()
+        if time.monotonic() >= self.lost_due:
+            self.lost_due = time.monotonic() + 600
+            try:
+                self.lost_conversations = len(lost_channels(self.pool.root))
+            except OSError:
+                self.lost_conversations = None
         # Not while a release holds this relay: it compares the grants and receipts
         # before and after its restart, and they must be the same files.
         held = self.retention is None or self.management_pause.exists()
@@ -653,6 +661,7 @@ class NativeHandler(RelayHandler):
             "launch_backoff": self.server.launches.snapshot(),
             "plan_usage": self.server.usage.snapshot(),
             "performance": self.server.performance.snapshot(),
+            "lost_conversations": self.server.lost_conversations,
         })
 
     def caller_gone(self):

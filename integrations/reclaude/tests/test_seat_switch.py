@@ -145,7 +145,7 @@ class GatewayRefusal:
 class Seat:
     def __init__(self, root, **options):
         self.root, self.profile = root, root / 'profile'
-        root.mkdir()
+        root.mkdir(exist_ok=True)
         self.answers, self.session = [], None
 
         def factory(path, body):

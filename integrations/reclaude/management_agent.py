@@ -142,8 +142,9 @@ def status(config):
     h = {"ok": False, "active_requests": 0} if active is False else health(config)
     failed = native.failed_health_checks()
     reports = {key: h[key] for key in WORKER_REPORTS if isinstance(h.get(key), dict)}
-    if type(h.get("execution_slots")) is int:
-        reports["execution_slots"] = h["execution_slots"]
+    for key in ("execution_slots", "lost_conversations"):
+        if type(h.get(key)) is int:
+            reports[key] = h[key]
     sync = account_sync_status(state, failed, h) if active else None
     if sync and state == native.state():
         reports["account_sync"] = sync

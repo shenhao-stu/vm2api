@@ -46,6 +46,7 @@ class AgentUsage(unittest.TestCase):
         inspection = '[{"State": {"Running": true, "StartedAt": "t"}, "HostConfig": {"Memory": 1}}]'
         health = {"ok": True, "active_requests": 2, "plan_usage": PLAN, "performance": {"requests": 3},
                   "pool": {"capacity": 10}, "launch_backoff": {"failures": 0}, "execution_slots": 10,
+                  "lost_conversations": 35,
                   "models": ["m"], "unexpected": {"x": 1}, "performance_text": "not a report"}
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(agent, "run", return_value=inspection), patch.object(agent, "health", return_value=health), \
@@ -56,8 +57,8 @@ class AgentUsage(unittest.TestCase):
             native.return_value.authorization_revoked.return_value = False
             result = agent.status({"home": directory, "binding": 1, "container": "c", "unit": "u",
                                    "state_dir": directory, "auth_latches": []})
-        self.assertEqual((result["plan_usage"], result["performance"], result["pool"], result["execution_slots"]),
-                         (PLAN, {"requests": 3}, {"capacity": 10}, 10))
+        self.assertEqual((result["plan_usage"], result["performance"], result["pool"], result["execution_slots"],
+                          result["lost_conversations"]), (PLAN, {"requests": 3}, {"capacity": 10}, 10, 35))
         self.assertNotIn("unexpected", result)
         self.assertNotIn("models", result)
         self.assertEqual((result["http_ready"], result["active_requests"]), (True, 2))

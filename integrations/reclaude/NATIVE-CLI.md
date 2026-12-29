@@ -852,7 +852,9 @@ caller may send it again, at most twice per conversation on this seat. With
 continues the same request on another account. The option is off by default.
 The proof is what this side can see. It cannot show whether the provider had
 begun on the turn before its gateway gave up: of 105 such refusals half came
-36 seconds or more after the dispatch (2026-12). A 504, or anything less than
+36 seconds or more after the dispatch (2026-12). The audit files of all seats
+hold 320 with the full proof (2026-11-20 to 12-19). In 93 the same request was
+answered later on the same seat, and each of those answers wrote prompt cache. A 504, or anything less than
 the full proof, stays consumed. This seat cannot count the accounts a request
 has been to; the pool in front must limit that.
 

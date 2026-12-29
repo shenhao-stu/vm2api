@@ -59,6 +59,19 @@ def remove_tree(path):
     return True
 
 
+def lost_channels(root):
+    """Conversations whose registry names a channel without a directory: (gone, named) for each.
+
+    The relay cannot tell what became of such a channel and refuses the whole
+    conversation, on every request. 34050 has 35 since its channel directories
+    disappeared on 2026-12-16 and the hidden registry did not.
+    """
+    root = Path(root)
+    counts = {logical: (sum(not (root / key).is_dir() for key in keys), len(keys))
+              for logical, keys in Retention.conversations(root).items()}
+    return {logical: count for logical, count in counts.items() if count[0]}
+
+
 class Retention:
     def __init__(self, pool, searches_root, profile, seconds, searching=lambda: (),
                  interval=3600, first_after=600, batch=20, clock=time.time):
@@ -72,10 +85,11 @@ class Retention:
         self.interval, self.batch, self.clock = interval, batch, clock
         self.due = clock() + first_after
 
-    def conversations(self):
+    @staticmethod
+    def conversations(root):
         """Channel directories by conversation, from the registry and each directory's own marker."""
         units, unreadable = {}, set()
-        registry = self.root / REGISTRY
+        registry = root / REGISTRY
         for path in registry.glob("*.json") if registry.is_dir() else ():
             logical = path.stem
             if not CHANNEL.fullmatch(logical):
@@ -91,7 +105,7 @@ class Retention:
                 unreadable.add(logical)
                 continue
             units.setdefault(logical, set()).update(keys)
-        for entry in os.scandir(self.root):
+        for entry in os.scandir(root):
             if not CHANNEL.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
                 continue
             logical = entry.name
@@ -227,7 +241,7 @@ class Retention:
         result = {"conversations": 0, "channels": 0, "searches": 0, "staging": 0,
                   "transcripts": 0, "more": False}
         result["channels"] += self.empty_trash()
-        candidates = sorted((logical, keys) for logical, keys in self.conversations().items()
+        candidates = sorted((logical, keys) for logical, keys in self.conversations(self.root).items()
                             if self.quiet(logical, keys, now))
         for logical, keys in candidates[:self.batch]:
             moved = self.retire(logical, keys, now)

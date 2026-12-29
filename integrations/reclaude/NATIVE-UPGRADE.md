@@ -138,3 +138,38 @@ change current cooldowns. Map a witnessed Fable-specific window to Sub2API's nat
 model cooldown, preserving access to unrelated models. A consumed dispatch marker
 means the turn was sent; it does not by itself prove that the provider charged it.
 The two quota regressions bring the isolated suite to 338 tests on both hosts.
+
+## Conversations whose channel directories are gone
+
+A registry in `state/sessions/.configuration-channels` that names a channel
+without a directory makes the worker refuse the conversation on every request:
+`400 native_session_incomplete_no_replay`. It would run on any seat that had
+never seen it. 34050 has 35 of them and the other seats none (2026-12-29). Its
+channel directories disappeared around 09:00 UTC on 2026-12-16; their last
+dispatches are from 12-14 to 12-16. If `state/sessions` ever has to be emptied
+by hand, stop the worker and take the hidden folder along.
+
+`/healthz` counts them in `lost_conversations` (every ten minutes, from half a
+minute after the start; `null` before that), and the management agent passes the
+number on. It changes nothing about admission. The retention sweep removes such
+a registry after seven days, ten minutes after an unpaused worker started.
+
+To serve them at once, with the seat paused in Sub2API and its worker stopped:
+
+```sh
+docker exec -w /work/native-http <container> python3 native_lost_conversations.py --root /work/native-http/state
+docker exec -w /work/native-http <container> python3 native_lost_conversations.py --root /work/native-http/state --apply
+# undo, with the worker stopped again; `set_aside_in` of the run above is the name
+docker exec -w /work/native-http <container> python3 native_lost_conversations.py --root /work/native-http/state --restore <name>
+```
+
+The first line only counts. The second moves registries into
+`state/lost-conversations/<name>`; it deletes nothing. It refuses while a worker
+holds the state (`native_pool_already_running`), and leaves a conversation that
+still has one of its channels, or had a dispatch within 24 hours. The grants are
+gone with the directories, so the last request, sent again word for word, would
+run a second time. 24 hours is longer than any such repeat on record: in 65,700
+audited requests of all seats (2026-11-03 to 12-28) the same request came again
+about 940 times, all within one hour of its end but for one after 2.0 and one
+after 7.9 hours. It is also longer than an answer is kept to serve a repeat (30
+minutes) and than a request may run (10 minutes).
