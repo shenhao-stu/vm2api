@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   classifyUpstreamResult,
   isFableModel,
@@ -17,6 +18,7 @@ import {
   KERNEL_FAILURE_STATUS,
   quotaWindowError,
 } from '../core/errors.mjs'
+import { extractFirstUserIdentity } from '../identity/identity-rewrite.mjs'
 import { hasRefreshPresence, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
 import { resolveOfficialCcInference } from '../vm/slot-engine.mjs'
@@ -551,19 +553,32 @@ export class FailoverRunner {
     }
   }
 
+  /**
+   * Turns of one conversation run in order. The helpers a client starts side by
+   * side carry the session id of their parent but are conversations of their
+   * own: they take turns only to pick the seat and write the outbound session
+   * id, so all of them, also right after a move, join the same one.
+   */
   async run(args = {}) {
     const sessionKey = String(args.stickyKey || '')
     if (!sessionKey) return this.runOnce(args)
-    const previous = this.sessionTails.get(sessionKey) || Promise.resolve()
+    const opening = createHash('sha256').update(extractFirstUserIdentity(args.canonicalBody?.messages)).digest('hex')
+    return this.takeTurn(`${sessionKey}\n${opening}`, args, () =>
+      this.takeTurn(sessionKey, args, (release) => this.runOnce({ ...args, onSessionBound: release })),
+    )
+  }
+
+  async takeTurn(queueKey, args, work) {
+    const previous = this.sessionTails.get(queueKey) || Promise.resolve()
     let releaseTurn
     const turn = new Promise((resolve) => {
       releaseTurn = resolve
     })
     const tail = previous.catch(() => {}).then(() => turn)
-    this.sessionTails.set(sessionKey, tail)
+    this.sessionTails.set(queueKey, tail)
     try {
       await waitForSessionTurn(previous, args.signal, this.config.session_queue_timeout_ms)
-      return await this.runOnce(args)
+      return await work(releaseTurn)
     } catch (error) {
       if (error?.code === 'request_cancelled') return clientCancelledResult()
       if (error?.code === 'session_queue_timeout') {
@@ -580,7 +595,7 @@ export class FailoverRunner {
       // releases our turn early, while the holder is still running; deleting
       // immediately would let the next request overlap that holder.
       const drop = () => {
-        if (this.sessionTails.get(sessionKey) === tail) this.sessionTails.delete(sessionKey)
+        if (this.sessionTails.get(queueKey) === tail) this.sessionTails.delete(queueKey)
       }
       tail.then(drop, drop)
     }
@@ -601,6 +616,7 @@ export class FailoverRunner {
     callAttempt,
     beforeAttempt = null,
     onAttempt = null,
+    onSessionBound = null,
     pinVmId = null,
     familyKey = null,
     familyVmId = null,
@@ -871,6 +887,7 @@ export class FailoverRunner {
               replaceSession: !!attemptStickyBound?.vmId && attemptStickyBound.vmId !== selected.vmId,
             },
           )
+          if (this.stickyRouter?.resolve?.(stickyKey)?.sessionId === outboundSessionId) onSessionBound?.()
         }
         result = await callAttempt({
           candidate: selected,
