@@ -448,7 +448,7 @@ for (const previousVm of [null, 'vm-01']) {
   })
 }
 
-async function runManagedKeyHop(root, result, { attemptStartedAt, freshSlot = false } = {}) {
+async function runManagedKeyHop(root, result, { attemptStartedAt, freshSlot = false, retiredSession } = {}) {
   const routingFile = path.join(root, 'routing.json')
   fs.writeFileSync(routingFile, JSON.stringify({ compatibility: {} }))
   const vm = { id: 'vm-01', claude: { mode: 'oauth' } }
@@ -492,7 +492,11 @@ async function runManagedKeyHop(root, result, { attemptStartedAt, freshSlot = fa
     routingConfig: { compatibility: {}, failover: {} },
     failoverRunner: {
       async run(opts) {
-        prepared = await opts.applyAttempt(opts.canonicalBody, selected, { attemptStartedAt, freshSlot })
+        prepared = await opts.applyAttempt(opts.canonicalBody, selected, {
+          attemptStartedAt,
+          freshSlot,
+          retiredSession,
+        })
         return result
       },
     },
@@ -529,8 +533,15 @@ test('unbound consecutive turns keep their outbound session until a fresh slot i
   }
   assert.ok(sessions[0])
   assert.deepEqual(sessions, [sessions[0], sessions[0], sessions[0]])
-  const { prepared } = await runManagedKeyHop(root, result, { attemptStartedAt: 4000, freshSlot: true })
-  assert.notEqual(sessionIdFromOutboundBody(prepared.body) || prepared.meta.sessionId, sessions[0])
+  const next = async (extra) => {
+    const { prepared } = await runManagedKeyHop(root, result, { freshSlot: true, ...extra })
+    return sessionIdFromOutboundBody(prepared.body) || prepared.meta.sessionId
+  }
+  assert.notEqual(await next({ attemptStartedAt: 4000 }), sessions[0])
+  const replacement = await next({ attemptStartedAt: 5000, retiredSession: sessions[0] })
+  assert.notEqual(replacement, sessions[0])
+  assert.equal(await next({ attemptStartedAt: 6000, retiredSession: sessions[0] }), replacement)
+  assert.notEqual(await next({ attemptStartedAt: 7000, retiredSession: replacement }), replacement)
 })
 
 test('a managed key is charged exactly once for a hop billed inline', async () => {

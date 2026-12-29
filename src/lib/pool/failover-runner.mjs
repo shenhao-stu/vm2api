@@ -656,6 +656,7 @@ export class FailoverRunner {
       return !now || now.accountId !== base.accountId || (now.generation || 0) !== (base.generation || 0)
     }
     let freshSlot = false
+    let retiredSession = ''
     // The seat moved VMs on failover: device affinity follows it.
     let seatMovedTo = null
     let outboundSessionId = ''
@@ -866,6 +867,7 @@ export class FailoverRunner {
                 repaired,
                 attemptStartedAt: attemptStarted,
                 freshSlot,
+                retiredSession,
                 stickyBound: attemptStickyBound,
               })
             : clone(attemptBody)
@@ -1034,6 +1036,7 @@ export class FailoverRunner {
           if (!emptyHopReleased(result) || pinVmId) return incompleteHopResult(result, policy, attribution())
           this.retireOutboundSession(selected, bindKeys)
           freshSlot = true
+          retiredSession = outboundSessionId
         }
         if (budget.allowSameUnit(selected.accountId, policy, hopMs, this.config.same_account_retry_max_hop_ms)) {
           budget.noteSameUnit(selected.accountId)
