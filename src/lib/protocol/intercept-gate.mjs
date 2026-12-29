@@ -7,7 +7,7 @@
  */
 import { detectDistill, distillBlockError, isOpenaiPlatformModel } from '../core/distill-detect.mjs'
 import {
-  inboundRefusalDeviceId,
+  inboundRefusalBanId,
   matchStoredRefusal,
   refusalFingerprint,
   refusalGuardError,
@@ -133,6 +133,7 @@ export async function evaluateProtocolIntercept({
   account = null,
   fetchImpl,
 } = {}) {
+  const banId = () => inboundRefusalBanId({ inbound, body, headers, sessionOnly: policy?.ban_session_only })
   // GPT / Codex skips every layer unless the panel opts it in. Once a scope
   // is set, the slot decides GPT: a scope with no GPT pair and no named
   // account is out of range. Claude stays in the gate until a Claude pair
@@ -164,7 +165,7 @@ export async function evaluateProtocolIntercept({
       error: distillBlockError(distillRules, requestId),
       errorMessage: distillEvidenceMessage(distill.error?.message, evidence),
       intercept: gateVerdict({ kind: 'block', by: 'distill', keyword: evidence.slice(0, 40) }),
-      deviceId: inboundRefusalDeviceId({ inbound, body, headers }),
+      deviceId: banId(),
       fingerprint: refusalFingerprint(body, inbound),
       banDevice: true,
       remember: false,
@@ -197,7 +198,7 @@ export async function evaluateProtocolIntercept({
         error,
         errorMessage: distillEvidenceMessage(error.body?.error?.message, keyword),
         intercept: gateVerdict({ kind: 'block', by: 'distill', keyword: keyword.slice(0, 40) }),
-        deviceId: inboundRefusalDeviceId({ inbound, body, headers }),
+        deviceId: banId(),
         fingerprint: refusalFingerprint(body, inbound),
         banDevice: true,
         remember: false,
@@ -220,7 +221,7 @@ export async function evaluateProtocolIntercept({
           rule: hard.evidence,
         }),
         category: hard.category,
-        deviceId: inboundRefusalDeviceId({ inbound, body, headers }),
+        deviceId: banId(),
         fingerprint: refusalFingerprint(body, inbound),
         signature: refusalPromptSignature(inbound, body),
         model: body?.model || inbound?.model || '',
@@ -242,6 +243,7 @@ export async function evaluateProtocolIntercept({
       similarityEnabled: policy.similarity_enabled,
       similarity: similarityRatio(policy.similarity),
       deviceBlockEnabled: policy.device_block_enabled,
+      sessionOnly: policy.ban_session_only,
     })
     // Our own Jev/regex block used to be stored here and then blocked every retry.
     if (match && match.kind !== 'device' && isPolicyBlockMemory(match.row?.error_message)) match = null
@@ -289,7 +291,7 @@ export async function evaluateProtocolIntercept({
         errorMessage: unavailable ? error.body.error.message : `${error.body?.error?.message}: ${category}`,
         intercept: gateVerdict({ kind: 'block', by: 'jev', keyword: unavailable ? 'unavailable' : category }),
         category: unavailable ? 'unavailable' : category,
-        deviceId: inboundRefusalDeviceId({ inbound, body, headers }),
+        deviceId: banId(),
         fingerprint: refusalFingerprint(body, inbound),
         signature: refusalPromptSignature(inbound, body),
         model: body?.model || inbound?.model || '',

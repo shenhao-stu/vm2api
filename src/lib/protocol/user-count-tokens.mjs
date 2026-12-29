@@ -197,10 +197,10 @@ function distillContext(req, inbound) {
   return { official, zeroInject: inject === 'zero' || preset === 'zero' }
 }
 
-function refusalPolicy(deps) {
+function refusalPolicy(deps, req) {
   try {
     const settings = deps.settings || new SettingsRepo()
-    return refusalGuardPolicy((key, fallback) => settings.get(key, fallback))
+    return refusalGuardPolicy((key, fallback) => settings.get(key, fallback), req?.apiKeyRecord?.id)
   } catch {
     return refusalGuardPolicy()
   }
@@ -239,7 +239,7 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
     headers: req?.headers,
     ...distillContext(req, inbound),
     distillRules: deps.cfg?.distill,
-    policy: refusalPolicy(deps),
+    policy: refusalPolicy(deps, req),
     jev,
     repo: refusalRepo(deps),
     devices: deviceRepo(deps),

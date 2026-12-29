@@ -6,7 +6,7 @@ import { applyIntercept } from '../core/intercept.mjs'
 import { resolveStreamIdleTimeoutMs, inboundBodyLimit, queueKeepaliveDelayMs } from '../core/config.mjs'
 import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 import {
-  inboundRefusalDeviceId,
+  inboundRefusalBanId,
   isRefusalGuardEnabled,
   isUpstreamRefusal,
   refusalFingerprint,
@@ -497,7 +497,7 @@ export function createHandleProtocol(deps) {
       official,
       zeroInject: isZeroInjectMode(),
       distillRules: cfg.distill,
-      policy: refusalPolicy(),
+      policy: refusalPolicy(req),
       jev,
       repo: refusalRepo(),
       devices: deviceRepo(),
@@ -566,16 +566,16 @@ export function createHandleProtocol(deps) {
     }
   }
 
-  function refusalPolicy() {
+  function refusalPolicy(req) {
     try {
       const settings = deps.settings || new SettingsRepo()
-      return refusalGuardPolicy((key, fallback) => settings.get(key, fallback))
+      return refusalGuardPolicy((key, fallback) => settings.get(key, fallback), req?.apiKeyRecord?.id)
     } catch {
       return refusalGuardPolicy()
     }
   }
 
-  function rememberRefusal({ inbound, body, headers, result, logBag, requestId, sessionIsolated = false }) {
+  function rememberRefusal({ req, inbound, body, headers, result, logBag, requestId, sessionIsolated = false }) {
     if (sessionIsolated || !refusalEnabled()) return
     const contentRefusal = isUpstreamRefusal(result, logBag)
     const timed = result?.policy?.rememberRefusal === true
@@ -597,8 +597,9 @@ export function createHandleProtocol(deps) {
     } catch {
       return
     }
-    if (!contentRefusal || !refusalPolicy().device_block_enabled) return
-    banRefusalDevice(inboundRefusalDeviceId({ inbound, body, headers }), {
+    const policy = refusalPolicy(req)
+    if (!contentRefusal || !policy.device_block_enabled) return
+    banRefusalDevice(inboundRefusalBanId({ inbound, body, headers, sessionOnly: policy.ban_session_only }), {
       requestId,
       fingerprint,
       reason: 'refusal_guard',
@@ -1919,6 +1920,7 @@ export function createHandleProtocol(deps) {
     }
     const sessionIsolated = proSession?.recorded() === true
     rememberRefusal({
+      req,
       inbound,
       body: ctx.body,
       headers: req.headers,
@@ -1990,6 +1992,7 @@ export function createHandleProtocol(deps) {
         }
       }
       rememberRefusal({
+        req,
         inbound,
         body: ctx.body,
         headers: req.headers,
