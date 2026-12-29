@@ -102,6 +102,17 @@ class Replacement(unittest.TestCase):
         self.observe()
         self.assertNotIn(("runtime", "start"), self.f.calls)
 
+    def test_a_worker_whose_state_is_not_known_is_neither_started_nor_used(self):
+        self.refuse()
+        self.r.update(failed_checks=[], http_active=None)
+        self.r["account"]["org"] = "b" * 16
+        for ready in (False, True):
+            self.r["http_ready"] = ready
+            for _ in range(4):
+                self.observe()
+        self.assertEqual([a for _, a in self.f.calls if a != "status"], ["pause"])
+        self.assertTrue(self.m.recovery.pending.exists())
+
     def test_restart_forgets_first_sample_but_keeps_pause(self):
         self.launch()
         self.observe()

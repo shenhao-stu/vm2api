@@ -20,7 +20,7 @@ class AccountSyncStatus(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, patch.object(agent, "run", return_value=inspection), \
                 patch.object(agent, "health", return_value=live), patch.object(agent, "NativeHealth") as native, \
                 patch.object(agent.subprocess, "run") as active:
-            active.return_value.returncode = 0
+            active.return_value.stdout = "active\n"
             native.return_value.state.return_value = state
             native.return_value.failed_health_checks.return_value = checks or FAILURES
             native.return_value.authorization_revoked.return_value = False

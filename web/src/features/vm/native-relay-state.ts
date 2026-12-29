@@ -158,7 +158,8 @@ export type NativeRelay = {
       stale: boolean
     } | null
     container_running: boolean
-    http_active: boolean
+    /** null：管理端问不到，或正在启动、停止。既不算运行，也不算已停止。 */
+    http_active: boolean | null
     http_ready: boolean
     management_paused?: boolean
     active_requests: number | null
@@ -186,7 +187,7 @@ export function canResumeSchedule(relay: NativeRelay) {
     !runtime.management_paused &&
     !runtime.failed_checks.length &&
     runtime.container_running &&
-    runtime.http_active &&
+    runtime.http_active === true &&
     runtime.http_ready &&
     relay.guard.ready &&
     !relay.guard.latched &&
@@ -287,11 +288,13 @@ function verdict(relay: NativeRelay, now: number): Verdict {
   if (relay.sub.schedulable == null)
     return { text: '调度状态未知', cls: 'none', availability: 'unknown' }
   if (
-    !runtime.http_active ||
+    runtime.http_active === false ||
     runtime.management_paused ||
     !relay.sub.schedulable
   )
     return { text: '已暂停', cls: 'off', availability: 'paused' }
+  if (runtime.http_active !== true)
+    return { text: 'Worker 状态未知', cls: 'none', availability: 'unknown' }
   const scheduled = scheduleLabel(relay, now)
   if (scheduled === '冷却中')
     return { text: '额度冷却', cls: 'caution', availability: 'cooling' }
@@ -367,7 +370,7 @@ export function canStartRelay(relay: NativeRelay) {
 
 /** worker 已经停了、调度也关着的席位没有可停的东西。 */
 export function canStopRelay(relay: NativeRelay) {
-  return !!relay.runtime.http_active || !!relay.sub.schedulable
+  return relay.runtime.http_active !== false || !!relay.sub.schedulable
 }
 
 export function canSyncUsage(relay: NativeRelay) {

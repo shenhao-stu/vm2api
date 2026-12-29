@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   canResumeSchedule,
+  canStopRelay,
   relayAvailability,
   relayState,
   relayTone,
@@ -247,6 +248,19 @@ describe('seat health', () => {
       'seat_quota:caution',
       'launch:warn',
     ])
+  })
+
+  it('does not call a worker stopped when its state is not known', () => {
+    const relay = relayFixture({ runtime: { http_active: null } })
+    expect(relayState(relay, NOW)).toBe('Worker 状态未知')
+    expect(relayAvailability(relay, NOW)).toBe('unknown')
+    expect(
+      healthChecks(relay).find((check) => check.key === 'worker')
+    ).toMatchObject({ cls: 'none', text: 'Worker 状态未知' })
+    expect(canStopRelay(relay)).toBe(true)
+    expect(canResumeSchedule(relay)).toBe(false)
+    const stopped = relayFixture({ runtime: { http_active: false } })
+    expect(relayState(stopped, NOW)).toBe('已暂停')
   })
 
   it('says why the manager stopped scheduling a seat that could not serve', () => {

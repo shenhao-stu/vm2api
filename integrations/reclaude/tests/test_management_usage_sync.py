@@ -50,7 +50,7 @@ class AgentUsage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(agent, "run", return_value=inspection), patch.object(agent, "health", return_value=health), \
                 patch.object(agent.subprocess, "run") as active, patch.object(agent, "NativeHealth") as native:
-            active.return_value.returncode = 0
+            active.return_value.stdout = "active\n"
             native.return_value.state.return_value = {"daemon": {"pid": 7, "started_at_ms": 8}}
             native.return_value.failed_health_checks.return_value = []
             native.return_value.authorization_revoked.return_value = False

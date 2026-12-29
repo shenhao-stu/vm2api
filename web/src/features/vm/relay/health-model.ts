@@ -115,13 +115,21 @@ export function healthChecks(relay: NativeRelay): HealthCheck[] {
           }
         : { key: 'native', label: '环境', cls: 'ok', text: '原生环境正常' }
   const worker: HealthCheck = !runtime.http_active
-    ? {
-        key: 'worker',
-        label: 'Worker',
-        cls: 'off',
-        text: 'Worker 已停止',
-        detail: 'Relay 工作进程没有在运行',
-      }
+    ? runtime.http_active === false
+      ? {
+          key: 'worker',
+          label: 'Worker',
+          cls: 'off',
+          text: 'Worker 已停止',
+          detail: 'Relay 工作进程没有在运行',
+        }
+      : {
+          key: 'worker',
+          label: 'Worker',
+          cls: 'none',
+          text: 'Worker 状态未知',
+          detail: '正在启动或停止，或管理端问不到 systemd',
+        }
     : runtime.management_paused
       ? {
           key: 'worker',

@@ -156,7 +156,9 @@ class Unknown(Seat):
     def test_a_worker_that_does_not_answer_or_a_state_that_cannot_be_read(self):
         silent = dict(http_ready=False, launch_backoff=None, plan_usage=None)
         for name, change in {"worker": silent, "state": dict(failed_checks=["native_state_unavailable"], http_ready=False),
-                             "checks": dict(failed_checks=None, http_ready=False)}.items():
+                             "checks": dict(failed_checks=None, http_ready=False),
+                             "unit": dict(http_active=None),
+                             "unit starting": dict(http_active=None, http_ready=False)}.items():
             with self.subTest(name):
                 self.f.r.update(change)
                 self.assertTrue(self.read(20)["sub"]["schedulable"])
